@@ -81,7 +81,6 @@ import androidx.core.net.toUri
 import androidx.core.text.HtmlCompat
 import org.rouyashiki.yukisu.data.registry.UpdateVerification
 import org.rouyashiki.yukisu.ui.viewmodel.ModuleUpdateInfo
-import org.rouyashiki.yukisu.ui.webui.ModuleConfig
 import org.rouyashiki.yukisu.ui.webui.ModuleConfig.Companion.asModuleConfig
 import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
@@ -1665,7 +1664,6 @@ fun ModuleItemPreview() {
         hasActionScript = true,
         metamodule = true,
         dirId = "dirId",
-        config = ModuleConfig()
     )
     ModuleItem(
         navigator = EmptyDestinationsNavigator,

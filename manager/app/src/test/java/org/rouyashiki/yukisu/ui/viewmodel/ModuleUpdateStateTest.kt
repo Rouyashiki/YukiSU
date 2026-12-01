@@ -122,6 +122,24 @@ class ModuleUpdateStateTest {
         assertEquals(1, state.availableCount)
     }
 
+    @Test
+    fun searchMatchesIdDirIdNameDescriptionAuthorAndPinyin() {
+        val info = module("installed.dir").copy(
+            id = "declared.id",
+            name = "Zygisk Next",
+            author = "Dr-TSNG",
+            description = "[active] 3 modules loaded",
+        )
+        val pinyin = { _: String -> "ceshimokuai" }
+        assertTrue(info.matchesSearch("declared.id", pinyin))
+        assertTrue(info.matchesSearch("installed.dir", pinyin))
+        assertTrue(info.matchesSearch("zygisk", pinyin))
+        assertTrue(info.matchesSearch("3 modules", pinyin))
+        assertTrue(info.matchesSearch("tsng", pinyin))
+        assertTrue(info.matchesSearch("mokuai", pinyin))
+        assertFalse(info.matchesSearch("nonexistent", pinyin))
+    }
+
     private fun update(name: String) = ModuleUpdateInfo(zipUrl = "https://example.com/$name.zip")
 
     private fun module(dirId: String) = ModuleViewModel.ModuleInfo(

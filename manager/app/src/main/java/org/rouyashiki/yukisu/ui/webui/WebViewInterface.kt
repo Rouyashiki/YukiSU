@@ -16,6 +16,12 @@ import org.rouyashiki.yukisu.ui.webui.pm.KsuPm
 import com.topjohnwu.superuser.CallbackList
 import com.topjohnwu.superuser.ShellUtils
 import com.topjohnwu.superuser.internal.UiThreadHandler
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -187,26 +193,7 @@ open class WebViewInterface(
     }
 
     @JavascriptInterface
-    fun moduleInfo(): String {
-        val moduleInfos = JSONArray(listModules())
-        val currentModuleInfo = JSONObject()
-        currentModuleInfo.put("moduleDir", modDir)
-        val moduleId = File(modDir).getName()
-        for (i in 0 until moduleInfos.length()) {
-            val currentInfo = moduleInfos.getJSONObject(i)
-
-            if (currentInfo.getString("id") != moduleId) {
-                continue
-            }
-
-            val keys = currentInfo.keys()
-            for (key in keys) {
-                currentModuleInfo.put(key, currentInfo.get(key))
-            }
-            break
-        }
-        return currentModuleInfo.toString()
-    }
+    fun moduleInfo(): String = buildModuleInfoJson(listModules(), modDir)
 
     @Deprecated("Use ksu.pm().listPackages() instead")
     @JavascriptInterface
@@ -267,6 +254,25 @@ open class WebViewInterface(
             activity.finish()
         }
     }
+}
+
+private fun JsonObject.nonEmptyString(key: String): String? =
+    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() }
+
+internal fun buildModuleInfoJson(modulesJson: String, modDir: String): String {
+    val moduleId = File(modDir).name
+    val matched = runCatching {
+        Json.parseToJsonElement(modulesJson).jsonArray
+            .asSequence()
+            .map { it.jsonObject }
+            .firstOrNull { obj -> (obj.nonEmptyString("dir_id") ?: obj.nonEmptyString("id")) == moduleId }
+    }.getOrNull()
+    return buildJsonObject {
+        put("moduleDir", JsonPrimitive(modDir))
+        matched?.forEach { (key, value) ->
+            if (key != "moduleDir") put(key, value)
+        }
+    }.toString()
 }
 
 fun hideSystemUI(window: Window) =

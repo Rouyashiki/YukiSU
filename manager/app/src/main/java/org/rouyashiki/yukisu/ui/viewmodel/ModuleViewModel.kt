@@ -17,8 +17,6 @@ import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import org.rouyashiki.yukisu.data.registry.UpdateVerification
 import org.rouyashiki.yukisu.data.repository.ModuleRepositoryProvider
-import org.rouyashiki.yukisu.ui.webui.ModuleConfig
-import org.rouyashiki.yukisu.ui.webui.ModuleConfig.Companion.asModuleConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -129,9 +127,7 @@ class ModuleViewModel : ViewModel() {
         val webUiIconPath: String? = null,
         val runtimeKinds: Set<ModuleRuntimeKind> = emptySet(),
         val zygiskConflict: Boolean = false,
-        var config: ModuleConfig? = null,
         val preinit: String = "",
-
     )
 
     var isRefreshing by mutableStateOf(false)
@@ -161,10 +157,7 @@ class ModuleViewModel : ViewModel() {
                 { if (sortEnabledFirst) !it.enabled else 0 },
                 { if (sortActionFirst) !(it.hasWebUi || it.hasActionScript) else 0 },
             ).thenBy(Collator.getInstance(Locale.getDefault()), ModuleInfo::id)
-        modules.filter {
-            it.id.contains(search, true) || it.name.contains(search, true) || HanziToPinyin.getInstance()
-                .toPinyinString(it.name)?.contains(search, true) == true
-        }.sortedWith(comparator)
+        modules.filter { it.matchesSearch(search) }.sortedWith(comparator)
     }
 
     var isNeedRefresh by mutableStateOf(false)
@@ -236,40 +229,6 @@ class ModuleViewModel : ViewModel() {
                     isNeedRefresh = false
                     moduleUpdates.refresh(moduleInfos, force = forceUpdateCheck)
 
-                    launch(Dispatchers.IO) {
-                        moduleInfos.forEach { module ->
-                            withContext(Dispatchers.IO) {
-                                try {
-                                    runCatching {
-                                        module.config = module.id.asModuleConfig
-                                    }.onFailure { e ->
-                                        Log.e(TAG, "Failed to load config from id for module ${module.id}", e)
-                                    }
-                                    if (module.config == null) {
-                                        runCatching {
-                                            module.config = module.name.asModuleConfig
-                                        }.onFailure { e ->
-                                            Log.e(TAG, "Failed to load config from name for module ${module.id}", e)
-                                        }
-                                    }
-                                    if (module.config == null) {
-                                        runCatching {
-                                            module.config = module.description.asModuleConfig
-                                        }.onFailure { e ->
-                                            Log.e(TAG, "Failed to load config from description for module ${module.id}", e)
-                                        }
-                                    }
-                                    if (module.config == null) {
-                                        module.config = ModuleConfig()
-                                    }
-                                } catch (e: Exception) {
-                                    Log.e(TAG, "Failed to load any config for module ${module.id}", e)
-                                    module.config = ModuleConfig()
-                                }
-                            }
-                        }
-                    }
-
                     withContext(Dispatchers.IO) {
                         if (::moduleSizeCache.isInitialized) {
                             val currentModules = moduleInfos.map { it.dirId }
@@ -339,6 +298,14 @@ class ModuleViewModel : ViewModel() {
     }
 }
 
+internal fun ModuleViewModel.ModuleInfo.matchesSearch(
+    query: String,
+    pinyinOf: (String) -> String? = { HanziToPinyin.getInstance().toPinyinString(it) },
+): Boolean = id.contains(query, true) || dirId.contains(query, true) ||
+    name.contains(query, true) || description.contains(query, true) ||
+    author.contains(query, true) ||
+    pinyinOf(name)?.contains(query, true) == true
+
 fun ModuleViewModel.ModuleInfo.copy(
     id: String = this.id,
     name: String = this.name,
@@ -358,13 +325,12 @@ fun ModuleViewModel.ModuleInfo.copy(
     webUiIconPath: String? = this.webUiIconPath,
     runtimeKinds: Set<ModuleRuntimeKind> = this.runtimeKinds,
     zygiskConflict: Boolean = this.zygiskConflict,
-    config: ModuleConfig? = this.config,
     preinit: String = this.preinit,
 ): ModuleViewModel.ModuleInfo {
     return ModuleViewModel.ModuleInfo(
         id, name, author, version, versionCode, description,
         enabled, update, remove, updateJson, hasWebUi, hasActionScript, metamodule,
-        dirId, actionIconPath, webUiIconPath, runtimeKinds, zygiskConflict, config, preinit
+        dirId, actionIconPath, webUiIconPath, runtimeKinds, zygiskConflict, preinit
     )
 }
 
