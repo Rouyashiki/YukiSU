@@ -417,7 +417,9 @@ __u16 configured_load_flags(const json::Value& root) {
 }  // namespace
 
 bool yukizygisk_early_load_enabled() {
-    return read_snapshot_settings().at("early_load").bool_or(false);
+    const auto settings = read_snapshot_settings();
+    return !settings.at("disable_native_modules").bool_or(false) &&
+           settings.at("early_load").bool_or(false);
 }
 
 void clear_yukizygisk_early_snapshot() {
@@ -488,7 +490,9 @@ bool stage_yukizygisk_policy_boot(const json::Value& config) {
 
 int refresh_yukizygisk_early_snapshot() {
     const auto settings = read_snapshot_settings();
-    if (!yukizygisk_enabled_for_next_boot() || !settings.at("early_load").bool_or(false)) {
+    if (!yukizygisk_enabled_for_next_boot() ||
+        settings.at("disable_native_modules").bool_or(false) ||
+        !settings.at("early_load").bool_or(false)) {
         clear_yukizygisk_early_snapshot();
         LOGI("yukizygisk early: snapshot cleared (disabled)");
         return 0;

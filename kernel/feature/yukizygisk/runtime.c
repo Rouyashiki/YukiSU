@@ -426,6 +426,8 @@ bool ksu_yukizygisk_is_native_runtime(pid_t pid, u64 start_boottime)
 	unsigned long irqflags;
 	bool found = false;
 
+	if (yz_native_modules_disabled())
+		return false;
 	spin_lock_irqsave(&yz_runtime_lock, irqflags);
 	hash_for_each_possible(yz_runtime_pids, slot, pid_node, pid)
 	{
@@ -466,6 +468,9 @@ int ksu_yukizygisk_report_runtime(const struct yz_runtime_report_cmd *report)
 	    (!report->module_id[0] && report->module_state &&
 	     report->module_state != YZ_RUNTIME_STATE_INJECTED))
 		return -EINVAL;
+	if (report->kind == YZ_RUNTIME_KIND_NATIVE &&
+	    yz_native_modules_disabled())
+		return -EPERM;
 	state = report->module_state ? report->module_state
 				     : YZ_RUNTIME_STATE_INJECTED;
 	if (yz_runtime_get_task_start(report->pid, &start_boottime))

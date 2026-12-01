@@ -409,6 +409,8 @@ static void yz_inject_tw_func(struct callback_head *cb)
 
 	if (current->flags & PF_EXITING)
 		goto out;
+	if (native && yz_native_modules_disabled())
+		goto out;
 	if (!READ_ONCE(yukizygisk_enabled) &&
 	    !(native && tw->early_native && yz_early_native_ready()))
 		goto out;
@@ -847,6 +849,8 @@ void yz_schedule_injection(bool native, u8 target_type, bool early_native,
 {
 	struct yz_inject_tw *tw;
 
+	if (native && yz_native_modules_disabled())
+		return;
 	if (!READ_ONCE(yukizygisk_enabled) &&
 	    !(native && early_native && yz_early_native_ready()))
 		return;

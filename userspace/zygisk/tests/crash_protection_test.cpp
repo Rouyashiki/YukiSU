@@ -452,8 +452,30 @@ static void configuration(const fs::path &base) {
     assert(!yukizygisk::settings::update(path, invalid));
     assert(get(path) == before);
   }
-  assert(yukizygisk::settings::update(path, {"crash_protection", "false"}));
+  assert(yukizygisk::settings::update(path, {"crash_protection", "false"},
+                                      nullptr, [](bool) { return true; }));
   assert(!yukizygisk::settings::protection_enabled(path));
+  bool saw_pending = true;
+  assert(yukizygisk::settings::update(path, {"disable_native_modules", "true"},
+                                      nullptr, [&](bool pending) {
+                                        saw_pending = pending;
+                                        return true;
+                                      }));
+  assert(!saw_pending);
+  assert(yukizygisk::settings::read(path, &config) &&
+         config.at("disable_native_modules").as_bool());
+  assert(yukizygisk::settings::update(
+      path, {"disable_native_modules", "false", "dmesg_log", "true"}, nullptr,
+      [&](bool pending) {
+        saw_pending = pending;
+        return true;
+      }));
+  assert(saw_pending);
+  assert(yukizygisk::settings::read(path, &config) &&
+         !config.at("disable_native_modules").as_bool() &&
+         config.at("dmesg_log").as_bool());
+  assert(yukizygisk::settings::update(path, {"dmesg_log", "false"}, nullptr,
+                                      [](bool) { return true; }));
   pid_t children[2]{};
   for (int i = 0; i < 2; ++i) {
     children[i] = fork();

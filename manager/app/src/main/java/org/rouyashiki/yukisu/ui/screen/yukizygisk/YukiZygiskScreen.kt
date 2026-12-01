@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.TaskAlt
@@ -105,6 +106,7 @@ data class YzConfig(
     val yukilinker: Boolean = true,
     val anonymousMemory: Boolean = true,
     val earlyLoad: Boolean = false,
+    val disableNativeModules: Boolean = false,
     val fixedSepolicy: Boolean = false,
     val denylistMode: Int = 0,
     val dmesgLog: Boolean = false,
@@ -115,6 +117,7 @@ private fun YzConfig.settings() = mapOf(
     "yukilinker" to yukilinker.toString(),
     "anonymous_memory" to anonymousMemory.toString(),
     "early_load" to earlyLoad.toString(),
+    "disable_native_modules" to disableNativeModules.toString(),
     "fixed_sepolicy" to fixedSepolicy.toString(),
     "denylist_mode" to denylistMode.toString(),
     "dmesg_log" to dmesgLog.toString(),
@@ -132,6 +135,7 @@ private suspend fun readYzConfig(): YzConfig? = withContext(Dispatchers.IO) {
             yukilinker = o.optBoolean("yukilinker", true),
             anonymousMemory = o.optBoolean("anonymous_memory", true),
             earlyLoad = o.optBoolean("early_load", false),
+            disableNativeModules = o.optBoolean("disable_native_modules", false),
             fixedSepolicy = o.optBoolean("fixed_sepolicy", false),
             denylistMode = o.optInt("denylist_mode", 0),
             dmesgLog = o.optBoolean("dmesg_log", false),
@@ -383,6 +387,7 @@ private data class YzStatus(
     val crashEvidence: List<CrashEvidence>,
     val suspendedModules: Set<String>,
     val policy: JSONObject?,
+    val nativeModulesDisabled: Boolean = false,
 )
 
 private data class ZygoteModuleEntry(
@@ -543,6 +548,7 @@ private fun parseYzStatus(json: String): YzStatus? = runCatching {
             (0 until a.length()).map { a.getString(it) }.toSet()
         } ?: emptySet(),
         o.optJSONObject("policy"),
+        o.optBoolean("native_modules_disabled", false),
     )
 }.getOrNull()
 
@@ -553,6 +559,7 @@ private data class YzSnapshot(
     val nativeInjections: List<NativeInjection>,
     val crashEvidence: List<CrashEvidence>,
     val policy: JSONObject?,
+    val nativeModulesDisabled: Boolean = false,
 )
 
 private const val YZ_POLL_INTERVAL_MS = 2000L
@@ -634,6 +641,7 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
     var zygiskModules by remember { mutableStateOf<List<ModuleDisplayEntry>>(emptyList()) }
     var nativeModules by remember { mutableStateOf<List<NativeModuleEntry>>(emptyList()) }
     var nativeInjections by remember { mutableStateOf<List<NativeInjection>>(emptyList()) }
+    var nativeModulesDisabled by remember { mutableStateOf(false) }
     var crashEvidence by remember { mutableStateOf<List<CrashEvidence>>(emptyList()) }
     var nativeMonitorMode by remember { mutableStateOf(NativeMonitorMode.Module) }
     var monitorDialog by remember { mutableStateOf<MonitorDialogState?>(null) }
@@ -695,6 +703,7 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
                     nativeInjections = st.nativeInjections,
                     crashEvidence = st.crashEvidence,
                     policy = st.policy,
+                    nativeModulesDisabled = st.nativeModulesDisabled,
                 )
             }
             if (snapshot != null) {
@@ -703,6 +712,7 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
                 zygiskModules = snapshot.modules
                 nativeModules = snapshot.nativeModules
                 nativeInjections = snapshot.nativeInjections
+                nativeModulesDisabled = snapshot.nativeModulesDisabled
                 crashEvidence = snapshot.crashEvidence
             } else {
                 policyStatus = null
@@ -710,6 +720,7 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
                 zygiskModules = emptyList()
                 nativeModules = emptyList()
                 nativeInjections = emptyList()
+                nativeModulesDisabled = false
                 crashEvidence = emptyList()
             }
             delay(YZ_POLL_INTERVAL_MS)
@@ -790,70 +801,72 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
                 }
             }
 
-            MonitorCard(
-                title = stringResource(R.string.yukizygisk_native_injections),
-                trailing = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable {
-                            nativeMonitorMode = when (nativeMonitorMode) {
-                                NativeMonitorMode.Module -> NativeMonitorMode.Process
-                                NativeMonitorMode.Process -> NativeMonitorMode.Module
-                            }
-                        },
-                    ) {
-                        Text(
-                            when (nativeMonitorMode) {
-                                NativeMonitorMode.Module ->
-                                    stringResource(R.string.yukizygisk_native_mode_module)
-                                NativeMonitorMode.Process ->
-                                    stringResource(R.string.yukizygisk_native_mode_process)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Light,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        IconButton(
-                            onClick = {
+            if (!nativeModulesDisabled) {
+                MonitorCard(
+                    title = stringResource(R.string.yukizygisk_native_injections),
+                    trailing = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clickable {
                                 nativeMonitorMode = when (nativeMonitorMode) {
                                     NativeMonitorMode.Module -> NativeMonitorMode.Process
                                     NativeMonitorMode.Process -> NativeMonitorMode.Module
                                 }
                             },
-                            modifier = Modifier.size(36.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.SwapHoriz,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp),
+                            Text(
+                                when (nativeMonitorMode) {
+                                    NativeMonitorMode.Module ->
+                                        stringResource(R.string.yukizygisk_native_mode_module)
+                                    NativeMonitorMode.Process ->
+                                        stringResource(R.string.yukizygisk_native_mode_process)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Light,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            IconButton(
+                                onClick = {
+                                    nativeMonitorMode = when (nativeMonitorMode) {
+                                        NativeMonitorMode.Module -> NativeMonitorMode.Process
+                                        NativeMonitorMode.Process -> NativeMonitorMode.Module
+                                    }
+                                },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.SwapHoriz,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                         }
+                    },
+                ) {
+                    val moduleRows = remember(nativeModules, nativeInjections, crashEvidence) {
+                        buildNativeModuleRows(nativeModules, nativeInjections, crashEvidence)
                     }
-                },
-            ) {
-                val moduleRows = remember(nativeModules, nativeInjections, crashEvidence) {
-                    buildNativeModuleRows(nativeModules, nativeInjections, crashEvidence)
-                }
-                val processRows = remember(nativeInjections) {
-                    buildNativeProcessRows(nativeInjections)
-                }
+                    val processRows = remember(nativeInjections) {
+                        buildNativeProcessRows(nativeInjections)
+                    }
 
-                if (nativeMonitorMode == NativeMonitorMode.Module && moduleRows.isEmpty()) {
-                    EmptyMonitorGroup(stringResource(R.string.yukizygisk_no_native_modules))
-                } else if (nativeMonitorMode == NativeMonitorMode.Process && processRows.isEmpty()) {
-                    EmptyMonitorGroup(stringResource(R.string.yukizygisk_no_native_injections))
-                } else if (nativeMonitorMode == NativeMonitorMode.Module) {
-                    moduleRows.forEach { module ->
-                        val dialog = nativeModuleDialog(module)
-                        NativeModuleMonitorRow(module) {
-                            monitorDialog = dialog
+                    if (nativeMonitorMode == NativeMonitorMode.Module && moduleRows.isEmpty()) {
+                        EmptyMonitorGroup(stringResource(R.string.yukizygisk_no_native_modules))
+                    } else if (nativeMonitorMode == NativeMonitorMode.Process && processRows.isEmpty()) {
+                        EmptyMonitorGroup(stringResource(R.string.yukizygisk_no_native_injections))
+                    } else if (nativeMonitorMode == NativeMonitorMode.Module) {
+                        moduleRows.forEach { module ->
+                            val dialog = nativeModuleDialog(module)
+                            NativeModuleMonitorRow(module) {
+                                monitorDialog = dialog
+                            }
                         }
-                    }
-                } else {
-                    processRows.forEach { process ->
-                        val dialog = nativeProcessDialog(process)
-                        NativeProcessMonitorRow(process) {
-                            monitorDialog = dialog
+                    } else {
+                        processRows.forEach { process ->
+                            val dialog = nativeProcessDialog(process)
+                            NativeProcessMonitorRow(process) {
+                                monitorDialog = dialog
+                            }
                         }
                     }
                 }
@@ -885,10 +898,20 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
                     onChange = { save(config.copy(crashProtection = it)) },
                 )
                 SwitchSettingItem(
+                    icon = Icons.Outlined.Block,
+                    title = stringResource(R.string.yukizygisk_disable_native_title),
+                    summary = stringResource(R.string.yukizygisk_disable_native_summary),
+                    checked = config.disableNativeModules,
+                    groupPosition = MoreSettingsItemPosition.Middle,
+                    onChange = { save(config.copy(disableNativeModules = it)) },
+                )
+                val earlyLoadEnabled = !nativeModulesDisabled && !config.disableNativeModules
+                SwitchSettingItem(
                     icon = Icons.Filled.Bolt,
                     title = stringResource(R.string.yukizygisk_early_load_title),
                     summary = stringResource(R.string.yukizygisk_early_load_summary),
-                    checked = config.earlyLoad,
+                    checked = earlyLoadEnabled && config.earlyLoad,
+                    enabled = earlyLoadEnabled,
                     groupPosition = MoreSettingsItemPosition.Last,
                     onChange = { save(config.copy(earlyLoad = it)) },
                 )

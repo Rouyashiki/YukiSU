@@ -57,4 +57,16 @@ class ZygiskStatusParsingTest {
         assertFalse(outcome.success)
         assertFalse(outcome.complete)
     }
+
+    @Test
+    fun nativeModulesDisabledFlagParsesAndDefaultsToFalse() {
+        val parse = Class.forName("org.rouyashiki.yukisu.ui.screen.yukizygisk.YukiZygiskScreenKt")
+            .getDeclaredMethod("parseYzStatus", String::class.java).apply { isAccessible = true }
+        val disabled = requireNotNull(parse.invoke(null, """{"native_modules_disabled":true}"""))
+        assertTrue(field(disabled, "nativeModulesDisabled") as Boolean)
+        val enabled = requireNotNull(parse.invoke(null, """{"native_modules_disabled":false}"""))
+        assertFalse(field(enabled, "nativeModulesDisabled") as Boolean)
+        val omitted = requireNotNull(parse.invoke(null, """{}"""))
+        assertFalse(field(omitted, "nativeModulesDisabled") as Boolean)
+    }
 }

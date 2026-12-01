@@ -244,6 +244,8 @@ bool yz_early_native_active(void)
 {
 	bool active;
 
+	if (yz_native_modules_disabled())
+		return false;
 	mutex_lock(&yz_early_native_lock);
 	yz_load_early_native_locked();
 	active = yz_early_native_enabled;
@@ -267,7 +269,7 @@ bool yz_match_early_native_target(const char *filename, char *label,
 	bool matched = false;
 	u32 i;
 
-	if (!filename || !base)
+	if (yz_native_modules_disabled() || !filename || !base)
 		return false;
 
 	mutex_lock(&yz_early_native_lock);

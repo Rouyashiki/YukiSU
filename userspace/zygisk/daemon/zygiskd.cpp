@@ -94,6 +94,7 @@ using NativeModule = yukizygisk::native::NativeModule;
 
 std::vector<NativeModule> g_native_modules;
 std::vector<NativeModule> g_native_targets;
+bool g_native_modules_disabled = false;
 yukizygisk::catalog::Catalog g_catalog;
 int g_lifetime_lock = -1;
 uint64_t g_start_ticks = 0;
@@ -283,10 +284,39 @@ bool publish_native_targets() {
   return ret == 0;
 }
 
+void latch_native_mode() {
+  bool configured = false;
+  json::Value root;
+  if (yukizygisk::settings::read(ksud::YUKIZYGISK_CONFIG_PATH, &root)) {
+    configured = root.at("disable_native_modules").bool_or(false);
+  } else {
+    DLOGE("yzconfig: failed to read native module mode: %s", strerror(errno));
+  }
+  yz_native_mode_cmd mode{};
+#if defined(__LP64__)
+  mode.disabled = configured ? 1 : 0;
+  if (ksud::ksuctl(KSU_IOCTL_YZ_SET_NATIVE_MODE, &mode) == 0) {
+    g_native_modules_disabled = mode.disabled != 0;
+  } else {
+    g_native_modules_disabled = configured;
+  }
+#else
+  if (ksud::ksuctl(KSU_IOCTL_YZ_GET_NATIVE_MODE, &mode) == 0 && mode.latched) {
+    g_native_modules_disabled = mode.disabled != 0;
+  } else {
+    g_native_modules_disabled = configured;
+  }
+#endif
+  DLOGI("native modules mode: disabled=%u",
+        g_native_modules_disabled ? 1U : 0U);
+}
+
 bool rescan_modules(bool initial = false) {
   const bool frozen = g_catalog.frozen();
   const auto modules = scan_modules();
-  std::vector<NativeModule> scanned = scan_native_modules();
+  std::vector<NativeModule> scanned = g_native_modules_disabled
+                                          ? std::vector<NativeModule>{}
+                                          : scan_native_modules();
   std::vector<yukizygisk::catalog::Entry> entries;
   for (const auto &module : modules) {
     yukizygisk::catalog::Entry entry;
@@ -1939,14 +1969,17 @@ void handle_client(int client) {
     break;
   }
   case zygiskd::Request::GetNativeModuleCount: {
-    uint32_t n = static_cast<uint32_t>(g_native_modules.size());
+    uint32_t n = g_native_modules_disabled
+                     ? 0
+                     : static_cast<uint32_t>(g_native_modules.size());
     write_exact(client, &n, sizeof(n));
     break;
   }
   case zygiskd::Request::GetNativeModuleInfo: {
     uint32_t idx = 0;
     zygiskd::NativeModuleInfo info{};
-    if (reader.read_exact(&idx, sizeof(idx)) && idx < g_native_modules.size()) {
+    if (reader.read_exact(&idx, sizeof(idx)) && !g_native_modules_disabled &&
+        idx < g_native_modules.size()) {
       const NativeModule &m = g_native_modules[idx];
       info.target_type = m.target_type;
       info.has_companion = m.has_companion ? 1 : 0;
@@ -1961,7 +1994,7 @@ void handle_client(int client) {
   }
   case zygiskd::Request::GetNativeModuleFd: {
     uint32_t idx = 0;
-    if (!reader.read_exact(&idx, sizeof(idx)) ||
+    if (!reader.read_exact(&idx, sizeof(idx)) || g_native_modules_disabled ||
         idx >= g_native_modules.size()) {
       send_fd(client, -1);
       break;
@@ -1975,7 +2008,7 @@ void handle_client(int client) {
   }
   case zygiskd::Request::ConnectNativeCompanion: {
     uint32_t idx = 0;
-    if (!reader.read_exact(&idx, sizeof(idx)) ||
+    if (!reader.read_exact(&idx, sizeof(idx)) || g_native_modules_disabled ||
         !native_companion_peer_allowed(client, idx)) {
       send_fd(client, -1);
       break;
@@ -1984,6 +2017,10 @@ void handle_client(int client) {
     break;
   }
   case zygiskd::Request::OpenHyosControlSession: {
+    if (g_native_modules_disabled) {
+      send_fd(client, -1);
+      break;
+    }
     pid_t parent_pid;
     uint32_t parent_generation;
     const bool peer_allowed =
@@ -2029,6 +2066,7 @@ void handle_client(int client) {
     uint8_t ok = 0;
     if (reader.read_exact(&idx, sizeof(idx)) &&
         reader.read_exact(&generation, sizeof(generation)) &&
+        !g_native_modules_disabled &&
         getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cr, &crlen) == 0 &&
         cr.pid > 0 && idx < g_native_modules.size())
       ok = report_runtime(cr.pid, YZ_RUNTIME_KIND_NATIVE, generation,
@@ -2328,6 +2366,7 @@ int run_daemon() {
     return 1;
   }
 
+  latch_native_mode();
   if (!rescan_modules(true)) {
     close(srv);
     notify_ready_code(ready_fd, g_catalog.reboot_required()

@@ -1265,6 +1265,31 @@ static int do_yz_set_yukilinker(void __user *arg)
 	return 0;
 }
 
+static int do_yz_set_native_mode(void __user *arg)
+{
+	struct yz_native_mode_cmd cmd;
+	int ret;
+
+	if (copy_from_user(&cmd, arg, sizeof(cmd)))
+		return -EFAULT;
+	ret = ksu_yukizygisk_set_native_mode(&cmd);
+	if (ret)
+		return ret;
+	if (copy_to_user(arg, &cmd, sizeof(cmd)))
+		return -EFAULT;
+	return 0;
+}
+
+static int do_yz_get_native_mode(void __user *arg)
+{
+	struct yz_native_mode_cmd cmd = {0};
+
+	ksu_yukizygisk_get_native_mode(&cmd);
+	if (copy_to_user(arg, &cmd, sizeof(cmd)))
+		return -EFAULT;
+	return 0;
+}
+
 static int do_yz_set_native_targets(void __user *arg)
 {
 	struct yz_native_targets_cmd *cmd;
@@ -1932,6 +1957,14 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
     {.cmd = KSU_IOCTL_YZ_SET_YUKILINKER,
      .name = "YZ_SET_YUKILINKER",
      .handler = do_yz_set_yukilinker,
+     .perm_check = only_root},
+    {.cmd = KSU_IOCTL_YZ_SET_NATIVE_MODE,
+     .name = "YZ_SET_NATIVE_MODE",
+     .handler = do_yz_set_native_mode,
+     .perm_check = only_root},
+    {.cmd = KSU_IOCTL_YZ_GET_NATIVE_MODE,
+     .name = "YZ_GET_NATIVE_MODE",
+     .handler = do_yz_get_native_mode,
      .perm_check = only_root},
     {.cmd = KSU_IOCTL_YZ_SET_NATIVE_TARGETS,
      .name = "YZ_SET_NATIVE_TARGETS",

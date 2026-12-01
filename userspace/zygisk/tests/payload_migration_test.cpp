@@ -207,6 +207,18 @@ int main(int argc, char **argv) {
   missing_asset.clear();
   assert(ensure_yukizygisk(false) == 0 &&
          refresh_yukizygisk_early_snapshot() == 0);
+  assert(fs::exists(snapshot / "native_snapshot.bin"));
+  assert(write_file(
+      YUKIZYGISK_CONFIG_PATH,
+      R"({"early_load":true,"disable_native_modules":true,"yukilinker":true})"));
+  assert(chmod(YUKIZYGISK_CONFIG_PATH, 0600) == 0);
+  assert(!yukizygisk_early_load_enabled());
+  assert(refresh_yukizygisk_early_snapshot() == 0 && !fs::exists(snapshot));
+  assert(write_file(YUKIZYGISK_CONFIG_PATH,
+                    R"({"early_load":true,"yukilinker":true})"));
+  assert(chmod(YUKIZYGISK_CONFIG_PATH, 0600) == 0);
+  assert(refresh_yukizygisk_early_snapshot() == 0 &&
+         fs::exists(snapshot / "native_snapshot.bin"));
   enabled = false;
   assert(refresh_yukizygisk_early_snapshot() == 0 && !fs::exists(snapshot));
   puts("PASS payload and snapshot migration, byte identity, legacy cleanup and "

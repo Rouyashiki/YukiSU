@@ -116,6 +116,7 @@ struct yz_early_packet_state {
 
 const char *yz_basename(const char *path);
 void yz_copy_name(char *dst, size_t dst_len, const char *src);
+bool yz_native_modules_disabled(void);
 bool yz_match_live_native_target(const char *filename, char *label,
 				 size_t label_len, u8 *target_type);
 

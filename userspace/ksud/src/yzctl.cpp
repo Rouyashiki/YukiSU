@@ -45,6 +45,9 @@ constexpr const char* kAbi64 = "arm64-v8a";
 struct RuntimeSnapshot {
     yz_fixed_policy_status policy{};
     bool policy_supported = false;
+    bool native_mode_supported = false;
+    bool native_modules_disabled = false;
+    bool native_mode_latched = false;
     uint32_t generation = 0;
     bool enabled = false;
     bool safe_mode = false;
@@ -209,6 +212,12 @@ bool query_runtime(RuntimeSnapshot* snapshot) {
     result.safe_mode_zygote = bounded_string(command.safe_mode_zygote);
     result.policy_supported = ksuctl(KSU_IOCTL_YZ_GET_FIXED_POLICY, &result.policy) == 0 &&
                               result.policy.version == YZ_FIXED_POLICY_VERSION;
+    yz_native_mode_cmd native_mode{};
+    result.native_mode_supported = ksuctl(KSU_IOCTL_YZ_GET_NATIVE_MODE, &native_mode) == 0;
+    if (result.native_mode_supported) {
+        result.native_mode_latched = native_mode.latched != 0;
+        result.native_modules_disabled = result.native_mode_latched && native_mode.disabled != 0;
+    }
     *snapshot = std::move(result);
     return true;
 }
@@ -251,7 +260,7 @@ std::vector<std::string> active_module_ids() {
     return ids;
 }
 
-ModuleInventory scan_modules() {
+ModuleInventory scan_modules(bool skip_native) {
     ModuleInventory inventory;
     std::set<std::tuple<std::string, uint8_t, std::string, uint8_t>> native_keys;
 
@@ -260,6 +269,9 @@ ModuleInventory scan_modules() {
         if (yz_is_zygisk_module(base)) {
             inventory.zygisk_modules.push_back(module_id);
         }
+
+        if (skip_native)
+            continue;
 
         const auto manifest = read_file(base + "/zn_modules.txt");
         if (!manifest)
@@ -452,7 +464,9 @@ json::Value number(uint32_t value) {
 }
 
 json::Value build_status_json(const RuntimeSnapshot& snapshot, const ModuleInventory& inventory) {
-    const std::vector<NativeInjection> injections = build_native_injections(snapshot, inventory);
+    const std::vector<NativeInjection> injections =
+        snapshot.native_modules_disabled ? std::vector<NativeInjection>{}
+                                         : build_native_injections(snapshot, inventory);
     const std::vector<NativeModuleView> native_modules =
         build_native_module_views(inventory, injections);
     json::Value root = json::Value::object();
@@ -460,6 +474,7 @@ json::Value build_status_json(const RuntimeSnapshot& snapshot, const ModuleInven
         yukizygisk::fixed_policy::status_json(snapshot.policy, snapshot.policy_supported);
     root["generation"] = number(snapshot.generation);
     root["enabled"] = json::Value(snapshot.enabled);
+    root["native_modules_disabled"] = json::Value(snapshot.native_modules_disabled);
     root["count"] = json::Value(static_cast<double>(injected_target_count(snapshot)));
     root["safe_mode"] = json::Value(snapshot.safe_mode);
     root["zygisk_module_monitor"] =
@@ -484,16 +499,18 @@ json::Value build_status_json(const RuntimeSnapshot& snapshot, const ModuleInven
     root["native_exit_journal_source"] = "persisted";
     root["kernel_health"] = yukizygisk_kernel_health(snapshot.capabilities);
     root["daemon_health"] = yukizygisk_daemon_health();
-    for (const uint8_t abi : {uint8_t{1}, uint8_t{2}}) {
-        const auto document =
-            yukizygisk::crash::read_native_exit_document(YUKIZYGISK_CURRENT_DIAGNOSTICS_DIR, abi);
-        for (const auto& item : document.exits.a)
-            root["native_exit_evidence"].push_back(item);
-        if (document.journal_valid) {
-            auto journal = yukizygisk::crash::native_exit_journal_json(document.journal);
-            journal["abi_id"] = number(abi);
-            journal["abi"] = json::Value(abi_name(abi));
-            root["native_exit_journal"].push_back(journal);
+    if (!snapshot.native_modules_disabled) {
+        for (const uint8_t abi : {uint8_t{1}, uint8_t{2}}) {
+            const auto document = yukizygisk::crash::read_native_exit_document(
+                YUKIZYGISK_CURRENT_DIAGNOSTICS_DIR, abi);
+            for (const auto& item : document.exits.a)
+                root["native_exit_evidence"].push_back(item);
+            if (document.journal_valid) {
+                auto journal = yukizygisk::crash::native_exit_journal_json(document.journal);
+                journal["abi_id"] = number(abi);
+                journal["abi"] = json::Value(abi_name(abi));
+                root["native_exit_journal"].push_back(journal);
+            }
         }
     }
     const bool protection = yukizygisk::settings::protection_enabled(YUKIZYGISK_CONFIG_PATH);
@@ -604,6 +621,8 @@ void print_human_status(const RuntimeSnapshot& snapshot) {
         puts("Fully reboot to remove previously loaded SELinux grants.");
     printf("Generation: %u\n", snapshot.generation);
     printf("Enabled: %s\n", snapshot.enabled ? "yes" : "no");
+    if (snapshot.native_modules_disabled)
+        printf("Native modules: disabled\n");
     printf("Safe mode: %s\n", snapshot.safe_mode ? "yes" : "no");
     printf("Zygote crashes: %u\n", snapshot.zygote_crashes);
     printf("Injected targets: %zu\n", injected_target_count(snapshot));
@@ -656,9 +675,17 @@ int yzctl_run(const std::vector<std::string>& args) {
                           "yzctl: expected config get or config set KEY VALUE [KEY VALUE ...]\n");
             return 1;
         }
-        const auto apply_runtime = [](bool pending) {
+        bool refresh_snapshot = false;
+        for (size_t index = 2; index < args.size(); index += 2) {
+            if (args[index] == "disable_native_modules" || args[index] == "early_load")
+                refresh_snapshot = true;
+        }
+        const auto apply_runtime = [refresh_snapshot](bool pending) {
             if (!pending) {
-                puts("YukiZygisk configuration saved; policy changes apply after a full reboot");
+                if (refresh_snapshot && refresh_yukizygisk_early_snapshot() != 0)
+                    return false;
+                puts("YukiZygisk configuration saved; reboot-applied changes take effect after a "
+                     "full reboot");
                 return true;
             }
             yz_event_channel_cmd channel{};
@@ -696,7 +723,7 @@ int yzctl_run(const std::vector<std::string>& args) {
             return 1;
         }
         if (json_output) {
-            const ModuleInventory inventory = scan_modules();
+            const ModuleInventory inventory = scan_modules(snapshot.native_modules_disabled);
             printf("%s\n", json::dump(build_status_json(snapshot, inventory)).c_str());
         } else {
             print_human_status(snapshot);

@@ -106,6 +106,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-') as temporary:
     assert 'Fixed SELinux policy denied access' in denied
     assert 'source=netd target=yukizygisk_file class=file missing_av=0x44412' in denied
     assert 'Fixed SELinux policy' not in subprocess.check_output([status, 'legacy'], text=True)
+    assert 'Native modules: disabled' in subprocess.check_output([status, 'native-disabled'], text=True)
     replay = build / 'crash_protection_test'
     run(compiler, *flags, str(root / 'userspace/zygisk/tests/crash_protection_test.cpp'),
         str(root / 'userspace/zygisk/daemon/crash_monitor.cpp'),

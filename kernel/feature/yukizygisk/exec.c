@@ -250,17 +250,20 @@ static void __nocfi yz_bprm_committed_creds_impl(yz_bprm_arg_t *bprm)
 		return;
 	by_sid = live_enabled && is_zygote(current_cred());
 	by_path = live_enabled && yz_is_app_process_path(filename);
-	live_native = live_enabled && !by_path &&
-		      yz_match_live_native_target(filename, native_label,
-						  sizeof(native_label),
-						  &native_target_type);
-	by_native = live_native && yz_is_init_child();
-	if (!by_path && !by_native && early_enabled &&
-	    yz_match_early_native_target(filename, native_label,
-					 sizeof(native_label),
-					 &native_target_type)) {
-		by_native = true;
-		early_native = true;
+	by_native = false;
+	if (!yz_native_modules_disabled()) {
+		live_native = live_enabled && !by_path &&
+			      yz_match_live_native_target(
+				  filename, native_label, sizeof(native_label),
+				  &native_target_type);
+		by_native = live_native && yz_is_init_child();
+		if (!by_path && !by_native && early_enabled &&
+		    yz_match_early_native_target(filename, native_label,
+						 sizeof(native_label),
+						 &native_target_type)) {
+			by_native = true;
+			early_native = true;
+		}
 	}
 	if (unlikely(by_sid || by_path || by_native)) {
 		if (by_native)

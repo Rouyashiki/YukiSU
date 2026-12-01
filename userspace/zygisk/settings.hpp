@@ -5,6 +5,7 @@
 #include "userspace/ksud/src/defs.hpp"
 
 #include <cstdlib>
+#include <functional>
 #include <sys/file.h>
 
 namespace yukizygisk::settings {
@@ -19,10 +20,15 @@ inline json::Value defaults() {
   root["anonymous_memory"] = true;
   root["fixed_sepolicy"] = false;
   root["early_load"] = false;
+  root["disable_native_modules"] = false;
   root["denylist_mode"] = 0;
   root["dmesg_log"] = false;
   root["crash_protection"] = true;
   return root;
+}
+
+inline bool reboot_only_option(const std::string &key) {
+  return key == "fixed_sepolicy" || key == "disable_native_modules";
 }
 
 namespace detail {
@@ -392,10 +398,10 @@ inline bool protection_enabled(const std::string &path) {
   return read(path, &root) && root.at("crash_protection").bool_or(false);
 }
 
-inline bool update(const std::string &path,
-                   const std::vector<std::string> &pairs,
-                   bool (*stage_policy)(const json::Value &) = nullptr,
-                   bool (*apply_runtime)(bool pending) = nullptr) {
+inline bool
+update(const std::string &path, const std::vector<std::string> &pairs,
+       bool (*stage_policy)(const json::Value &) = nullptr,
+       const std::function<bool(bool pending)> &apply_runtime = {}) {
   if (pairs.empty() || pairs.size() % 2 != 0) {
     errno = EINVAL;
     return false;
@@ -428,13 +434,18 @@ inline bool update(const std::string &path,
   if (marker < 0)
     return false;
   // An explicit runtime-only set also synchronizes the running daemon.
-  bool pending = marker != 0 || changes.at("fixed_sepolicy").is_null();
+  bool has_reboot_only = false;
+  bool pending = marker != 0;
   for (const auto &[key, value] : changes.as_object()) {
-    if (key != "fixed_sepolicy" &&
-        json::dump(root.at(key)) != json::dump(value))
+    if (reboot_only_option(key)) {
+      has_reboot_only = true;
+    } else if (json::dump(root.at(key)) != json::dump(value)) {
       pending = true;
+    }
     root[key] = value;
   }
+  if (!has_reboot_only)
+    pending = true;
   bool boot_matches = true;
   if (stage_policy && !detail::boot_matches_config(root, &boot_matches))
     return false;

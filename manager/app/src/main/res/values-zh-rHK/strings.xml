@@ -851,6 +851,8 @@
     <string name="yukizygisk_denylist_restore">恢復</string>
     <string name="yukizygisk_logging_title">YukiZygisk 日誌</string>
     <string name="yukizygisk_log_dmesg_title">同步至 dmesg</string>
+    <string name="yukizygisk_disable_native_title">停用 Native 模組</string>
+    <string name="yukizygisk_disable_native_summary">關閉 ZNAPI 實現，不再干預原生模組與進程，僅作為純 Zygisk 使用。重啟後生效。</string>
     <string name="yukizygisk_early_load_title">早載入原生模組</string>
     <string name="yukizygisk_early_load_summary">早期啟動階段載入部分原生模組。</string>
     <string name="yukizygisk_log_dmesg_summary">將 zygiskd 日誌同步寫入 dmesg。</string>

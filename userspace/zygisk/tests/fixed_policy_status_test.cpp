@@ -6,11 +6,22 @@ namespace ksud {
 
 static bool legacy;
 static bool runtime_denial;
+static bool native_disabled;
 static unsigned policy_reads;
 
 int ksuctl(int request, void *argument) {
   if (request == KSU_IOCTL_YZ_GET_RUNTIME)
     return 0;
+  if (request == KSU_IOCTL_YZ_GET_NATIVE_MODE) {
+    if (legacy) {
+      errno = ENOTTY;
+      return -1;
+    }
+    auto *mode = static_cast<yz_native_mode_cmd *>(argument);
+    mode->disabled = native_disabled ? 1 : 0;
+    mode->latched = 1;
+    return 0;
+  }
   assert(request == static_cast<int>(KSU_IOCTL_YZ_GET_FIXED_POLICY));
   ++policy_reads;
   if (legacy) {
@@ -34,8 +45,10 @@ std::pair<uint64_t, bool> get_feature(uint32_t) { return {1, true}; }
 int main(int argc, char **argv) {
   ksud::legacy = argc == 2 && strcmp(argv[1], "legacy") == 0;
   ksud::runtime_denial = argc == 2 && strcmp(argv[1], "denied") == 0;
+  ksud::native_disabled = argc == 2 && strcmp(argv[1], "native-disabled") == 0;
   ksud::RuntimeSnapshot status;
   assert(ksud::query_runtime(&status));
   ksud::print_human_status(status);
   assert(ksud::policy_reads == 1 && status.policy_supported != ksud::legacy);
+  assert(status.native_modules_disabled == ksud::native_disabled);
 }

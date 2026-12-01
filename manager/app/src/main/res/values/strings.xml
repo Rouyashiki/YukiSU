@@ -901,6 +901,8 @@
     <string name="yukizygisk_yukilinker_summary" tools:ignore="MissingTranslation">Prefer the built-in linker for module loading.</string>
     <string name="yukizygisk_anonymous_memory_title" tools:ignore="MissingTranslation">Anonymous memory</string>
     <string name="yukizygisk_anonymous_memory_summary" tools:ignore="MissingTranslation">Map runtime cores and modules into anonymous memory.</string>
+    <string name="yukizygisk_disable_native_title" tools:ignore="MissingTranslation">Disable native modules</string>
+    <string name="yukizygisk_disable_native_summary" tools:ignore="MissingTranslation">Disable ZNAPI and only load Zygisk modules without intervening in native processes. Reboot to apply.</string>
     <string name="yukizygisk_early_load_title" tools:ignore="MissingTranslation">Early native loading</string>
     <string name="yukizygisk_early_load_summary" tools:ignore="MissingTranslation">Load some native modules during early boot.</string>
     <string name="yukizygisk_config_save_failed" tools:ignore="MissingTranslation">Could not save or apply the YukiZygisk configuration.</string>

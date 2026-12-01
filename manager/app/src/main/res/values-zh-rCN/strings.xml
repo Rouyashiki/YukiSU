@@ -896,6 +896,8 @@
     <string name="yukizygisk_yukilinker_summary">优先使用内置链接器加载模块。</string>
     <string name="yukizygisk_anonymous_memory_title">匿名内存</string>
     <string name="yukizygisk_anonymous_memory_summary">将核心和模块映射到匿名内存。</string>
+    <string name="yukizygisk_disable_native_title">禁用 Native 模块</string>
+    <string name="yukizygisk_disable_native_summary">关闭 ZNAPI 实现，不再干预原生模块与进程，仅作为纯 Zygisk 使用。重启后生效。</string>
     <string name="yukizygisk_early_load_title">早加载原生模块</string>
     <string name="yukizygisk_early_load_summary">早启动阶段加载部分原生模块。</string>
     <string name="yukizygisk_config_save_failed">无法保存或应用 YukiZygisk 配置。</string>

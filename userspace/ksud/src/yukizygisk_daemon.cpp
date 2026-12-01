@@ -6,6 +6,7 @@
 #include "uapi/yukizygisk.h"
 #include "userspace/zygisk/daemon_health_client.hpp"
 #include "userspace/zygisk/daemon_state.hpp"
+#include "userspace/zygisk/settings.hpp"
 #include "utils.hpp"
 #include "yukizygisk_diagnostics.hpp"
 #include "yukizygisk_snapshot.hpp"
@@ -101,6 +102,15 @@ json::Value number(uint32_t value) {
     return {static_cast<double>(value)};
 }
 
+bool native_modules_disabled_for_boot() {
+    yz_native_mode_cmd mode{};
+    if (ksuctl(KSU_IOCTL_YZ_GET_NATIVE_MODE, &mode) == 0 && mode.latched)
+        return mode.disabled != 0;
+    json::Value config;
+    return yukizygisk::settings::read(YUKIZYGISK_CONFIG_PATH, &config) &&
+           config.at("disable_native_modules").bool_or(false);
+}
+
 bool needs_daemon32() {
     if (access("/system_ext/bin/tango_translator", X_OK) == 0 &&
         access("/system/bin/app_process32", X_OK) == 0)
@@ -108,7 +118,8 @@ bool needs_daemon32() {
     const auto zygote = getprop("ro.zygote");
     const bool zygote32 = zygote ? zygote->find("32") != std::string::npos
                                  : access("/system/bin/app_process32", X_OK) == 0;
-    return zygote32 || yukizygisk_has_native_abi32_target();
+    return zygote32 ||
+           (!native_modules_disabled_for_boot() && yukizygisk_has_native_abi32_target());
 }
 
 int lock_operation(int directory) {
