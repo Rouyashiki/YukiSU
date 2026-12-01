@@ -781,6 +781,8 @@ int handle_module(const std::vector<std::string>& args) {
         const auto rule_map = mount::load_module_rules();
         const auto replayable = mount::kasumi::replayable_module_ids();
         const std::set<std::string> kasumi_boot_plan(replayable.begin(), replayable.end());
+        const bool mounting_disabled = mount::recovery_mounting_disabled();
+        const bool mount_plan_completed = !mounting_disabled && mount::mount_plan_completed();
         const Config cfg = current_config();
         const fs::path module_root = modules_dir();
         const fs::path update_root = ksud::MODULE_UPDATE_DIR;
@@ -834,17 +836,17 @@ int handle_module(const std::vector<std::string>& args) {
                 const auto mode_it = modes.find(id);
                 const std::string mode = mode_it == modes.end() ? "auto" : mode_it->second;
                 const auto rules_it = rule_map.find(id);
-                // The same-boot plan is authoritative for Kasumi ownership.
-                // Without it, an explicit Kasumi choice may already be running
-                // through the boot-time Overlay/Magic fallback.
+                // The same-boot plan is authoritative for Kasumi ownership. Non-Kasumi
+                // fallback is reported only when the current cycle's mount plan completed.
                 std::string strategy = "none";
-                if (kasumi_boot_plan.count(id) != 0) {
+                if (!mounting_disabled && kasumi_boot_plan.count(id) != 0) {
                     strategy = "kasumi";
-                } else if (!staged ||
-                           (fs::is_regular_file(live / "module.prop", mec) &&
-                            !fs::exists(live / "skip_mount", mec) &&
-                            !fs::exists(live / "disable", mec) &&
-                            !fs::exists(data_dir() / "run" / "hot_unmounted" / id, mec))) {
+                } else if (mount_plan_completed &&
+                           (!staged ||
+                            (fs::is_regular_file(live / "module.prop", mec) &&
+                             !fs::exists(live / "skip_mount", mec) &&
+                             !fs::exists(live / "disable", mec) &&
+                             !fs::exists(data_dir() / "run" / "hot_unmounted" / id, mec)))) {
                     Config fallback_config = cfg;
                     fallback_config.kasumi_enabled = false;
                     strategy = mount::resolve_module_backend(mount::ModuleEntry{id, live},
