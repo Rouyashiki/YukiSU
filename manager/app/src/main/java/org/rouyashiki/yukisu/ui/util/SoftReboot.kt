@@ -59,8 +59,10 @@ private suspend fun querySoftRebootStatus(): SoftRebootStatus = withContext(Disp
     }.getOrElse { SoftRebootStatus(known = true) }
 }
 
-fun refreshSoftRebootStatus() {
-    if (refreshJob?.isActive == true || rebootRequestPending) return
+fun refreshSoftRebootStatus(force: Boolean = false) {
+    if (rebootRequestPending) return
+    if (force) refreshJob?.cancel()
+    else if (refreshJob?.isActive == true) return
     refreshJob = softRebootScope.launch { softRebootStatus = querySoftRebootStatus() }
 }
 

@@ -49,6 +49,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.rouyashiki.yukisu.ui.util.SnackbarController
+import org.rouyashiki.yukisu.ui.util.refreshSoftRebootStatus
 import org.rouyashiki.yukisu.ui.util.rememberSnackbarController
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.YukiIcon
@@ -108,6 +109,8 @@ fun KasumiConfigScreen(
     var systemInfo by remember { mutableStateOf(KasumiManager.SystemInfo("", "", emptyList(), emptyList(), false, null)) }
     var storageInfo by remember { mutableStateOf(KasumiManager.StorageInfo("-", "-", "-", "0%", "unknown")) }
     var features by remember { mutableStateOf<KasumiManager.FeaturesResult?>(null) }
+    var recovery by remember { mutableStateOf(KasumiManager.RecoveryStatus()) }
+    var recoveryResetting by remember { mutableStateOf(false) }
     var logContent by remember { mutableStateOf("") }
     var showKernelLog by remember { mutableStateOf(false) }
 
@@ -120,6 +123,7 @@ fun KasumiConfigScreen(
         storageInfo = loaded.storage
         activeRules = loaded.rules
         features = loaded.features
+        recovery = loaded.recovery
         dataReady = true
     }
 
@@ -178,6 +182,33 @@ fun KasumiConfigScreen(
                         systemInfo = systemInfo,
                         storageInfo = storageInfo,
                         modules = modules,
+                        recovery = recovery,
+                        recoveryResetting = recoveryResetting,
+                        onResetRecovery = {
+                            if (!recoveryResetting) {
+                                recoveryResetting = true
+                                coroutineScope.launchUi(snackbarHostState) {
+                                    val ok = try {
+                                        val resetOk = KasumiManager.resetRecovery()
+                                        if (resetOk) {
+                                            refreshSoftRebootStatus(force = true)
+                                            runCatching { KasumiManager.load() }
+                                                .onSuccess(::publish)
+                                                .onFailure { if (it is CancellationException) throw it }
+                                        }
+                                        resetOk
+                                    } finally {
+                                        recoveryResetting = false
+                                    }
+                                    snackbarHostState.showSnackbar(
+                                        resources.getString(
+                                            if (ok) R.string.kasumi_recovery_reset_success
+                                            else R.string.kasumi_recovery_reset_failed
+                                        )
+                                    )
+                                }
+                            }
+                        },
                         onRefresh = { loadData() }
                     )
                     KasumiTab.SETTINGS -> SettingsTab(
@@ -277,6 +308,9 @@ internal fun StatusTab(
     systemInfo: KasumiManager.SystemInfo,
     storageInfo: KasumiManager.StorageInfo,
     modules: List<KasumiManager.ModuleInfo>,
+    recovery: KasumiManager.RecoveryStatus = KasumiManager.RecoveryStatus(),
+    recoveryResetting: Boolean = false,
+    onResetRecovery: () -> Unit = {},
     onRefresh: () -> Unit
 ) {
     val mountBaseText = systemInfo.mountBase.ifBlank { stringResource(R.string.kasumi_mount_base_none) }
@@ -351,6 +385,52 @@ internal fun StatusTab(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+        }
+
+        if (recovery.mountingDisabled) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = kasumiCardShape(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        YukiIcon(
+                            Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Text(
+                            text = stringResource(R.string.kasumi_recovery_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.kasumi_recovery_desc),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Button(
+                        onClick = onResetRecovery,
+                        enabled = !recoveryResetting,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        )
+                    ) {
+                        Text(stringResource(R.string.kasumi_recovery_reset))
+                    }
                 }
             }
         }

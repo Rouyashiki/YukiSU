@@ -36,6 +36,11 @@ object KasumiManager {
         val activeKasumiIds: Set<String> = emptySet(),
         val bypassSupported: Boolean = false,
     )
+    data class RecoveryStatus(
+        val bootAttempts: Int = 0,
+        val maxAttempts: Int = 3,
+        val mountingDisabled: Boolean = false,
+    )
     data class Snapshot(
         val system: JSONObject,
         val config: JSONObject,
@@ -43,6 +48,7 @@ object KasumiManager {
         val hideRules: List<String>,
         val mounts: MountState,
         val hideBypasses: Set<String> = emptySet(),
+        val recovery: RecoveryStatus = RecoveryStatus(),
     )
 
     private fun command(vararg args: String): String {
@@ -77,6 +83,12 @@ object KasumiManager {
             }
         }
     }
+
+    internal fun parseRecoveryStatus(root: JSONObject): RecoveryStatus = RecoveryStatus(
+        bootAttempts = root.optInt("boot_attempts", 0),
+        maxAttempts = root.optInt("max_attempts", 3),
+        mountingDisabled = root.optBoolean("mounting_disabled", false),
+    )
 
     internal fun parseModules(root: JSONObject): Map<String, ModuleInfo> {
         val modules = root.getJSONArray("modules")
@@ -127,6 +139,7 @@ object KasumiManager {
         val mounts = objectResult("api", "mounts")
         mounts.keys().forEach { key -> system.put(key, mounts.get(key)) }
         val hides = readHideRules()
+        val recovery = parseRecoveryStatus(objectResult("recovery", "status"))
         Snapshot(
             system, config,
             JSONArray(system.optString("rules").lineSequence().filter(String::isNotBlank)
@@ -134,6 +147,7 @@ object KasumiManager {
             hides.map { it.getString("path") },
             mountState,
             hides.filter { it.optBoolean("bypass") }.map { it.getString("path") }.toSet(),
+            recovery,
         )
     }
 

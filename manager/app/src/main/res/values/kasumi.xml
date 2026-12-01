@@ -163,4 +163,9 @@
     <string name="kasumi_hide_unsupported">Could not apply: filesystem unsupported</string>
     <string name="kasumi_hide_error">Could not apply (error %1$d)</string>
     <string name="kasumi_hide_retry">Retry rule</string>
+    <string name="kasumi_recovery_title">Bootloop protection active</string>
+    <string name="kasumi_recovery_desc">Built-in module mounting and soft reboot are paused after repeated unconfirmed boots. Reset protection and reboot to restore mounting.</string>
+    <string name="kasumi_recovery_reset">Reset protection</string>
+    <string name="kasumi_recovery_reset_success">Bootloop protection reset. Reboot to restore module mounting.</string>
+    <string name="kasumi_recovery_reset_failed">Failed to reset bootloop protection</string>
 </resources>

@@ -40,10 +40,12 @@ object KasumiUiAdapter {
         val kernelAvailable: Boolean = false, val externalOwner: String = "",
         val original: JSONObject = JSONObject(), val supported: Set<String> = emptySet(),
     )
+    typealias RecoveryStatus = KasumiManager.RecoveryStatus
     data class UiState(
         val version: String, val status: KasumiStatus, val config: KagamiConfig,
         val modules: List<ModuleInfo>, val system: SystemInfo, val storage: StorageInfo,
         val rules: List<ActiveRule>, val features: FeaturesResult?,
+        val recovery: RecoveryStatus = RecoveryStatus(),
     )
 
     private fun config(raw: JSONObject, names: Set<String>, available: Boolean, externalOwner: String): KagamiConfig {
@@ -156,6 +158,7 @@ object KasumiUiAdapter {
                 stats?.let { MountStats(it.optInt("total_mounts"), it.optInt("overlayfs_mounts")) }, partitions,
                 sys.optString("hooks"), sys.optBoolean("enabled")),
             storage, activeRules(snapshot), FeaturesResult(features.optInt("bitmask"), supported),
+            snapshot.recovery,
         )
     }
 
@@ -216,6 +219,7 @@ object KasumiUiAdapter {
     }
     suspend fun clearLog() = success { KasumiManager.clearLog() }
     suspend fun retryApply() = success { KasumiManager.applyConfig() }
+    suspend fun resetRecovery() = success { KasumiManager.resetRecovery() }
     suspend fun syncPartitionsWithDaemon(): KagamiConfig? = try {
         KasumiManager.syncPartitions(); load().config
     } catch (error: Exception) {

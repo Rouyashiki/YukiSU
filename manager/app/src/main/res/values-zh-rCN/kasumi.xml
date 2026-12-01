@@ -159,4 +159,9 @@
     <string name="kasumi_hide_unsupported">应用失败：不支持此文件系统</string>
     <string name="kasumi_hide_error">应用失败（错误 %1$d）</string>
     <string name="kasumi_hide_retry">重试规则</string>
+    <string name="kasumi_recovery_title">启动循环保护已触发</string>
+    <string name="kasumi_recovery_desc">此前多次启动未完成，内置模块挂载与软重启已暂停。重置保护并重启设备后恢复。</string>
+    <string name="kasumi_recovery_reset">重置保护</string>
+    <string name="kasumi_recovery_reset_success">已重置启动循环保护，请重启设备以恢复模块挂载。</string>
+    <string name="kasumi_recovery_reset_failed">重置启动循环保护失败</string>
 </resources>
