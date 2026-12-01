@@ -23,6 +23,7 @@ bool valid_key(std::string_view key);
 std::optional<Config> load(const std::string& module_id, Type type);
 bool save(const std::string& module_id, Type type, const Config& config);
 Config merge(const std::string& module_id);
+std::map<std::string, Config> load_all();
 }  // namespace module_config
 
 // Clear all temporary configs (called during post-fs-data)

@@ -21,7 +21,6 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <csignal>
@@ -29,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -121,6 +121,27 @@ bool is_module_directory(const std::string& path) {
     return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+bool is_executable_file(const std::string& path) {
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0;
+}
+
+bool equals_ignore_ascii_case(std::string_view lhs, std::string_view rhs) {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    const auto to_ascii_lower = [](unsigned char ch) -> unsigned char {
+        return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
+    };
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        if (to_ascii_lower(static_cast<unsigned char>(lhs[i])) !=
+            to_ascii_lower(static_cast<unsigned char>(rhs[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool has_rc_extension(const std::filesystem::path& path) {
     return path.extension() == ".rc";
 }
@@ -188,7 +209,7 @@ bool collect_rc_files(const std::filesystem::path& dir, const std::string* modul
         const std::filesystem::path path = entry.path();
         if (!std::filesystem::is_regular_file(path, ec) || !has_rc_extension(path))
             continue;
-        if (module_id == nullptr && access(path.c_str(), X_OK) != 0)
+        if (module_id == nullptr && !is_executable_file(path.string()))
             continue;
 
         std::string header = "# === from ";
@@ -240,25 +261,33 @@ std::string resolve_module_icon_path(
         return "";
     }
 
-    // Reject absolute paths
-    if (icon_value[0] == '/') {
-        LOGW("Module %s: %s contains absolute path, rejected\n", module_id.c_str(),
+    const std::filesystem::path rel_path(icon_value);
+    if (rel_path.is_absolute()) {
+        LOGW("Module %s: %s contains absolute path, rejected", module_id.c_str(), key_name.c_str());
+        return "";
+    }
+
+    if (std::any_of(rel_path.begin(), rel_path.end(),
+                    [](const std::filesystem::path& part) { return part == ".."; })) {
+        LOGW("Module %s: %s contains parent directory traversal, rejected", module_id.c_str(),
              key_name.c_str());
         return "";
     }
 
-    // Reject parent directory traversal
-    if (icon_value.find("..") != std::string::npos) {
-        LOGW("Module %s: %s contains parent directory traversal, rejected\n", module_id.c_str(),
-             key_name.c_str());
+    const std::filesystem::path candidate = module_path / rel_path;
+    std::error_code error;
+    const std::filesystem::path root = std::filesystem::canonical(module_path, error);
+    const std::filesystem::path resolved =
+        error ? std::filesystem::path{} : std::filesystem::canonical(candidate, error);
+    if (error || !std::filesystem::is_regular_file(resolved, error)) {
+        LOGW("Module %s: %s file does not exist: %s", module_id.c_str(), key_name.c_str(),
+             candidate.c_str());
         return "";
     }
-
-    // Construct full path and verify it exists
-    const std::string full_path = (module_path / icon_value).string();
-    if (!file_exists(full_path)) {
-        LOGW("Module %s: %s file does not exist: %s\n", module_id.c_str(), key_name.c_str(),
-             full_path.c_str());
+    if (std::mismatch(root.begin(), root.end(), resolved.begin(), resolved.end()).first !=
+        root.end()) {
+        LOGW("Module %s: %s resolves outside module directory, rejected", module_id.c_str(),
+             key_name.c_str());
         return "";
     }
 
@@ -269,10 +298,16 @@ std::string resolve_module_icon_path(
 std::map<std::string, std::string> parse_module_prop_content(std::string_view content) {
     std::map<std::string, std::string> props;
     for_each_line(content, [&props](std::string_view line) {
+        const std::string_view trimmed = trim_view(line);
+        if (trimmed.empty() || trimmed.front() == '#' || trimmed.front() == '!') {
+            return;
+        }
         const size_t eq = line.find('=');
         if (eq != std::string_view::npos) {
-            props[std::string(trim_view(line.substr(0, eq)))] =
-                std::string(trim_view(line.substr(eq + 1)));
+            const std::string_view key = trim_view(line.substr(0, eq));
+            if (!key.empty()) {
+                props[std::string(key)] = std::string(trim_view(line.substr(eq + 1)));
+            }
         }
     });
     return props;
@@ -284,30 +319,24 @@ std::map<std::string, std::string> parse_module_prop(const std::string& path) {
 }
 
 // Validate module ID like official ksud: ^[a-zA-Z][a-zA-Z0-9._-]+$
-bool validate_module_id(const std::string& id) {
-    if (id.size() < 2) {
-        return false;
-    }
-
-    const auto is_valid_char = [](const char c) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        return std::isalnum(uc) != 0 || c == '.' || c == '_' || c == '-';
+bool validate_module_id(std::string_view id) {
+    const auto is_ascii_alpha = [](unsigned char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
     };
-
-    if (std::isalpha(static_cast<unsigned char>(id.front())) == 0) {
-        return false;
-    }
-
-    return std::all_of(id.begin(), id.end(), is_valid_char);
+    return id.size() >= 2 && is_ascii_alpha(static_cast<unsigned char>(id.front())) &&
+           std::all_of(id.begin(), id.end(), [&](unsigned char ch) {
+               return is_ascii_alpha(ch) || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' ||
+                      ch == '-';
+           });
 }
 
 // Check if module is metamodule
 bool is_metamodule(const std::map<std::string, std::string>& props) {
-    auto it = props.find("metamodule");
+    const auto it = props.find("metamodule");
     if (it == props.end())
         return false;
-    const std::string val = it->second;
-    return val == "1" || val == "true" || val == "TRUE";
+    const std::string_view val = trim_view(it->second);
+    return val == "1" || equals_ignore_ascii_case(val, "true");
 }
 
 std::string get_metamodule_path_impl() {
@@ -659,7 +688,7 @@ void apply_common_script_env(const CommonScriptEnv& env, const char* module_id,
         setenv("MAGISK_VER_CODE", "25200", 1);
     }
 
-    if (module_id != nullptr && module_id[0] != '\0') {
+    if (module_id != nullptr && validate_module_id(module_id)) {
         setenv("KSU_MODULE", module_id, 1);
     } else {
         unsetenv("KSU_MODULE");
@@ -927,6 +956,7 @@ int module_install(const std::string& zip_path) {
         return 1;
     }
 
+    printf("- Module installed successfully!\n");
     LOGI("Module installed successfully");
     warn_regenerate_preinit_rc_failed(regenerate_preinit_rc());
     preinit::warn_status(mod_id);
@@ -967,16 +997,17 @@ int module_undo_uninstall(const std::string& id) {
     }
 
     const std::string module_dir = std::string(MODULE_DIR) + id;
-    const std::string remove_flag = module_dir + "/" + REMOVE_FILE_NAME;
-
-    if (!file_exists(remove_flag)) {
-        printf("Module %s is not marked for removal\n", id.c_str());
+    if (!file_exists(module_dir)) {
+        printf("Module %s not found\n", id.c_str());
         return 1;
     }
 
-    if (unlink(remove_flag.c_str()) != 0) {
-        LOGE("Failed to remove flag for %s", id.c_str());
-        return 1;
+    const std::string remove_flag = module_dir + "/" + REMOVE_FILE_NAME;
+    if (file_exists(remove_flag)) {
+        if (unlink(remove_flag.c_str()) != 0) {
+            LOGE("Failed to remove flag for %s", id.c_str());
+            return 1;
+        }
     }
 
     printf("Undid uninstall for module %s\n", id.c_str());
@@ -1135,9 +1166,7 @@ bool load_module_info(const std::string& module_path, const std::string& dir_id,
     info.action = file_exists(module_path + "/" + MODULE_ACTION_SH);
     info.mount = file_exists(module_path + "/system") && !file_exists(module_path + "/skip_mount");
 
-    const std::string metamodule_val = props.count("metamodule") ? props["metamodule"] : "";
-    info.metamodule =
-        (metamodule_val == "1" || metamodule_val == "true" || metamodule_val == "TRUE");
+    info.metamodule = is_metamodule(props);
 
     if (props.count("actionIcon")) {
         info.actionIcon =
@@ -1203,6 +1232,41 @@ void collect_module_infos(const std::string& root_dir, bool pending_update,
     closedir(dir);
 }
 
+bool parse_bool_config(std::string_view value) {
+    const std::string_view trimmed = trim_view(value);
+    return trimmed == "1" || equals_ignore_ascii_case(trimmed, "true");
+}
+
+std::vector<std::string> extract_managed_features(const module_config::Config& config) {
+    constexpr std::string_view kManagePrefix = "manage.";
+    std::vector<std::string> features;
+    for (const auto& [key, value] : config) {
+        if (key.size() > kManagePrefix.size() && starts_with(key, kManagePrefix) &&
+            parse_bool_config(value)) {
+            features.push_back(key.substr(kManagePrefix.size()));
+        }
+    }
+    return features;
+}
+
+void apply_module_config_overrides(ModuleInfo& module, const module_config::Config& config) {
+    const auto desc = config.find("override.description");
+    if (desc != config.end()) {
+        module.description = desc->second;
+    }
+
+    const std::vector<std::string> managed_features = extract_managed_features(config);
+    if (!managed_features.empty()) {
+        std::string joined;
+        for (size_t i = 0; i < managed_features.size(); ++i) {
+            if (i > 0)
+                joined += ',';
+            joined += managed_features[i];
+        }
+        module.extra_props["managedFeatures"] = std::move(joined);
+    }
+}
+
 }  // namespace
 
 int module_list() {
@@ -1217,9 +1281,14 @@ int module_list() {
     collect_module_infos(MODULE_DIR, false, modules, module_index);
     collect_module_infos(MODULE_UPDATE_DIR, true, modules, module_index);
 
-    if (yukizygisk_on) {
-        for (ModuleInfo& module : modules) {
+    const auto all_configs = module_config::load_all();
+    for (ModuleInfo& module : modules) {
+        if (yukizygisk_on) {
             module.yz_conflict = is_zygisk_impl_module(module.dir_id);
+        }
+        const auto config_it = all_configs.find(module.dir_id);
+        if (config_it != all_configs.end()) {
+            apply_module_config_overrides(module, config_it->second);
         }
     }
 
@@ -1295,17 +1364,25 @@ std::optional<std::vector<std::filesystem::path>> module_directories() {
     return modules;
 }
 
-}  // namespace
-
-int uninstall_all_modules() {
+int mark_all_modules(const char* flag_name) {
     const auto modules = module_directories();
     if (!modules)
         return 1;
     for (const auto& module : *modules) {
-        if (module_uninstall(module.filename().string()) != 0)
-            return 1;
+        const std::string flag_path = (module / flag_name).string();
+        if (!ensure_file_exists(flag_path)) {
+            LOGW("Failed to mark module %s with %s", module.c_str(), flag_name);
+        }
     }
+    warn_regenerate_preinit_rc_failed(ksud::regenerate_preinit_rc());
+    warn_refresh_yukizygisk_early_snapshot_failed();
     return 0;
+}
+
+}  // namespace
+
+int uninstall_all_modules() {
+    return mark_all_modules(REMOVE_FILE_NAME);
 }
 
 int prune_modules() {
@@ -1359,22 +1436,7 @@ int prune_modules() {
 }
 
 int disable_all_modules() {
-    DIR* dir = opendir(MODULE_DIR);
-    if (!dir)
-        return 0;
-
-    struct dirent* entry;
-    while ((entry = readdir(dir)) != nullptr) {
-        if (entry->d_name[0] == '.')
-            continue;
-        if (!is_module_directory(std::string(MODULE_DIR) + entry->d_name))
-            continue;
-
-        module_disable(entry->d_name);
-    }
-
-    closedir(dir);
-    return 0;
+    return mark_all_modules(DISABLE_FILE_NAME);
 }
 
 int handle_updated_modules() {
@@ -1538,11 +1600,16 @@ int run_script(const std::string& script, ScriptWait wait, const std::string& mo
     // to avoid calling C++ library functions in child process
     const CommonScriptEnv common_env = build_common_script_env();
 
+    if (!module_id.empty() && !validate_module_id(module_id)) {
+        LOGW("Invalid module ID '%s' for script '%s'; running without KSU_MODULE",
+             module_id.c_str(), script.c_str());
+    }
+
     // Make copies of string data that child process will use
     const char* busybox_path = busybox.c_str();
     const char* script_path = script.c_str();
     const char* script_dir_path = script_dir.c_str();
-    const char* module_id_cstr = module_id.c_str();
+    const char* module_id_cstr = validate_module_id(module_id) ? module_id.c_str() : "";
     const char* extra_env_name_cstr = extra_env_name;
     const char* extra_env_value_cstr = extra_env_value;
 
@@ -1702,8 +1769,10 @@ int exec_stage_script(const std::string& stage, ScriptWait wait, std::string* er
         if (!is_module_directory(module_path))
             continue;
 
+        std::error_code module_error;
         if (!metamodule_path.empty() &&
-            std::filesystem::canonical(module_path, path_error) == metamodule_path && !path_error)
+            std::filesystem::canonical(module_path, module_error) == metamodule_path &&
+            !module_error)
             continue;
 
         // Skip disabled modules
@@ -1747,7 +1816,7 @@ int exec_common_scripts(const std::string& stage_dir, ScriptWait wait, std::stri
         if (entry->d_name[0] == '.')
             continue;
         const std::string script = dir_path + entry->d_name;
-        if (access(script.c_str(), X_OK) != 0)
+        if (!is_executable_file(script))
             continue;
 
         if (run_script(script, wait, "", nullptr, nullptr, false, ScriptExitPolicy::ObserveExit,
@@ -1877,27 +1946,26 @@ int load_system_prop() {
     return result;
 }
 
-// Parse bool config value (true, yes, 1, on -> true)
-bool parse_bool_config(const std::string& value) {
-    std::string lower(trim_view(value));
-    for (char& c : lower)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return lower == "true" || lower == "yes" || lower == "1" || lower == "on";
-}
-
 std::map<std::string, std::vector<std::string>> get_managed_features() {
     std::map<std::string, std::vector<std::string>> managed_features_map;
+    const auto all_configs = module_config::load_all();
+    if (all_configs.empty()) {
+        return managed_features_map;
+    }
 
-    DIR* dir = opendir(MODULE_DIR);
+    const std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(MODULE_DIR), closedir);
     if (!dir) {
         return managed_features_map;
     }
 
-    struct dirent* entry;
-    while ((entry = readdir(dir)) != nullptr) {
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(dir.get())) != nullptr) {
         if (entry->d_name[0] == '.')
             continue;
         const std::string module_id = entry->d_name;
+        const auto config_it = all_configs.find(module_id);
+        if (config_it == all_configs.end())
+            continue;
         const std::string module_path = std::string(MODULE_DIR) + module_id;
         if (!is_module_directory(module_path))
             continue;
@@ -1908,27 +1976,12 @@ std::map<std::string, std::vector<std::string>> get_managed_features() {
         if (file_exists(module_path + "/remove"))
             continue;
 
-        // Read module config
-        auto config = module_config::merge(module_id);
-
-        // Extract manage.* config entries
-        std::vector<std::string> feature_list;
-        for (const auto& [key, value] : config) {
-            // Check if key starts with "manage."
-            if (key.size() > 7 && key.substr(0, 7) == "manage.") {
-                const std::string feature_name = key.substr(7);
-                if (parse_bool_config(value)) {
-                    feature_list.push_back(feature_name);
-                }
-            }
-        }
-
+        std::vector<std::string> feature_list = extract_managed_features(config_it->second);
         if (!feature_list.empty()) {
-            managed_features_map[module_id] = feature_list;
+            managed_features_map.emplace(module_id, std::move(feature_list));
         }
     }
 
-    closedir(dir);
     return managed_features_map;
 }
 

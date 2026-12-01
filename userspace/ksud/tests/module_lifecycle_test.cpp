@@ -1,3 +1,5 @@
+#include "../src/cli_args.hpp"
+#include "../src/core/json.hpp"
 #include "../src/core/ksucalls.hpp"
 #include "../src/defs.hpp"
 #include "../src/module/metamodule.hpp"
@@ -75,6 +77,46 @@ std::pair<uint64_t, bool> get_feature(uint32_t) {
 int set_init_pgrp() {
     return -1;
 }
+uint32_t get_flags() {
+    return 0;
+}
+bool lsetfilecon(const std::filesystem::path&, const std::string&) {
+    return true;
+}
+bool yz_feature_enabled() {
+    return false;
+}
+bool yz_is_zygisk_module(const std::string&) {
+    return false;
+}
+bool yz_has_native_modules(const std::string&) {
+    return false;
+}
+bool yukizygisk_early_load_enabled() {
+    return false;
+}
+void clear_yukizygisk_early_snapshot() {}
+int refresh_yukizygisk_early_snapshot() {
+    return 0;
+}
+bool plugin_config_key_is_valid(const std::string&) {
+    std::abort();
+}
+namespace preinit {
+std::filesystem::path storage_dir() {
+    return PREINIT_DIR_DEFAULT;
+}
+const char* file_context(const std::filesystem::path&) {
+    return "u:object_r:metadata_file:s0";
+}
+int sync(const std::filesystem::path&, const std::vector<std::filesystem::path>&,
+         const std::map<std::string, std::filesystem::path>&, bool) {
+    return 0;
+}
+std::map<std::string, std::string> module_states() {
+    return {};
+}
+}  // namespace preinit
 }  // namespace ksud
 
 namespace kagami {
@@ -88,6 +130,9 @@ int embedded_mount() {
     return 0;
 }
 void embedded_mount_skipped(const std::string&) {}
+bool validate_config_patch(const json::Value&, std::string&) {
+    std::abort();
+}
 }  // namespace kagami
 
 extern "C" pid_t __real_fork();
@@ -128,6 +173,11 @@ extern "C" int __wrap_execl(const char*, const char* argv0, ...) {
         assert(fs::current_path() == expected_cwd);
         if (script.filename() == "metauninstall.sh")
             assert(std::string(getenv("MODULE_ID")) == "removed-module");
+    }
+    if (script.string() == std::string(ksud::MODULE_DIR) + "a/service.sh") {
+        assert(getenv("KSU_MODULE") == nullptr);
+    } else if (script.string() == std::string(ksud::MODULE_DIR) + "zygisknextsu/service.sh") {
+        assert(std::string(getenv("KSU_MODULE")) == "zygisknextsu");
     }
     std::ofstream output("/launched", std::ios::app);
     assert(output << script.string() << '\n');
@@ -321,6 +371,197 @@ void check_temp_configs() {
     }
 }
 
+namespace {
+int run_module_config_cli(const char* module_id, const std::vector<std::string>& subargs) {
+    setenv("KSU_MODULE", module_id, 1);
+    std::vector<std::string> argv = {"module", "config"};
+    argv.insert(argv.end(), subargs.begin(), subargs.end());
+    ksud::CliArguments cli;
+    assert(ksud::parse_cli(argv, cli) == -1);
+    const int rc = ksud::module_config_handle(cli);
+    unsetenv("KSU_MODULE");
+    return rc;
+}
+
+std::pair<std::string, std::string> capture_module_list() {
+    fflush(stdout);
+    fflush(stderr);
+    const fs::path out_file = "/tmp_stdout";
+    const fs::path err_file = "/tmp_stderr";
+    const int out_fd = open(out_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    const int err_fd = open(err_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    assert(out_fd >= 0 && err_fd >= 0);
+
+    const int saved_out = dup(STDOUT_FILENO);
+    const int saved_err = dup(STDERR_FILENO);
+    assert(saved_out >= 0 && saved_err >= 0);
+    assert(dup2(out_fd, STDOUT_FILENO) == STDOUT_FILENO);
+    assert(dup2(err_fd, STDERR_FILENO) == STDERR_FILENO);
+    close(out_fd);
+    close(err_fd);
+
+    const int rc = ksud::module_list();
+    fflush(stdout);
+    fflush(stderr);
+
+    assert(dup2(saved_out, STDOUT_FILENO) == STDOUT_FILENO);
+    assert(dup2(saved_err, STDERR_FILENO) == STDERR_FILENO);
+    close(saved_out);
+    close(saved_err);
+    assert(rc == 0);
+
+    const auto out = ksud::read_file(out_file.string());
+    const auto err = ksud::read_file(err_file.string());
+    fs::remove(out_file);
+    fs::remove(err_file);
+    assert(out && err);
+    return {*out, *err};
+}
+}  // namespace
+
+void check_module_list_configs() {
+    using namespace ksud;
+    reset_modules();
+
+    const fs::path mod_dir = fs::path(MODULE_DIR) / "zygisknextsu";
+    const std::string static_prop = "id=zygisknextsu\n"
+                                    "name=ZNNext\n"
+                                    "version=v2.22.2.2\n"
+                                    "versionCode=502\n"
+                                    "author=VeryBaaad\n"
+                                    "description=Standalone Zygisk Next module loader.\n";
+    put(mod_dir / "module.prop", static_prop);
+
+    // 1. Without config overrides, static description from module.prop is returned.
+    auto [json, err] = capture_module_list();
+    assert(err.empty());
+    assert(json.find("\"description\": \"Standalone Zygisk Next module loader.\"") !=
+           std::string::npos);
+
+    // 2. Persist override replaces description in module list without mutating module.prop.
+    assert(run_module_config_cli("zygisknextsu",
+                                 {"set", "override.description", "[PERSIST] Custom desc"}) == 0);
+    std::tie(json, err) = capture_module_list();
+    assert(err.empty());
+    assert(json.find("\"description\": \"[PERSIST] Custom desc\"") != std::string::npos);
+    assert(read_file((mod_dir / "module.prop").string()) == static_prop);
+
+    // 3. Temp override takes priority over persist override (including emojis & quotes).
+    assert(run_module_config_cli("zygisknextsu",
+                                 {"set", "override.description",
+                                  "[✅init, \"5\" modules] Dynamic\nline2", "--temp"}) == 0);
+    std::tie(json, err) = capture_module_list();
+    assert(err.empty());
+    assert(json.find("\"description\": \"[✅init, \\\"5\\\" modules] Dynamic\\nline2\"") !=
+           std::string::npos);
+    assert(read_file((mod_dir / "module.prop").string()) == static_prop);
+
+    // 4. Deleting temp override falls back to persist override.
+    assert(run_module_config_cli("zygisknextsu", {"delete", "override.description", "--temp"}) ==
+           0);
+    std::tie(json, err) = capture_module_list();
+    assert(err.empty());
+    assert(json.find("\"description\": \"[PERSIST] Custom desc\"") != std::string::npos);
+
+    // 5. Deleting persist override restores module.prop static description.
+    assert(run_module_config_cli("zygisknextsu", {"delete", "override.description"}) == 0);
+    std::tie(json, err) = capture_module_list();
+    assert(err.empty());
+    assert(json.find("\"description\": \"Standalone Zygisk Next module loader.\"") !=
+           std::string::npos);
+
+    // 6. Post-fs-data clear_all_temp_configs clears temp overrides while keeping persist configs.
+    assert(run_module_config_cli("zygisknextsu", {"set", "override.description",
+                                                  "[TEMP] Boot state", "--temp"}) == 0);
+    assert(run_module_config_cli("zygisknextsu", {"set", "manage.su_compat", "true"}) == 0);
+    assert(run_module_config_cli("zygisknextsu", {"set", "manage.kernel_umount", "false"}) == 0);
+    assert(run_module_config_cli("zygisknextsu", {"set", "manage.non_bool", "yes"}) == 0);
+    assert(run_module_config_cli("zygisknextsu", {"set", "manage.extra", "1", "--temp"}) == 0);
+    std::tie(json, err) = capture_module_list();
+    assert(err.empty());
+    assert(json.find("\"description\": \"[TEMP] Boot state\"") != std::string::npos);
+    assert(json.find("\"managedFeatures\": \"extra,su_compat\"") != std::string::npos);
+
+    clear_all_temp_configs();
+    std::tie(json, err) = capture_module_list();
+    assert(err.empty());
+    assert(json.find("\"description\": \"Standalone Zygisk Next module loader.\"") !=
+           std::string::npos);
+    assert(json.find("\"managedFeatures\": \"su_compat\"") != std::string::npos);
+    assert((get_managed_features() ==
+            std::map<std::string, std::vector<std::string>>{{"zygisknextsu", {"su_compat"}}}));
+
+    // 7. Directory identity, module.prop comments/metamodule/icons, KSU_MODULE, and mark_all.
+    put("/outside-secret.png", "png");
+    put(fs::path(MODULE_DIR) / "installed.dir/module.prop", "# commented_key=leaked\n"
+                                                            "! bang_comment=leaked\n"
+                                                            "id=declared.id\n"
+                                                            "name=Aliased\n"
+                                                            "description=Original\n"
+                                                            "metamodule=True\n"
+                                                            "actionIcon=linked_icon.png\n"
+                                                            "webuiIcon=escape_icon.png\n");
+    put(fs::path(MODULE_DIR) / "installed.dir/icon..png", "png");
+    fs::create_symlink("icon..png", fs::path(MODULE_DIR) / "installed.dir/linked_icon.png");
+    fs::create_symlink("/outside-secret.png",
+                       fs::path(MODULE_DIR) / "installed.dir/escape_icon.png");
+    fs::create_directories(fs::path(MODULE_DIR) / "installed.dir/webroot");
+    assert(run_module_config_cli("installed.dir",
+                                 {"set", "override.description", "DirId Override", "--temp"}) == 0);
+    put(fs::path(MODULE_CONFIG_DIR) / "bad!" / PERSIST_CONFIG_NAME, std::string("\x00\x01\x02", 3));
+    put(fs::path(MODULE_CONFIG_DIR) / "corrupt_mod" / TEMP_CONFIG_NAME,
+        std::string("\x00\x01\x02", 3));
+    put(fs::path(MODULE_CONFIG_DIR) / "legacy_bad" / PERSIST_CONFIG_NAME, "=empty_key\n");
+    assert(module_config::load("legacy_bad", module_config::Type::Persist) == std::nullopt);
+    put(fs::path(MODULE_CONFIG_DIR) / "trailing_bad" / PERSIST_CONFIG_NAME,
+        std::string("MUSK\x01\x00\x00\x00\x00\x00\x00\x00!", 13));
+    assert(module_config::load("trailing_bad", module_config::Type::Persist) == std::nullopt);
+    put(fs::path(MODULE_DIR) / "a/module.prop", "id=a\ndescription=ShortDir\n");
+    put(fs::path(MODULE_DIR) / "a/service.sh");
+    put(mod_dir / "service.sh");
+
+    std::tie(json, err) = capture_module_list();
+    assert(err.empty());
+    assert(json.find("commented_key") == std::string::npos);
+    assert(json.find("bang_comment") == std::string::npos);
+    assert(json.find("\"id\": \"declared.id\"") != std::string::npos);
+    assert(json.find("\"dir_id\": \"installed.dir\"") != std::string::npos);
+    assert(json.find("\"description\": \"DirId Override\"") != std::string::npos);
+    assert(json.find("\"metamodule\": \"true\"") != std::string::npos);
+    assert(json.find("\"actionIcon\": \"linked_icon.png\"") != std::string::npos);
+    assert(json.find("\"webuiIcon\"") == std::string::npos);
+    assert(json.find("\"description\": \"ShortDir\"") != std::string::npos);
+    (void)get_managed_features();
+
+    assert(exec_stage_script("service", ScriptWait::forever()) == 0);
+    // Common scripts must skip subdirectories and non-executable files.
+    put("/launched");
+    fs::create_directories(fs::path(ADB_DIR) / "service.d/subdir");
+    assert(chmod((fs::path(ADB_DIR) / "service.d/subdir").c_str(), 0755) == 0);
+    put(fs::path(ADB_DIR) / "service.d/nonexec.sh");
+    assert(chmod((fs::path(ADB_DIR) / "service.d/nonexec.sh").c_str(), 0644) == 0);
+    put(fs::path(ADB_DIR) / "service.d/run.sh");
+    assert(chmod((fs::path(ADB_DIR) / "service.d/run.sh").c_str(), 0755) == 0);
+    assert(exec_common_scripts("service.d", ScriptWait::forever()) == 0);
+    const auto common_ran = launched();
+    assert(common_ran.size() == 1);
+    assert(common_ran.front().find("/data/adb/service.d/run.sh") != std::string::npos);
+
+    // Undo-uninstall is idempotent on existing modules and fails for missing modules.
+    assert(module_undo_uninstall("zygisknextsu") == 0);
+    assert(module_undo_uninstall("nonexistent_mod") != 0);
+
+    assert(disable_all_modules() == 0);
+    assert(fs::exists(fs::path(MODULE_DIR) / "a/disable"));
+    assert(fs::exists(mod_dir / "disable"));
+    assert(uninstall_all_modules() == 0);
+    assert(fs::exists(fs::path(MODULE_DIR) / "a/remove"));
+    assert(fs::exists(mod_dir / "remove"));
+    assert(module_undo_uninstall("zygisknextsu") == 0);
+    assert(!fs::exists(mod_dir / "remove"));
+    assert(module_undo_uninstall("zygisknextsu") == 0);
+}
+
 int main() {
     // Privileged filesystem cases are confined to a disposable child chroot.
     if (geteuid() != 0)
@@ -337,6 +578,7 @@ int main() {
         check_batch_errors();
         check_prune_errors();
         check_temp_configs();
+        check_module_list_configs();
         _exit(0);
     }
     int status = 0;

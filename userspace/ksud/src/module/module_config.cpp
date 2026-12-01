@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 
 namespace ksud {
@@ -101,10 +102,12 @@ std::optional<Config> decode(std::string_view input) {
                 return std::nullopt;
             std::string value(rest.substr(0, length));
             rest.remove_prefix(length);
-            if (!valid_utf8(key) || !valid_utf8(value))
+            if (!valid_key(key) || !valid_utf8(value))
                 return std::nullopt;
             config[std::move(key)] = std::move(value);
         }
+        if (!rest.empty())
+            return std::nullopt;
         return config;
     }
 
@@ -116,15 +119,90 @@ std::optional<Config> decode(std::string_view input) {
         if (line.empty())
             return true;
         const size_t eq = line.find('=');
-        if (eq > MAX_KEY_LEN || line.size() - eq - 1 > MAX_VALUE_LEN) {
+        if (eq == std::string_view::npos || line.size() - eq - 1 > MAX_VALUE_LEN) {
             valid = false;
             return false;
         }
-        config[std::string(line.substr(0, eq))] = std::string(line.substr(eq + 1));
+        const std::string_view key = line.substr(0, eq);
+        if (!valid_key(key)) {
+            valid = false;
+            return false;
+        }
+        config[std::string(key)] = std::string(line.substr(eq + 1));
         valid = config.size() <= MAX_COUNT;
         return valid;
     });
     return valid ? std::optional(std::move(config)) : std::nullopt;
+}
+
+enum class LoadStatus : uint8_t {
+    Ok,
+    InvalidId,
+    OpenError,
+    ReadError,
+    TooLarge,
+    InvalidFormat,
+};
+
+LoadStatus read_config(const std::string& module_id, Type type, Config& out, std::string& path,
+                       int& error_number) {
+    error_number = 0;
+    if (!valid_id(module_id))
+        return LoadStatus::InvalidId;
+    path = config_path(module_id, type);
+    const std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "re"), fclose);
+    if (!file) {
+        error_number = errno;
+        if (error_number == ENOENT) {
+            out.clear();
+            return LoadStatus::Ok;
+        }
+        return LoadStatus::OpenError;
+    }
+    std::string content;
+    std::array<char, 8192> buffer{};
+    for (;;) {
+        const size_t count = fread(buffer.data(), 1, buffer.size(), file.get());
+        if (count > MAX_FILE_LEN - content.size())
+            return LoadStatus::TooLarge;
+        content.append(buffer.data(), count);
+        if (count < buffer.size()) {
+            if (ferror(file.get())) {
+                error_number = errno;
+                return LoadStatus::ReadError;
+            }
+            break;
+        }
+    }
+    auto config = decode(content);
+    if (!config)
+        return LoadStatus::InvalidFormat;
+    out = std::move(*config);
+    return LoadStatus::Ok;
+}
+
+std::optional<Config> load_logged(const std::string& module_id, Type type) {
+    Config config;
+    std::string path;
+    int error_number = 0;
+    switch (read_config(module_id, type, config, path, error_number)) {
+    case LoadStatus::Ok:
+        return config;
+    case LoadStatus::InvalidId:
+        LOGW("Invalid module configuration ID: %s", module_id.c_str());
+        return std::nullopt;
+    case LoadStatus::OpenError:
+    case LoadStatus::ReadError:
+        LOGW("Failed to read configuration %s: %s", path.c_str(), strerror(error_number));
+        return std::nullopt;
+    case LoadStatus::TooLarge:
+        LOGW("Module configuration exceeds size limit: %s", path.c_str());
+        return std::nullopt;
+    case LoadStatus::InvalidFormat:
+        LOGW("Invalid module configuration: %s", path.c_str());
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 }  // namespace
 
@@ -143,39 +221,27 @@ bool valid_key(std::string_view key) {
 }
 
 std::optional<Config> load(const std::string& module_id, Type type) {
-    if (!valid_id(module_id)) {
+    Config config;
+    std::string path;
+    int error_number = 0;
+    switch (read_config(module_id, type, config, path, error_number)) {
+    case LoadStatus::Ok:
+        return config;
+    case LoadStatus::InvalidId:
         terminal::error("Invalid module configuration ID");
         return std::nullopt;
-    }
-    const std::string path = config_path(module_id, type);
-    const std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "re"), fclose);
-    if (!file) {
-        if (errno == ENOENT)
-            return Config{};
-        terminal::file_error("cannot read configuration", path, errno);
+    case LoadStatus::OpenError:
+    case LoadStatus::ReadError:
+        terminal::file_error("cannot read configuration", path, error_number);
+        return std::nullopt;
+    case LoadStatus::TooLarge:
+        terminal::error("Module configuration exceeds size limit");
+        return std::nullopt;
+    case LoadStatus::InvalidFormat:
+        terminal::error("Invalid module configuration: " + path);
         return std::nullopt;
     }
-    std::string content;
-    std::array<char, 8192> buffer{};
-    for (;;) {
-        const size_t count = fread(buffer.data(), 1, buffer.size(), file.get());
-        if (count > MAX_FILE_LEN - content.size()) {
-            terminal::error("Module configuration exceeds size limit");
-            return std::nullopt;
-        }
-        content.append(buffer.data(), count);
-        if (count < buffer.size()) {
-            if (ferror(file.get())) {
-                terminal::file_error("cannot read configuration", path, errno);
-                return std::nullopt;
-            }
-            break;
-        }
-    }
-    auto config = decode(content);
-    if (!config)
-        terminal::error("Invalid module configuration: " + path);
-    return config;
+    return std::nullopt;
 }
 
 bool save(const std::string& module_id, Type type, const Config& config) {
@@ -208,12 +274,46 @@ bool save(const std::string& module_id, Type type, const Config& config) {
 }
 
 Config merge(const std::string& module_id) {
-    auto config = load(module_id, Type::Persist).value_or(Config{});
-    if (auto temp = load(module_id, Type::Temp)) {
+    if (!valid_id(module_id)) {
+        LOGW("Invalid module configuration ID: %s", module_id.c_str());
+        return {};
+    }
+    auto config = load_logged(module_id, Type::Persist).value_or(Config{});
+    if (auto temp = load_logged(module_id, Type::Temp)) {
         for (auto& [key, value] : *temp)
             config[key] = std::move(value);
     }
     return config;
+}
+
+std::map<std::string, Config> load_all() {
+    std::map<std::string, Config> all_configs;
+    const std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(MODULE_CONFIG_DIR), closedir);
+    if (!dir) {
+        if (errno != ENOENT) {
+            LOGW("Failed to read module config directory %s: %s", MODULE_CONFIG_DIR,
+                 strerror(errno));
+        }
+        return all_configs;
+    }
+
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(dir.get())) != nullptr) {
+        if (entry->d_name[0] == '.')
+            continue;
+        std::string module_id = entry->d_name;
+        const std::string config_dir = std::string(MODULE_CONFIG_DIR) + module_id;
+        struct stat status{};
+        if (stat(config_dir.c_str(), &status) != 0 || !S_ISDIR(status.st_mode))
+            continue;
+
+        Config config = merge(module_id);
+        if (!config.empty()) {
+            all_configs.emplace(std::move(module_id), std::move(config));
+        }
+    }
+
+    return all_configs;
 }
 }  // namespace module_config
 

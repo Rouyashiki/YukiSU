@@ -304,6 +304,10 @@ mark_remove() {
   chmod 644 $1
 }
 
+mark_replace() {
+  mkdir -p "$1" && setfattr -n trusted.overlay.opaque -v y "$1"
+}
+
 request_size_check() {
   reqSizeM=`du -ms "$1" | cut -f1`
 }
@@ -345,9 +349,6 @@ install_module() {
 
     # Kagami resolves partition trees when building the mount plan.
     handle_partition() { return 0; }
-    mark_replace() {
-      mkdir -p "$1" && setfattr -n trusted.overlay.opaque -v y "$1"
-    }
     ui_print "- Using Kagami metainstall"
   fi
 

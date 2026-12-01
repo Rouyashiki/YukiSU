@@ -460,10 +460,36 @@ std::map<std::string, std::string> module_states() {
 }
 
 void warn_status(const std::string& id) {
-    const auto states = module_states();
-    const auto it = states.find(id);
-    if (it != states.end() && it->second != "ok")
-        printf("! preinit will not take effect: %s\n", it->second.c_str());
+    const bool bootloop = read_bootcount() > kBootcountLimit;
+    const auto content = read_file(kStatusPath);
+    if (!content)
+        return;
+    for_each_line(*content, [&](std::string_view line) {
+        const auto first = line.find(' ');
+        if (first == std::string_view::npos || line.substr(0, first) != id)
+            return true;
+        const std::string_view tail = line.substr(first + 1);
+        const auto second = tail.find(' ');
+        std::string_view state = tail.substr(0, second);
+        std::string_view message = second == std::string_view::npos
+                                       ? std::string_view{}
+                                       : trim_view(tail.substr(second + 1));
+        if (bootloop && state == "ok") {
+            state = "bootloop";
+            message = "disabled after repeated failed boots";
+        }
+        if (state != "ok") {
+            if (message.empty()) {
+                printf("! preinit will not take effect: %.*s\n", static_cast<int>(state.size()),
+                       state.data());
+            } else {
+                printf("! preinit will not take effect: %.*s %.*s\n",
+                       static_cast<int>(state.size()), state.data(),
+                       static_cast<int>(message.size()), message.data());
+            }
+        }
+        return false;
+    });
 }
 
 void on_boot_completed() {

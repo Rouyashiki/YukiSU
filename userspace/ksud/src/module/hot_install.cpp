@@ -213,6 +213,9 @@ bool apply_hot_install(const std::string& module_id, bool is_metamodule,
             }
         }
     }
+    if (fs::is_directory(live_dir / "preinit", error)) {
+        printf("- Note: preinit actions run from the next boot\n");
+    }
     if (script) {
         printf("- Running %s\n", script->c_str());
         const auto wait =
