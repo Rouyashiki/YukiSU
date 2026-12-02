@@ -872,6 +872,7 @@
     <string name="yukizygisk_zygote_unsupported_message" tools:ignore="MissingTranslation">32-bit Zygote is not supported.</string>
     <string name="yukizygisk_zygote_crashed_message" tools:ignore="MissingTranslation">Zygote crashed repeatedly; safe mode stopped injection for this boot.</string>
     <string name="yukizygisk_zygote_failed_message" tools:ignore="MissingTranslation">Safe mode enabled; not injected.</string>
+    <string name="yukizygisk_zygote_injection_failed_message" tools:ignore="MissingTranslation">Zygote injection did not complete.</string>
     <string name="yukizygisk_zygote_unknown_message" tools:ignore="MissingTranslation">No active Zygote observation is available.</string>
     <string name="yukizygisk_zygote_modules_detail" tools:ignore="MissingTranslation">Module injection records for children of this Zygote generation (%1$d):\n%2$s</string>
     <string name="yukizygisk_zygote_no_modules_detail" tools:ignore="MissingTranslation">No injection records yet</string>

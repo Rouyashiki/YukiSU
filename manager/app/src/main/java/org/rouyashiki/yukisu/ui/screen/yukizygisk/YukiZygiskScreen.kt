@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
+import org.rouyashiki.yukisu.Natives
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.YukiIcon
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
@@ -388,6 +389,7 @@ private data class YzStatus(
     val suspendedModules: Set<String>,
     val policy: JSONObject?,
     val nativeModulesDisabled: Boolean = false,
+    val safeMode: Boolean = false,
 )
 
 private data class ZygoteModuleEntry(
@@ -549,6 +551,7 @@ private fun parseYzStatus(json: String): YzStatus? = runCatching {
         } ?: emptySet(),
         o.optJSONObject("policy"),
         o.optBoolean("native_modules_disabled", false),
+        o.optBoolean("safe_mode", false),
     )
 }.getOrNull()
 
@@ -560,6 +563,7 @@ private data class YzSnapshot(
     val crashEvidence: List<CrashEvidence>,
     val policy: JSONObject?,
     val nativeModulesDisabled: Boolean = false,
+    val safeMode: Boolean = false,
 )
 
 private const val YZ_POLL_INTERVAL_MS = 2000L
@@ -642,6 +646,7 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
     var nativeModules by remember { mutableStateOf<List<NativeModuleEntry>>(emptyList()) }
     var nativeInjections by remember { mutableStateOf<List<NativeInjection>>(emptyList()) }
     var nativeModulesDisabled by remember { mutableStateOf(false) }
+    var safeMode by remember { mutableStateOf(false) }
     var crashEvidence by remember { mutableStateOf<List<CrashEvidence>>(emptyList()) }
     var nativeMonitorMode by remember { mutableStateOf(NativeMonitorMode.Module) }
     var monitorDialog by remember { mutableStateOf<MonitorDialogState?>(null) }
@@ -694,6 +699,7 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
                         modules = zygote.modules.map { it.copy(name = moduleNameCache[it.name] ?: it.name) },
                     )
                 }
+                val kernelSafeMode = runCatching { Natives.isSafeMode }.getOrDefault(false)
                 YzSnapshot(
                     zygotes = zygotes,
                     modules = moduleEntries,
@@ -704,6 +710,7 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
                     crashEvidence = st.crashEvidence,
                     policy = st.policy,
                     nativeModulesDisabled = st.nativeModulesDisabled,
+                    safeMode = st.safeMode || kernelSafeMode,
                 )
             }
             if (snapshot != null) {
@@ -713,6 +720,7 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
                 nativeModules = snapshot.nativeModules
                 nativeInjections = snapshot.nativeInjections
                 nativeModulesDisabled = snapshot.nativeModulesDisabled
+                safeMode = snapshot.safeMode
                 crashEvidence = snapshot.crashEvidence
             } else {
                 policyStatus = null
@@ -721,6 +729,7 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
                 nativeModules = emptyList()
                 nativeInjections = emptyList()
                 nativeModulesDisabled = false
+                safeMode = false
                 crashEvidence = emptyList()
             }
             delay(YZ_POLL_INTERVAL_MS)
@@ -782,7 +791,7 @@ fun YukiZygiskScreen(navigator: DestinationsNavigator) {
                     EmptyMonitorGroup(stringResource(R.string.yukizygisk_no_zygotes))
                 } else {
                     monitoredZygotes.forEach { zygote ->
-                        val dialog = zygoteDialog(zygote)
+                        val dialog = zygoteDialog(zygote, safeMode)
                         ZygoteMonitorRow(zygote) {
                             monitorDialog = dialog
                         }
@@ -1317,16 +1326,23 @@ private fun MonitorCard(
     }
 }
 
-@Composable
-private fun zygoteDialog(zygote: ZygoteMonitorEntry): MonitorDialogState {
-    val resources = LocalResources.current
-    val message = when (zygote.state) {
-        MonitorState.Injected -> ""
-        MonitorState.Unsupported32 -> stringResource(R.string.yukizygisk_zygote_unsupported_message)
-        MonitorState.Crashed -> stringResource(R.string.yukizygisk_zygote_crashed_message)
-        MonitorState.Failed -> stringResource(R.string.yukizygisk_zygote_failed_message)
-        MonitorState.Unknown -> stringResource(R.string.yukizygisk_zygote_unknown_message)
+@StringRes
+private fun zygoteStateMessageRes(state: MonitorState, safeMode: Boolean): Int? = when (state) {
+    MonitorState.Injected -> null
+    MonitorState.Unsupported32 -> R.string.yukizygisk_zygote_unsupported_message
+    MonitorState.Crashed -> R.string.yukizygisk_zygote_crashed_message
+    MonitorState.Failed -> if (safeMode) {
+        R.string.yukizygisk_zygote_failed_message
+    } else {
+        R.string.yukizygisk_zygote_injection_failed_message
     }
+    MonitorState.Unknown -> R.string.yukizygisk_zygote_unknown_message
+}
+
+@Composable
+private fun zygoteDialog(zygote: ZygoteMonitorEntry, safeMode: Boolean): MonitorDialogState {
+    val resources = LocalResources.current
+    val message = zygoteStateMessageRes(zygote.state, safeMode)?.let { stringResource(it) }.orEmpty()
     val modules = if (!zygote.moduleMonitorAvailable) {
         resources.getString(R.string.yukizygisk_zygote_modules_unavailable)
     } else resources.getString(

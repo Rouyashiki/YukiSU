@@ -5,8 +5,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.rouyashiki.yukisu.R
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
@@ -68,5 +70,43 @@ class ZygiskStatusParsingTest {
         assertFalse(field(enabled, "nativeModulesDisabled") as Boolean)
         val omitted = requireNotNull(parse.invoke(null, """{}"""))
         assertFalse(field(omitted, "nativeModulesDisabled") as Boolean)
+    }
+
+    @Test
+    fun safeModeFlagParsesAndDefaultsToFalse() {
+        val parse = Class.forName("org.rouyashiki.yukisu.ui.screen.yukizygisk.YukiZygiskScreenKt")
+            .getDeclaredMethod("parseYzStatus", String::class.java).apply { isAccessible = true }
+        val active = requireNotNull(parse.invoke(null, """{"safe_mode":true}"""))
+        assertTrue(field(active, "safeMode") as Boolean)
+        val inactive = requireNotNull(parse.invoke(null, """{"safe_mode":false}"""))
+        assertFalse(field(inactive, "safeMode") as Boolean)
+        val omitted = requireNotNull(parse.invoke(null, """{}"""))
+        assertFalse(field(omitted, "safeMode") as Boolean)
+    }
+
+    @Test
+    fun zygoteFailedMessageOnlyReportsSafeModeWhenSafeModeIsActive() {
+        val screenClass = Class.forName("org.rouyashiki.yukisu.ui.screen.yukizygisk.YukiZygiskScreenKt")
+        val monitorStateClass = Class.forName("org.rouyashiki.yukisu.ui.screen.yukizygisk.MonitorState")
+        val stateByName = monitorStateClass.enumConstants!!.associateBy { (it as Enum<*>).name }
+        val messageRes = screenClass.getDeclaredMethod(
+            "zygoteStateMessageRes",
+            monitorStateClass,
+            Boolean::class.javaPrimitiveType,
+        ).apply { isAccessible = true }
+
+        assertNull(messageRes.invoke(null, stateByName["Injected"], false))
+        assertEquals(
+            R.string.yukizygisk_zygote_injection_failed_message,
+            messageRes.invoke(null, stateByName["Failed"], false),
+        )
+        assertEquals(
+            R.string.yukizygisk_zygote_failed_message,
+            messageRes.invoke(null, stateByName["Failed"], true),
+        )
+        assertEquals(
+            R.string.yukizygisk_zygote_crashed_message,
+            messageRes.invoke(null, stateByName["Crashed"], false),
+        )
     }
 }
