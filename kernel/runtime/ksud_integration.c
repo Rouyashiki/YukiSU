@@ -67,9 +67,11 @@ static const char KERNEL_SU_RC[] =
 
 static void stop_init_rc_hook(void);
 static void stop_input_hook(void);
+static void do_stop_init_rc_hook(struct work_struct *work);
+static void do_stop_input_hook(struct work_struct *work);
 
-static struct work_struct stop_init_rc_hook_work;
-static struct work_struct stop_input_hook_work;
+static DECLARE_WORK(stop_init_rc_hook_work, do_stop_init_rc_hook);
+static DECLARE_WORK(stop_input_hook_work, do_stop_input_hook);
 static DEFINE_MUTEX(input_hook_lock);
 static bool input_hook_registered;
 
@@ -762,7 +764,7 @@ static void stop_input_hook(void)
 {
 	static bool input_hook_stopped = false;
 
-	if (input_hook_stopped) {
+	if (ksu_late_loaded || input_hook_stopped) {
 		return;
 	}
 	input_hook_stopped = true;
@@ -781,9 +783,6 @@ void ksu_stop_input_hook_runtime(void)
 void ksu_ksud_init(void)
 {
 	int ret;
-
-	INIT_WORK(&stop_init_rc_hook_work, do_stop_init_rc_hook);
-	INIT_WORK(&stop_input_hook_work, do_stop_input_hook);
 
 	/* Install syscall table hooks for init.rc injection */
 	ret = ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);

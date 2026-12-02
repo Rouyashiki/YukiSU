@@ -141,16 +141,21 @@ static struct watch_dir g_watch = {.path = "/data/system", .mask = MASK_SYSTEM};
 
 int ksu_observer_init(void)
 {
+	struct fsnotify_group *group;
 	int ret = 0;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
-	g = fsnotify_alloc_group(&ksu_ops, 0);
-#else
-	g = fsnotify_alloc_group(&ksu_ops);
-#endif // #if LINUX_VERSION_CODE >= KERNEL_VERSIO...
-	if (IS_ERR(g))
-		return PTR_ERR(g);
+	if (g)
+		return 0;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+	group = fsnotify_alloc_group(&ksu_ops, 0);
+#else
+	group = fsnotify_alloc_group(&ksu_ops);
+#endif // #if LINUX_VERSION_CODE >= KERNEL_VERSIO...
+	if (IS_ERR(group))
+		return PTR_ERR(group);
+
+	g = group;
 	ret = watch_one_dir(&g_watch);
 	pr_info("observer init done\n");
 	return 0;
@@ -158,7 +163,10 @@ int ksu_observer_init(void)
 
 void ksu_observer_exit(void)
 {
+	if (!g)
+		return;
 	unwatch_one_dir(&g_watch);
 	fsnotify_put_group(g);
+	g = NULL;
 	pr_info("observer exit done\n");
 }

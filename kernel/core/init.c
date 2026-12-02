@@ -113,6 +113,7 @@ static void yukisu_custom_config_exit(void)
 #endif // #if __SULOG_GATE
 }
 
+#include "hook/syscall_event_bridge.h"
 #include "hook/syscall_hook.h"
 #include "hook/syscall_hook_manager.h"
 
@@ -252,6 +253,7 @@ int __init kernelsu_init(void)
 
 		ksu_allowlist_init();
 		ksu_load_allow_list();
+		ksu_stop_ksud_execve_hook();
 
 	} else {
 		ksu_allowlist_init();
