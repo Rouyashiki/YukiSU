@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <lint>
+    <!-- Dependency and plugin updates are managed externally rather than via lint. -->
+    <issue id="AndroidGradlePluginVersion" severity="ignore" />
+    <issue id="GradleDependency" severity="ignore" />
+    <issue id="NewerVersionAvailable" severity="ignore" />
+
     <!-- The pinned MMRL revision predates its upstream 16 KB linker fix. -->
     <issue id="Aligned16KB">
         <ignore regexp=".*libmmrl-file-manager.so.*" />
