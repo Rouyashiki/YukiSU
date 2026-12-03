@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #if defined(__aarch64__)
@@ -680,10 +681,27 @@ inline bool discard_cow_patch_pages(uintptr_t address, const void *patched,
   auto *backing = image + page_size;
   memcpy(image, reinterpret_cast<const void *>(first_page), page_size);
   memcpy(image + address - first_page, saved, patch_size);
-  const off_t file_offset = static_cast<off_t>(offset + first_page - start);
-  const bool unchanged = pread(fd, backing, page_size, file_offset) ==
-                             static_cast<ssize_t>(page_size) &&
-                         memcmp(image, backing, page_size) == 0;
+  const uint64_t raw_file_off =
+      offset + static_cast<unsigned long long>(first_page - start);
+  bool read_ok = false;
+  if (raw_file_off <= static_cast<uint64_t>(INT64_MAX)) {
+#if defined(__LP64__)
+    read_ok = pread(fd, backing, page_size, static_cast<off_t>(raw_file_off)) ==
+              static_cast<ssize_t>(page_size);
+#elif defined(__ANDROID__) || defined(__GLIBC__)
+    read_ok =
+        pread64(fd, backing, page_size, static_cast<off64_t>(raw_file_off)) ==
+        static_cast<ssize_t>(page_size);
+#else
+    if (raw_file_off <=
+        static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+      read_ok =
+          pread(fd, backing, page_size, static_cast<off_t>(raw_file_off)) ==
+          static_cast<ssize_t>(page_size);
+    }
+#endif
+  }
+  const bool unchanged = read_ok && memcmp(image, backing, page_size) == 0;
   free(image);
   close(fd);
   if (!unchanged)
@@ -1291,6 +1309,23 @@ inline bool uninstall(Hook *h, UnhookMode mode = UnhookMode::RestoreBytes) {
   return true;
 }
 
+inline void abandon_unmapped(Hook *h) {
+  if (h == nullptr || h->phase == HookPhase::Released)
+    return;
+  trampoline_pool().retire_slot(h->trampoline, h->trampoline_pooled, true);
+  h->trampoline = nullptr;
+  h->trampoline_pooled = false;
+  for (uint8_t k = 0; k != h->island_count; ++k) {
+    island_pool().retire_slot(h->islands[k], h->island_pooled[k], true);
+    h->islands[k] = nullptr;
+    h->island_pooled[k] = false;
+  }
+  h->island_count = 0;
+  h->patched_size = 0;
+  h->active = false;
+  h->phase = HookPhase::Released;
+}
+
 } // namespace yuki::ihook
 #elif defined(__arm__)
 extern "C" {
@@ -1754,6 +1789,23 @@ inline bool uninstall(Hook *hook, UnhookMode mode = UnhookMode::RestoreBytes) {
   return true;
 }
 
+inline void abandon_unmapped(Hook *hook) {
+  if (hook == nullptr || hook->phase == HookPhase::Released)
+    return;
+  trampoline_pool().retire_slot(hook->trampoline, hook->trampoline_pooled,
+                                true);
+  hook->trampoline = nullptr;
+  hook->trampoline_pooled = false;
+  island_pool().retire_slot(hook->island, hook->island_pooled, true);
+  hook->island = nullptr;
+  hook->island_pooled = false;
+  hook->patched_size = 0;
+  hook->saved_size = 0;
+  hook->thumb = false;
+  hook->active = false;
+  hook->phase = HookPhase::Released;
+}
+
 } // namespace yuki::ihook
 #else
 namespace yuki::ihook {
@@ -1769,6 +1821,7 @@ inline void *install(void *, void *, Hook *, bool = false, bool = false) {
 inline bool uninstall(Hook *, UnhookMode = UnhookMode::RestoreBytes) {
   return false;
 }
+inline void abandon_unmapped(Hook *) {}
 
 } // namespace yuki::ihook
 #endif // #if defined(__aarch64__)

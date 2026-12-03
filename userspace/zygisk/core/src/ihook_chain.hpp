@@ -93,6 +93,7 @@ inline void retire_relay_stub(void *stub, bool pooled, bool defer) {
 
 struct HookNode {
   const void *owner = nullptr;
+  uintptr_t handler_addr = 0;
   std::atomic<uintptr_t> next_target{0};
   void *next_stub = nullptr;
   bool next_stub_pooled = false;
@@ -158,13 +159,25 @@ public:
         max_patch_size = existing - requested;
     }
 
+    const void *const effective_owner = owner != nullptr ? owner : handler;
     if (exact_chain != nullptr) {
+      const uintptr_t handler_canon =
+          reinterpret_cast<uintptr_t>(handler) & ~uintptr_t{1};
+      for (const HookNode *it = exact_chain->head; it != nullptr;
+           it = it->next) {
+        if (it->owner == effective_owner &&
+            (it->handler_addr & ~uintptr_t{1}) == handler_canon) {
+          pthread_mutex_unlock(&mutex_);
+          return fail("already_hooked");
+        }
+      }
       auto *node = new (std::nothrow) HookNode();
       if (node == nullptr) {
         pthread_mutex_unlock(&mutex_);
         return fail("out_of_memory");
       }
-      node->owner = owner != nullptr ? owner : handler;
+      node->owner = effective_owner;
+      node->handler_addr = reinterpret_cast<uintptr_t>(handler);
       node->next_target.store(
           exact_chain->head_target.load(std::memory_order_relaxed),
           std::memory_order_relaxed);
@@ -244,7 +257,8 @@ public:
       return fail(err_str);
     }
 
-    node->owner = owner != nullptr ? owner : handler;
+    node->owner = effective_owner;
+    node->handler_addr = reinterpret_cast<uintptr_t>(handler);
     node->next_target.store(reinterpret_cast<uintptr_t>(orig),
                             std::memory_order_release);
     chain->trampoline = orig;
@@ -319,6 +333,65 @@ public:
       pthread_mutex_unlock(&mutex_);
       return false;
     }
+    if (prev_chain == nullptr)
+      chains_ = chain->next;
+    else
+      prev_chain->next = chain->next;
+    retire_locked(chain, node);
+    pthread_mutex_unlock(&mutex_);
+    return true;
+  }
+
+  [[nodiscard]] bool drop_unmapped(void *target, const void *owner = nullptr) {
+    if (target == nullptr)
+      return false;
+    pthread_mutex_lock(&mutex_);
+    HookChain *prev_chain = nullptr;
+    HookChain *chain = chains_;
+    while (chain != nullptr && chain->target != target) {
+      prev_chain = chain;
+      chain = chain->next;
+    }
+    if (chain == nullptr || chain->head == nullptr) {
+      pthread_mutex_unlock(&mutex_);
+      return false;
+    }
+
+    HookNode *prev_node = nullptr;
+    HookNode *node = chain->head;
+    if (owner == nullptr && node->next != nullptr) {
+      pthread_mutex_unlock(&mutex_);
+      return false;
+    }
+    if (owner != nullptr) {
+      while (node != nullptr && node->owner != owner) {
+        prev_node = node;
+        node = node->next;
+      }
+      if (node == nullptr) {
+        pthread_mutex_unlock(&mutex_);
+        return false;
+      }
+    }
+
+    if (chain->head->next != nullptr) {
+      const uintptr_t next_fn =
+          node->next_target.load(std::memory_order_relaxed);
+      if (prev_node == nullptr) {
+        chain->head = node->next;
+        chain->head_target.store(next_fn, std::memory_order_release);
+      } else {
+        prev_node->next = node->next;
+        prev_node->next_target.store(next_fn, std::memory_order_release);
+      }
+      retire_locked(nullptr, node);
+      pthread_mutex_unlock(&mutex_);
+      return true;
+    }
+
+    chain->head_target.store(reinterpret_cast<uintptr_t>(chain->trampoline),
+                             std::memory_order_release);
+    abandon_unmapped(&chain->hook);
     if (prev_chain == nullptr)
       chains_ = chain->next;
     else
