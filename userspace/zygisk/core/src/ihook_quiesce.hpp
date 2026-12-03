@@ -46,6 +46,7 @@ struct KernelDirent64 {
 
 struct QuiesceState {
   pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  std::atomic<bool> active{false};
   std::atomic<int> phase{0};
   std::atomic<uint32_t> active_epoch{0};
   std::atomic<uint32_t> entered{0};
@@ -54,7 +55,12 @@ struct QuiesceState {
   std::atomic<uint32_t> in_handler{0};
   std::atomic<uintptr_t> guard_start{0};
   std::atomic<uintptr_t> guard_end{0};
+  std::atomic<pid_t> owner_pid{0};
   std::atomic<bool> use_sigqueue{false};
+  std::atomic<uint32_t> peer_count{0};
+  std::atomic<pid_t> peer_tids[kMaxPeerThreads]{};
+  std::atomic<uint32_t> peer_acked_epoch[kMaxPeerThreads]{};
+  bool keep_handler_installed = false;
   int installed_sig = -1;
   struct sigaction old_action{};
 };
@@ -69,10 +75,37 @@ static_assert(std::atomic<uintptr_t>::is_always_lock_free,
               "quiesce guard range must be lock-free");
 static_assert(std::atomic<bool>::is_always_lock_free,
               "quiesce sigqueue flag must be lock-free");
+static_assert(std::atomic<pid_t>::is_always_lock_free,
+              "quiesce peer tid must be lock-free");
 
 inline QuiesceState &state() {
   static QuiesceState instance;
   return instance;
+}
+
+[[nodiscard]] inline pid_t current_tid() {
+#if defined(__linux__) &&                                                      \
+    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
+  return static_cast<pid_t>(lifecycle_detail::raw_call(__NR_gettid));
+#elif defined(__linux__)
+  return static_cast<pid_t>(syscall(SYS_gettid));
+#else
+  return 0;
+#endif
+}
+
+[[nodiscard]] inline bool try_claim_peer_epoch(QuiesceState &st, pid_t self_tid,
+                                               uint32_t epoch) {
+  if (self_tid <= 0 || epoch == 0U)
+    return false;
+  const uint32_t count = st.peer_count.load(std::memory_order_acquire);
+  for (uint32_t i = 0; i != count; ++i) {
+    if (st.peer_tids[i].load(std::memory_order_acquire) == self_tid) {
+      return st.peer_acked_epoch[i].exchange(
+                 epoch, std::memory_order_acq_rel) != epoch;
+    }
+  }
+  return false;
 }
 
 [[nodiscard]] inline uintptr_t context_pc(const void *uctx) {
@@ -93,12 +126,19 @@ inline QuiesceState &state() {
 
 inline void quiesce_handler(int, siginfo_t *info, void *uctx) {
   QuiesceState &st = state();
-  st.in_handler.fetch_add(1U, std::memory_order_acq_rel);
-  if (st.phase.load(std::memory_order_acquire) == 1) {
-    const bool check_epoch = st.use_sigqueue.load(std::memory_order_acquire) &&
-                             info != nullptr && info->si_code == SI_QUEUE;
-    if (!check_epoch || static_cast<uint32_t>(info->si_int) ==
-                            st.active_epoch.load(std::memory_order_acquire)) {
+  st.in_handler.fetch_add(1U, std::memory_order_seq_cst);
+  if (st.active.load(std::memory_order_seq_cst) &&
+      st.phase.load(std::memory_order_acquire) == 1) {
+    const uint32_t epoch = st.active_epoch.load(std::memory_order_acquire);
+    bool matched = false;
+    if (info != nullptr && info->si_code == SI_QUEUE) {
+      matched = (epoch != 0U && static_cast<uint32_t>(info->si_int) == epoch);
+    } else if (!st.use_sigqueue.load(std::memory_order_acquire)) {
+      const pid_t owner_pid = st.owner_pid.load(std::memory_order_relaxed);
+      matched = (epoch != 0U && info != nullptr && info->si_code == SI_TKILL &&
+                 (info->si_pid == 0 || info->si_pid == owner_pid));
+    }
+    if (matched && try_claim_peer_epoch(st, current_tid(), epoch)) {
       const uintptr_t g_start = st.guard_start.load(std::memory_order_relaxed);
       const uintptr_t g_end = st.guard_end.load(std::memory_order_relaxed);
       const uintptr_t pc = context_pc(uctx);
@@ -115,7 +155,7 @@ inline void quiesce_handler(int, siginfo_t *info, void *uctx) {
       st.exited.fetch_add(1U, std::memory_order_release);
     }
   }
-  st.in_handler.fetch_sub(1U, std::memory_order_release);
+  st.in_handler.fetch_sub(1U, std::memory_order_seq_cst);
 }
 
 [[nodiscard]] inline bool parse_tid(const char *name, pid_t *out) {
@@ -172,7 +212,8 @@ inline void quiesce_handler(int, siginfo_t *info, void *uctx) {
 #endif
 }
 
-[[nodiscard]] inline long send_quiesce_signal(pid_t pid, pid_t tid, int sig,
+[[nodiscard]] inline long send_quiesce_signal(QuiesceState &st, pid_t pid,
+                                              pid_t tid, int sig,
                                               uint32_t epoch, uid_t uid,
                                               bool *used_sigqueue) {
 #if defined(__linux__) && defined(__NR_rt_tgsigqueueinfo) &&                   \
@@ -197,6 +238,8 @@ inline void quiesce_handler(int, siginfo_t *info, void *uctx) {
   (void)epoch;
   (void)uid;
 #endif
+  st.use_sigqueue.store(false, std::memory_order_release);
+  st.keep_handler_installed = true;
   *used_sigqueue = false;
   return send_tgkill(pid, tid, sig);
 }
@@ -296,14 +339,7 @@ public:
 
     const pid_t pid = getpid();
     const uid_t uid = getuid();
-    const pid_t self_tid = static_cast<pid_t>(
-#if defined(__linux__) &&                                                      \
-    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
-        lifecycle_detail::raw_call(__NR_gettid)
-#else
-        syscall(SYS_gettid)
-#endif
-    );
+    const pid_t self_tid = quiesce_detail::current_tid();
 
     alignas(uint64_t) uint8_t task_buffer[quiesce_detail::kTaskBufferSize];
     pid_t initial_peers[quiesce_detail::kMaxPeerThreads]{};
@@ -315,8 +351,8 @@ public:
       return false;
     }
     if (initial_count == 0) {
-      if (st.installed_sig >= 0 &&
-          st.in_handler.load(std::memory_order_acquire) == 0) {
+      if (st.installed_sig >= 0 && !st.keep_handler_installed &&
+          st.in_handler.load(std::memory_order_seq_cst) == 0) {
         (void)sigaction(st.installed_sig, &st.old_action, nullptr);
         st.installed_sig = -1;
       }
@@ -347,17 +383,27 @@ public:
 
     constexpr unsigned kMaxAttempts = 5;
     for (unsigned attempt = 0; attempt != kMaxAttempts; ++attempt) {
+      if (!wait_handler_idle(st, 50ULL)) {
+        st.keep_handler_installed = true;
+        paused_ = false;
+        all_entered_ = false;
+        release();
+        return false;
+      }
       uint32_t epoch = st.active_epoch.load(std::memory_order_relaxed) + 1U;
       if (epoch == 0)
         epoch = 1U;
-      st.active_epoch.store(epoch, std::memory_order_release);
+      st.active_epoch.store(epoch, std::memory_order_relaxed);
       st.guard_start.store(guard_start, std::memory_order_relaxed);
       st.guard_end.store(guard_end, std::memory_order_relaxed);
-      st.use_sigqueue.store(true, std::memory_order_release);
+      st.owner_pid.store(pid, std::memory_order_relaxed);
+      st.use_sigqueue.store(true, std::memory_order_relaxed);
       st.conflict.store(0U, std::memory_order_relaxed);
       st.entered.store(0U, std::memory_order_relaxed);
       st.exited.store(0U, std::memory_order_relaxed);
-      st.phase.store(1, std::memory_order_release);
+      st.peer_count.store(0U, std::memory_order_relaxed);
+      st.phase.store(1, std::memory_order_relaxed);
+      st.active.store(true, std::memory_order_seq_cst);
 
       pid_t sent_tids[quiesce_detail::kMaxPeerThreads]{};
       bool sent_alive[quiesce_detail::kMaxPeerThreads]{};
@@ -391,20 +437,28 @@ public:
             dispatch_ok = false;
             break;
           }
+          const size_t slot = sent_count;
+          st.peer_acked_epoch[slot].store(0U, std::memory_order_relaxed);
+          st.peer_tids[slot].store(tid, std::memory_order_release);
+          st.peer_count.store(static_cast<uint32_t>(slot + 1U),
+                              std::memory_order_release);
           bool used_sq = true;
           const long rc = quiesce_detail::send_quiesce_signal(
-              pid, tid, sig_, epoch, uid, &used_sq);
-          if (!used_sq)
-            st.use_sigqueue.store(false, std::memory_order_release);
+              st, pid, tid, sig_, epoch, uid, &used_sq);
           if (rc == 0) {
             sent_tids[sent_count] = tid;
             sent_alive[sent_count] = true;
             ++sent_count;
             ++expected;
             added_any = true;
-          } else if (rc != -ESRCH) {
-            dispatch_ok = false;
-            break;
+          } else {
+            st.peer_tids[slot].store(0, std::memory_order_release);
+            st.peer_count.store(static_cast<uint32_t>(sent_count),
+                                std::memory_order_release);
+            if (rc != -ESRCH) {
+              dispatch_ok = false;
+              break;
+            }
           }
         }
         if (!dispatch_ok || !added_any) {
@@ -462,8 +516,10 @@ public:
       }
 
       if (!dispatch_ok) {
+        if (sent_count > 0)
+          st.keep_handler_installed = true;
         paused_ = true;
-        all_entered_ = false;
+        all_entered_ = sent_count == 0;
         release();
         return false;
       }
@@ -475,7 +531,13 @@ public:
         return true;
       }
 
-      resume_peers(true, false);
+      if (!resume_peers(true, false)) {
+        st.keep_handler_installed = true;
+        paused_ = false;
+        all_entered_ = false;
+        release();
+        return false;
+      }
 #if defined(__linux__) &&                                                      \
     (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
       (void)lifecycle_detail::raw_call(__NR_sched_yield);
@@ -490,10 +552,10 @@ public:
 
   void release() {
     if (paused_) {
-      resume_peers(all_entered_, true);
+      (void)resume_peers(all_entered_, true);
       paused_ = false;
     } else if (sig_ >= 0) {
-      resume_peers(all_entered_, true);
+      (void)resume_peers(all_entered_, true);
     }
     acquired_ = false;
     all_entered_ = false;
@@ -505,13 +567,28 @@ public:
   }
 
 private:
-  static void resume_peers(bool all_entered, bool uninstall_handler) {
+  static bool wait_handler_idle(quiesce_detail::QuiesceState &st,
+                                uint64_t timeout_ms) {
+    const uint64_t deadline = quiesce_detail::monotonic_ms() + timeout_ms;
+    while (st.in_handler.load(std::memory_order_seq_cst) != 0) {
+      if (quiesce_detail::monotonic_ms() >= deadline)
+        return false;
+#if defined(__linux__) &&                                                      \
+    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
+      (void)lifecycle_detail::raw_call(__NR_sched_yield);
+#endif
+    }
+    return true;
+  }
+
+  static bool resume_peers(bool all_entered, bool uninstall_handler) {
     quiesce_detail::QuiesceState &st = quiesce_detail::state();
+    st.active.store(false, std::memory_order_seq_cst);
     st.phase.store(2, std::memory_order_release);
     const uint64_t deadline = quiesce_detail::monotonic_ms() + 50ULL;
     while (st.exited.load(std::memory_order_acquire) <
                st.entered.load(std::memory_order_acquire) ||
-           st.in_handler.load(std::memory_order_acquire) != 0) {
+           st.in_handler.load(std::memory_order_seq_cst) != 0) {
       if (quiesce_detail::monotonic_ms() >= deadline)
         break;
 #if defined(__linux__) &&                                                      \
@@ -521,12 +598,18 @@ private:
     }
     const bool settled = st.exited.load(std::memory_order_acquire) >=
                              st.entered.load(std::memory_order_acquire) &&
-                         st.in_handler.load(std::memory_order_acquire) == 0;
+                         st.in_handler.load(std::memory_order_seq_cst) == 0;
     st.phase.store(0, std::memory_order_release);
-    if (uninstall_handler && all_entered && settled && st.installed_sig >= 0) {
+    if (!all_entered || !settled ||
+        !st.use_sigqueue.load(std::memory_order_acquire)) {
+      st.keep_handler_installed = true;
+    }
+    if (uninstall_handler && all_entered && settled &&
+        !st.keep_handler_installed && st.installed_sig >= 0) {
       (void)sigaction(st.installed_sig, &st.old_action, nullptr);
       st.installed_sig = -1;
     }
+    return settled;
   }
 
   bool locked_ = false;

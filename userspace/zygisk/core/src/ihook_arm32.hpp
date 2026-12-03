@@ -840,6 +840,9 @@ inline void write_t32(uint8_t *out, size_t offset, uint16_t hw1, uint16_t hw2) {
   // TBB / TBH
   if ((insn & 0xfff0fff0U) == 0xe8d0f000U ||
       (insn & 0xfff0fff0U) == 0xe8d0f010U) {
+    const unsigned rm = hw2 & 0xfU;
+    if (rm == 13U || rm == 15U)
+      return Error::Unsupported;
     out->kind = Kind::ThumbTb32;
     out->target = pc;
     if ((hw1 & 0xfU) == 15U)
@@ -2004,9 +2007,12 @@ namespace detail {
       detail::write_t32(out, cur + 8U, static_cast<uint16_t>(0xeb00U | base),
                         static_cast<uint16_t>((uint32_t{ry} << 8U) |
                                               (uint32_t{h_bit} << 6U) | rm));
+      const uint16_t sp_imm5 =
+          rn == 13U ? static_cast<uint16_t>(h_bit != 0U ? 6U : 12U) : 0U;
       detail::write_u16(
           out, cur + 12U,
           static_cast<uint16_t>((h_bit != 0U ? 0x8800U : 0x7800U) |
+                                (uint32_t{sp_imm5} << 6U) |
                                 (uint32_t{ry} << 3U) | ry));
       detail::write_u16(out, cur + 14U, 0xbf00U);
       detail::write_t32(
