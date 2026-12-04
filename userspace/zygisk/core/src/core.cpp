@@ -1395,6 +1395,62 @@ int zygisk_inject_decision(int uid) {
   return dec;
 }
 
+bool zygisk_process_on_denylist() {
+  const uint64_t snapshot = g_process_flags.load(std::memory_order_acquire);
+  const uint64_t owner = static_cast<uint32_t>(getpid());
+  if ((snapshot >> 32) != owner)
+    return false;
+  return (static_cast<uint32_t>(snapshot) & zygisk::PROCESS_ON_DENYLIST) != 0;
+}
+
+bool zygisk_modules_force_denylist_unmount() {
+  constexpr uint32_t kBit = 1u
+                            << static_cast<int>(zygisk::FORCE_DENYLIST_UNMOUNT);
+  for (const auto &m : g_modules) {
+    if ((m.option & kBit) != 0)
+      return true;
+  }
+  return false;
+}
+
+bool zygisk_enter_clean_mount_ns() {
+  if (g_monitor_zygote_generation == 0)
+    return false;
+  int s = connect_zygiskd();
+  if (s < 0) {
+    LOGE("clean-mnt-ns: cannot request daemon switch: %s", strerror(errno));
+    return false;
+  }
+  volatile int32_t kernel_status = -EAGAIN;
+  const uint8_t req = static_cast<uint8_t>(ZdRequest::InstallCleanMountNs);
+  zygiskd::InstallCleanMountNsRequest payload{};
+  payload.generation = g_monitor_zygote_generation;
+  payload.reserved = 0;
+  payload.user_status_ptr =
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&kernel_status));
+  uint8_t ack = zygiskd::kCleanMountNsAckFailed;
+  const bool ok = write_all(s, &req, sizeof(req)) &&
+                  write_all(s, &payload, sizeof(payload)) &&
+                  read_all(s, &ack, sizeof(ack));
+  close(s);
+
+  if (!ok || ack == zygiskd::kCleanMountNsAckDisabled)
+    return false;
+  const int32_t status = kernel_status;
+  if (ack != zygiskd::kCleanMountNsAckScheduled || status != 0) {
+    if (ack == zygiskd::kCleanMountNsAckScheduled && status != 0 &&
+        status != -ECANCELED) {
+      LOGE("clean-mnt-ns: kernel switch failed: %s (%d)",
+           strerror(status < 0 ? -status : status), status);
+    }
+    return false;
+  }
+
+  LOGI("clean-mnt-ns: switched to clean mount namespace (gen=%u)",
+       g_monitor_zygote_generation);
+  return true;
+}
+
 extern "C" [[noreturn]] void yz_self_unmap_tail(void *base, size_t span,
                                                 CoreUnmapFunction unmap);
 

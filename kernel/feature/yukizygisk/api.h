@@ -41,6 +41,9 @@ int ksu_yukizygisk_get_runtime(struct yz_runtime_record *entries, u32 capacity,
 int ksu_yukizygisk_report_runtime(const struct yz_runtime_report_cmd *report);
 int ksu_yukizygisk_get_exit_history_fd(void __user *arg);
 int ksu_yukizygisk_get_health(void __user *arg);
+int ksu_yukizygisk_set_clean_mnt_ns(void __user *arg);
+int ksu_yukizygisk_install_clean_mnt_ns(void __user *arg);
+bool ksu_yukizygisk_consume_clean_mnt_ns(struct task_struct *task);
 
 int yz_endpoint_init(void);
 void yz_endpoint_exit(void);
@@ -48,6 +51,7 @@ void yz_endpoint_invalidate(void);
 void yz_endpoint_enable(void);
 void yz_endpoint_suspend(void);
 bool yz_endpoint_supported(void);
+u8 yz_runtime_task_abi(struct task_struct *task);
 int yz_endpoint_install_fd(u32 abi);
 int yz_endpoint_get_fd(void __user *arg);
 int yz_endpoint_register(void __user *arg);

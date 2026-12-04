@@ -3,7 +3,10 @@
 #include "crash_monitor.hpp"
 #include "exit_history.hpp"
 #include "log.hpp"
+#include "mount_ns.hpp"
 #include "native_modules.hpp"
+#include "uapi/feature.h"
+#include "uapi/supercall.h"
 #include "uapi/yukizygisk.h"
 #include "userspace/zygisk/daemon_state.hpp"
 #include "userspace/zygisk/endpoint.hpp"
@@ -1215,6 +1218,154 @@ RuntimeSnapshot query_runtime_snapshot() {
   return snapshot;
 }
 
+struct CleanMountNsEntry {
+  uint32_t generation = 0;
+  bool ready = false;
+};
+
+std::vector<CleanMountNsEntry> g_clean_ns_entries;
+
+bool kernel_umount_enabled() {
+  ksu_get_feature_cmd cmd{};
+  cmd.feature_id = KSU_FEATURE_KERNEL_UMOUNT;
+  if (ksud::ksuctl(KSU_IOCTL_GET_FEATURE, &cmd) != 0)
+    return false;
+  return cmd.supported != 0 && cmd.value != 0;
+}
+
+std::vector<std::string> query_try_umount_targets() {
+  std::string buffer(16384, '\0');
+  ksu_list_try_umount_cmd cmd{};
+  cmd.arg =
+      static_cast<__aligned_u64>(reinterpret_cast<uintptr_t>(buffer.data()));
+  cmd.buf_size = static_cast<uint32_t>(buffer.size());
+  if (ksud::ksuctl(KSU_IOCTL_LIST_TRY_UMOUNT, &cmd) != 0)
+    return {};
+  const size_t len = strnlen(buffer.data(), buffer.size());
+  return yukizygisk::mount_ns::parse_try_umount_list(
+      std::string_view(buffer.data(), len));
+}
+
+pid_t find_zygote_pid_and_prune_clean_ns(uint32_t generation) {
+  if (generation == 0)
+    return -1;
+  const RuntimeSnapshot snapshot = query_runtime_snapshot();
+  g_clean_ns_entries.erase(
+      std::remove_if(
+          g_clean_ns_entries.begin(), g_clean_ns_entries.end(),
+          [&snapshot](const CleanMountNsEntry &entry) {
+            const bool alive = std::any_of(
+                snapshot.records.begin(), snapshot.records.end(),
+                [&entry](const auto &record) {
+                  return record.kind == YZ_RUNTIME_KIND_ZYGOTE &&
+                         record.abi == kRuntimeAbi &&
+                         record.module_id[0] == '\0' &&
+                         record.generation == entry.generation &&
+                         (record.state == YZ_RUNTIME_STATE_REDIRECTED ||
+                          record.state == YZ_RUNTIME_STATE_INJECTED);
+                });
+            if (!alive && entry.ready) {
+              yz_clean_mnt_ns_cmd cmd{};
+              cmd.abi = kRuntimeAbi;
+              cmd.generation = entry.generation;
+              cmd.fd = -1;
+              cmd.reserved = 0;
+              (void)ksud::ksuctl(KSU_IOCTL_YZ_SET_CLEAN_MNT_NS, &cmd);
+            }
+            return !alive;
+          }),
+      g_clean_ns_entries.end());
+
+  for (const auto &record : snapshot.records) {
+    if (record.kind == YZ_RUNTIME_KIND_ZYGOTE && record.abi == kRuntimeAbi &&
+        record.module_id[0] == '\0' && record.generation == generation &&
+        record.pid > 0 && record.pid <= static_cast<uint32_t>(INT32_MAX) &&
+        (record.state == YZ_RUNTIME_STATE_REDIRECTED ||
+         record.state == YZ_RUNTIME_STATE_INJECTED)) {
+      return static_cast<pid_t>(record.pid);
+    }
+  }
+  return -1;
+}
+
+void drop_clean_ns_entry_local(uint32_t generation) {
+  g_clean_ns_entries.erase(
+      std::remove_if(g_clean_ns_entries.begin(), g_clean_ns_entries.end(),
+                     [generation](const CleanMountNsEntry &entry) {
+                       return entry.generation == generation;
+                     }),
+      g_clean_ns_entries.end());
+}
+
+bool ensure_clean_mount_ns(uint32_t generation) {
+  if (generation == 0)
+    return false;
+  for (const auto &entry : g_clean_ns_entries) {
+    if (entry.generation == generation)
+      return entry.ready;
+  }
+
+  const pid_t zygote_pid = find_zygote_pid_and_prune_clean_ns(generation);
+  if (zygote_pid <= 0) {
+    DLOGE("clean mnt_ns: no active zygote for gen=%u", generation);
+    return false;
+  }
+
+  const std::vector<std::string> extra_targets = query_try_umount_targets();
+  const int ns_fd =
+      yukizygisk::mount_ns::build_clean_mount_ns_fd(zygote_pid, extra_targets);
+  if (ns_fd < 0) {
+    DLOGE("clean mnt_ns: build failed for zygote pid=%d gen=%u: %s",
+          static_cast<int>(zygote_pid), generation, strerror(errno));
+    g_clean_ns_entries.push_back({generation, false});
+    return false;
+  }
+
+  yz_clean_mnt_ns_cmd cmd{};
+  cmd.abi = kRuntimeAbi;
+  cmd.generation = generation;
+  cmd.fd = ns_fd;
+  cmd.reserved = 0;
+  const int ret = ksud::ksuctl(KSU_IOCTL_YZ_SET_CLEAN_MNT_NS, &cmd);
+  const int saved_errno = errno;
+  close(ns_fd);
+  if (ret != 0) {
+    DLOGE("clean mnt_ns: kernel register failed gen=%u: %s", generation,
+          strerror(saved_errno));
+    if (saved_errno != EAGAIN)
+      g_clean_ns_entries.push_back({generation, false});
+    return false;
+  }
+
+  g_clean_ns_entries.push_back({generation, true});
+  DLOGI("clean mnt_ns: cached for zygote pid=%d gen=%u",
+        static_cast<int>(zygote_pid), generation);
+  return true;
+}
+
+void clear_clean_mount_ns(uint32_t generation) {
+  if (generation == 0)
+    return;
+  bool was_ready = false;
+  for (const auto &entry : g_clean_ns_entries) {
+    if (entry.generation == generation && entry.ready) {
+      was_ready = true;
+      break;
+    }
+  }
+  drop_clean_ns_entry_local(generation);
+  if (!was_ready)
+    return;
+
+  yz_clean_mnt_ns_cmd cmd{};
+  cmd.abi = kRuntimeAbi;
+  cmd.generation = generation;
+  cmd.fd = -1;
+  cmd.reserved = 0;
+  (void)ksud::ksuctl(KSU_IOCTL_YZ_SET_CLEAN_MNT_NS, &cmd);
+  DLOGI("clean mnt_ns: cleared on zygote exit gen=%u", generation);
+}
+
 bool have_live_runtime_consumers() {
   const auto snapshot = query_runtime_snapshot();
   if (snapshot.capabilities == 0)
@@ -2076,6 +2227,45 @@ void handle_client(int client) {
     write_exact(client, &ok, sizeof(ok));
     break;
   }
+  case zygiskd::Request::InstallCleanMountNs: {
+    zygiskd::InstallCleanMountNsRequest req{};
+    uint8_t ack = zygiskd::kCleanMountNsAckFailed;
+    if (reader.read_exact(&req, sizeof(req)) && req.reserved == 0 &&
+        req.generation != 0 && req.user_status_ptr != 0) {
+      struct ucred cr{};
+      socklen_t crlen = sizeof(cr);
+      if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cr, &crlen) == 0 &&
+          cr.pid > 0 && cr.uid == 0) {
+        if (!kernel_umount_enabled()) {
+          ack = zygiskd::kCleanMountNsAckDisabled;
+        } else if (ensure_clean_mount_ns(req.generation)) {
+          yz_install_clean_mnt_ns_cmd cmd{};
+          cmd.abi = kRuntimeAbi;
+          cmd.pid = static_cast<uint32_t>(cr.pid);
+          cmd.generation = req.generation;
+          cmd.reserved = 0;
+          cmd.user_status_ptr = req.user_status_ptr;
+          int ret = ksud::ksuctl(KSU_IOCTL_YZ_INSTALL_CLEAN_MNT_NS, &cmd);
+          int install_errno = ret == 0 ? 0 : errno;
+          if (ret != 0 &&
+              (install_errno == ESTALE || install_errno == ENOENT)) {
+            drop_clean_ns_entry_local(req.generation);
+            if (ensure_clean_mount_ns(req.generation)) {
+              ret = ksud::ksuctl(KSU_IOCTL_YZ_INSTALL_CLEAN_MNT_NS, &cmd);
+              install_errno = ret == 0 ? 0 : errno;
+            }
+          }
+          if (ret == 0) {
+            ack = zygiskd::kCleanMountNsAckScheduled;
+          } else if (install_errno == ECANCELED) {
+            ack = zygiskd::kCleanMountNsAckDisabled;
+          }
+        }
+      }
+    }
+    write_exact(client, &ack, sizeof(ack));
+    break;
+  }
   default:
     break;
   }
@@ -2198,6 +2388,8 @@ bool nl_receive_one(int fd) {
       if (nlh->nlmsg_len >= NLMSG_LENGTH(sizeof(yz_zygote_exit_event))) {
         yz_zygote_exit_event event{};
         memcpy(&event, ev, sizeof(event));
+        if (event.abi == kRuntimeAbi)
+          clear_clean_mount_ns(event.generation);
         g_crash_monitor.on_exit(event);
       }
     }

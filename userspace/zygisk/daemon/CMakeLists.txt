@@ -25,6 +25,7 @@ add_executable(${ZYGISKD_TARGET}
     crash_monitor.cpp
     exit_history.cpp
     log.cpp
+    mount_ns.cpp
     zygiskd.cpp
     standalone.cpp
     # Resolves libc++abi's __cxa_demangle reference locally so the real demangler

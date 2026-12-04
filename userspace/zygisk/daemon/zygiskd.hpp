@@ -31,7 +31,19 @@ enum class Request : uint8_t {
   ReportZygoteModule = 26,
   GetModuleLoadState = 27, // -> uint8_t: 0 available, 1 suspended, 2 invalid.
   GetHealth = 28,
+  InstallCleanMountNs = 37,
 };
+
+struct InstallCleanMountNsRequest {
+  uint32_t generation;
+  uint32_t reserved;
+  uint64_t user_status_ptr;
+};
+static_assert(sizeof(InstallCleanMountNsRequest) == 16);
+
+inline constexpr uint8_t kCleanMountNsAckFailed = 0;
+inline constexpr uint8_t kCleanMountNsAckScheduled = 1;
+inline constexpr uint8_t kCleanMountNsAckDisabled = 2;
 
 enum class LogLevel : uint8_t {
   Debug = 0,

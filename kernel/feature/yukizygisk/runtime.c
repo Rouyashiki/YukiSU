@@ -633,3 +633,47 @@ bool yz_parse_zygote_args(struct mm_struct *mm, char *socket_name,
 		yz_copy_name(socket_name, socket_name_len, "zygote");
 	return found;
 }
+
+u8 yz_runtime_task_abi(struct task_struct *task)
+{
+	unsigned long irqflags;
+	struct {
+		pid_t pid;
+		u64 start;
+	} lineage[4];
+	u32 i, n = 0, level;
+	u8 abi = YZ_RUNTIME_ABI_UNKNOWN;
+
+	/* App children inherit a zygote's logical runtime ABI. In particular,
+	 * Tango's ARM32 guest must not be classified by its ARM64 host task. */
+	rcu_read_lock();
+	while (task && n < ARRAY_SIZE(lineage)) {
+		lineage[n].pid = task->tgid;
+		lineage[n++].start =
+		    READ_ONCE(task->group_leader->start_boottime);
+		if (task->tgid == 1)
+			break;
+		task = rcu_dereference(task->real_parent);
+	}
+	rcu_read_unlock();
+	spin_lock_irqsave(&yz_runtime_lock, irqflags);
+	for (level = 0; level < n && !abi; level++) {
+		u32 newest = 0;
+
+		for (i = 0; i < YZ_RUNTIME_RECORD_MAX; i++) {
+			const struct yz_runtime_slot *entry =
+			    &yz_runtime_records[i];
+
+			if (entry->record.pid == lineage[level].pid &&
+			    !entry->record.module_id[0] &&
+			    entry->start_boottime == lineage[level].start &&
+			    (!abi ||
+			     (s32)(entry->record.generation - newest) > 0)) {
+				newest = entry->record.generation;
+				abi = entry->record.abi;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&yz_runtime_lock, irqflags);
+	return abi;
+}

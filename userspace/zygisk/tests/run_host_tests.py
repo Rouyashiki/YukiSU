@@ -33,7 +33,12 @@ netlink = r'''
 struct Packet { std::vector<char> data; uint32_t sender = 0; int error = 0; };
 static std::deque<Packet> packets;
 static uint32_t g_event_generation = 123;
+static constexpr uint8_t kRuntimeAbi = 2;
 static std::vector<uint32_t> generations;
+static std::vector<uint32_t> cleared_ns_generations;
+static void clear_clean_mount_ns(uint32_t generation) {
+    cleared_ns_generations.push_back(generation);
+}
 static ssize_t fake_recvfrom(int, void *buffer, size_t capacity, int flags,
                              sockaddr *address, socklen_t *length) {
     assert((flags & MSG_DONTWAIT) != 0);
@@ -49,7 +54,8 @@ static ssize_t fake_recvfrom(int, void *buffer, size_t capacity, int flags,
     memcpy(buffer, packet.data.data(), packet.data.size());
     return static_cast<ssize_t>(packet.data.size());
 }
-static void enqueue(uint32_t type, uint32_t generation, uint32_t sender = 0) {
+static void enqueue(uint32_t type, uint32_t generation, uint32_t sender = 0,
+                    uint8_t abi = kRuntimeAbi) {
     Packet packet;
     packet.sender = sender;
     packet.data.resize(NLMSG_SPACE(sizeof(yz_zygote_exit_event)));
@@ -60,6 +66,7 @@ static void enqueue(uint32_t type, uint32_t generation, uint32_t sender = 0) {
     yz_zygote_exit_event event{};
     event.event.type = type;
     event.generation = generation;
+    event.abi = abi;
     memcpy(packet.data.data(), &header, sizeof(header));
     memcpy(packet.data.data() + NLMSG_HDRLEN, &event, sizeof(event));
     packets.push_back(packet);
@@ -84,12 +91,13 @@ int main() {
     enqueue(YZ_EV_ZYGOTE_EXIT, 99, 1234);
     enqueue(YZ_EV_ZYGOTE_EXIT, 6);
     reinterpret_cast<nlmsghdr *>(packets.back().data.data())->nlmsg_seq = 0;
-    enqueue(YZ_EV_ZYGOTE_EXIT, 7);
+    enqueue(YZ_EV_ZYGOTE_EXIT, 7, 0, kRuntimeAbi);
     packets.push_back({{}, 0, EINTR});
-    enqueue(YZ_EV_ZYGOTE_EXIT, 8);
+    enqueue(YZ_EV_ZYGOTE_EXIT, 8, 0, 1);
     nl_drain(1);
     assert(packets.empty());
     assert((generations == std::vector<uint32_t>{7, 8}));
+    assert((cleared_ns_generations == std::vector<uint32_t>{7}));
     nl_drain(1);
     std::cout << "PASS: kernel event backlog, sender validation and interrupted receive\n";
 }

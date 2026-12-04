@@ -27,6 +27,9 @@
 #include "policy/allowlist.h"
 #include "policy/feature.h"
 #include "feature/kernel_umount.h"
+#ifdef CONFIG_KSU_YUKIZYGISK
+#include "feature/yukizygisk/api.h"
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 #include "klog.h" // IWYU pragma: keep
 #include "ksu.h"
 #include "kasumi_proc_read_hooks.h"
@@ -59,6 +62,11 @@ static const struct ksu_feature_handler kernel_umount_handler = {
     .get_handler = kernel_umount_feature_get,
     .set_handler = kernel_umount_feature_set,
 };
+
+bool ksu_is_kernel_umount_enabled(void)
+{
+	return READ_ONCE(ksu_kernel_umount_enabled);
+}
 
 bool ksu_is_unshare_mnt_enabled(void)
 {
@@ -496,6 +504,12 @@ int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
 	struct file *mountinfo;
 	struct umount_tw *tw;
 	bool fallback_safe;
+
+#ifdef CONFIG_KSU_YUKIZYGISK
+	if (ksu_yukizygisk_consume_clean_mnt_ns(current)) {
+		return 0;
+	}
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 
 	// if there isn't any module mounted, just ignore it!
 	if (!ksu_module_mounted) {

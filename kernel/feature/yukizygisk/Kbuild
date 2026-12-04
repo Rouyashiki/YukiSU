@@ -14,6 +14,7 @@ kernelsu-objs += feature/yukizygisk/events.o
 kernelsu-objs += feature/yukizygisk/process_exit.o
 kernelsu-objs += feature/yukizygisk/exit_history.o
 kernelsu-objs += feature/yukizygisk/fd_handoff.o
+kernelsu-objs += feature/yukizygisk/mount_ns.o
 
 ifneq ($(shell grep -A3 'sched_process_exit,' $(srctree)/include/trace/events/sched.h | grep -c 'bool group_dead'),0)
 ccflags-y += -DYZ_EXIT_HAS_GROUP_DEAD

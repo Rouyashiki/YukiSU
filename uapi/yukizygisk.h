@@ -486,6 +486,25 @@ struct yz_runtime_report_cmd {
 #include "fixed_policy.h"
 #define KSU_IOCTL_YZ_GET_FIXED_POLICY _IOC(_IOC_READ, 'K', 95, 0)
 
+#define KSU_IOCTL_YZ_SET_CLEAN_MNT_NS _IOC(_IOC_WRITE, 'K', 90, 0)
+
+struct yz_clean_mnt_ns_cmd {
+  __u32 abi;
+  __u32 generation;
+  __s32 fd; /* >= 0: set/replace ABI slot; -1: clear ABI slot */
+  __u32 reserved;
+};
+
+#define KSU_IOCTL_YZ_INSTALL_CLEAN_MNT_NS _IOC(_IOC_WRITE, 'K', 91, 0)
+
+struct yz_install_clean_mnt_ns_cmd {
+  __u32 abi;
+  __u32 pid;
+  __u32 generation;
+  __u32 reserved;
+  __u64 user_status_ptr; /* pointer to userspace s32 receiving 0 or -errno */
+};
+
 enum yz_memory_type {
   /* Zero preserves anonymous loading with older daemons. */
   YZ_MEMORY_ANONYMOUS = 0,

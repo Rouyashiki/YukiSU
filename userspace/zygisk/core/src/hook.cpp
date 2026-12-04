@@ -413,6 +413,29 @@ bool yz_app_zygote_can_unmap(JNIEnv *env, jstring nice_name, jint uid) {
   return named_app_zygote && app_uid;
 }
 
+bool is_app_uid(int uid) {
+  if (uid < 0)
+    return false;
+  const int app_id = uid % 100000;
+  return app_id >= 10000 && app_id <= 19999;
+}
+
+void prepare_app_child_mount_clean(int uid) {
+  /* webview_zygote (UID 1053) and non-app system UIDs stay on upstream
+   * kernel_umount governed by the superuser allowlist/umount profile. */
+  const bool isolated = is_isolated(uid);
+  if (!isolated && !is_app_uid(uid))
+    return;
+  if (!isolated && !zygisk_process_on_denylist() &&
+      !zygisk_modules_force_denylist_unmount())
+    return;
+  if (current_thread_count() != 1) {
+    ZLOGI("clean-mnt-ns: deferring to kernel_umount (threads!=1)");
+    return;
+  }
+  (void)zygisk_enter_clean_mount_ns();
+}
+
 void finish_app_child(JNIEnv *env, bool can_unmap, bool isolated) {
   // Retire child-only state; zygotes that inject descendants keep their hooks.
   if (!can_unmap)
@@ -652,6 +675,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            } else if (ctx.pid == 0) {
              close_inherited_module_fds();
            }
+           if (ctx.pid == 0)
+             prepare_app_child_mount_clean(uid);
            auto orig = reinterpret_cast<jint (*)(
                JNIEnv *, jclass, jint, jint, jintArray, jint, jobjectArray,
                jint, jstring, jstring, jintArray, jintArray, jboolean, jstring,
@@ -719,6 +744,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            } else if (ctx.pid == 0) {
              close_inherited_module_fds();
            }
+           if (ctx.pid == 0)
+             prepare_app_child_mount_clean(uid);
            reconcile_fifo_ui_scheduler(&ctx, fifo_ui,
                                        is_top_app == JNI_TRUE &&
                                            use_fifo_ui == JNI_TRUE);
@@ -788,6 +815,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            } else if (ctx.pid == 0) {
              close_inherited_module_fds(); // isolated: drop inherited leaks
            }
+           if (ctx.pid == 0)
+             prepare_app_child_mount_clean(uid);
            auto orig = reinterpret_cast<jint (*)(
                JNIEnv *, jclass, jint, jint, jintArray, jint, jobjectArray,
                jint, jstring, jstring, jintArray, jintArray, jboolean, jstring,
@@ -856,6 +885,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            } else if (ctx.pid == 0) {
              close_inherited_module_fds();
            }
+           if (ctx.pid == 0)
+             prepare_app_child_mount_clean(uid);
            reconcile_fifo_ui_scheduler(&ctx, fifo_ui,
                                        is_top_app == JNI_TRUE &&
                                            use_fifo_ui == JNI_TRUE);
@@ -919,6 +950,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
            }
+           prepare_app_child_mount_clean(uid);
            reinterpret_cast<void (*)(
                JNIEnv *, jclass, jint, jint, jintArray, jint, jobjectArray,
                jint, jstring, jstring, jboolean, jstring, jstring, jboolean,
@@ -970,6 +1002,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
            }
+           prepare_app_child_mount_clean(uid);
            reinterpret_cast<void (*)(
                JNIEnv *, jclass, jint, jint, jintArray, jint, jobjectArray,
                jint, jstring, jstring, jboolean, jstring, jstring, jboolean,
@@ -1023,6 +1056,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
            }
+           prepare_app_child_mount_clean(uid);
            reinterpret_cast<void (*)(
                JNIEnv *, jclass, jint, jint, jint, jintArray, jint,
                jobjectArray, jint, jstring, jstring, jboolean, jstring, jstring,

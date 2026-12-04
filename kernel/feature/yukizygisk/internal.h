@@ -106,6 +106,8 @@ void yz_fd_handoff_init(void);
 void yz_fd_handoff_exit(void);
 void yz_fd_handoff_release(struct task_struct *task);
 void yz_fd_handoff_cancel_all(void);
+void yz_mount_ns_release_task(struct task_struct *task);
+void yz_mount_ns_clear_all(void);
 
 struct yz_early_packet_state {
 	int packet_fd;

@@ -13,6 +13,9 @@ void zygisk_cleanup_tango_stub();
 uint32_t zygisk_snapshot_process_flags(int uid);
 /* 0=inject, 1=inject+umount, 2=skip+umount. */
 int zygisk_inject_decision(int uid);
+bool zygisk_process_on_denylist();
+bool zygisk_modules_force_denylist_unmount();
+bool zygisk_enter_clean_mount_ns();
 struct CoreCleanupResult {
   bool jni_restored = false;
   bool plt_pending = false;

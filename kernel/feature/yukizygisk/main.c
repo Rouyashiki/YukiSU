@@ -97,6 +97,7 @@ int yz_feature_set_enabled(bool enabled)
 		WRITE_ONCE(yukizygisk_enabled, true);
 	} else {
 		WRITE_ONCE(yukizygisk_enabled, false);
+		yz_mount_ns_clear_all();
 		smp_store_release(&yz_early_ready, false);
 		yz_endpoint_suspend();
 		yz_early_native_disable();
@@ -134,6 +135,7 @@ void ksu_yukizygisk_init(void)
 void ksu_yukizygisk_exit(void)
 {
 	yz_feature_set_enabled(false);
+	yz_mount_ns_clear_all();
 	yz_exec_exit();
 	yz_load_policy_exit();
 	yz_exit_history_exit();
