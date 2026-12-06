@@ -228,18 +228,46 @@ jobs:
         id: gpg_check
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_LEGACY_PRIVATE_KEY: ${{ secrets.GPG_LEGACY_PRIVATE_KEY }}
+          ENABLE_LEGACY_CI_UPDATE_VAR: ${{ vars.ENABLE_LEGACY_CI_UPDATE }}
+          ENABLE_LEGACY_CI_UPDATE_SECRET: ${{ secrets.ENABLE_LEGACY_CI_UPDATE }}
           PROD_KEYSTORE: ${{ secrets.KEYSTORE }}
         run: |
           if [ -n "$GPG_PRIVATE_KEY" ] && [ -n "$PROD_KEYSTORE" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
+            available=true
           else
-            echo "available=false" >> "$GITHUB_OUTPUT"
+            available=false
           fi
+          legacy_toggle="${ENABLE_LEGACY_CI_UPDATE_VAR:-${ENABLE_LEGACY_CI_UPDATE_SECRET:-true}}"
+          if [ "$legacy_toggle" != "false" ]; then
+            legacy_enabled=true
+          else
+            legacy_enabled=false
+          fi
+          if [ "$available" = "true" ] && [ "$legacy_enabled" = "true" ] && [ -n "$GPG_LEGACY_PRIVATE_KEY" ]; then
+            legacy_available=true
+          else
+            legacy_available=false
+          fi
+          {
+            echo "available=$available"
+            echo "legacy_enabled=$legacy_enabled"
+            echo "legacy_available=$legacy_available"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Require signing keys for main nightly
-        if: github.ref_name == 'main' && steps.gpg_check.outputs.available != 'true'
+        if: github.ref_name == 'main' && (steps.gpg_check.outputs.available != 'true' || (steps.gpg_check.outputs.legacy_enabled == 'true' && steps.gpg_check.outputs.legacy_available != 'true'))
+        env:
+          AVAILABLE: ${{ steps.gpg_check.outputs.available }}
+          LEGACY_ENABLED: ${{ steps.gpg_check.outputs.legacy_enabled }}
+          LEGACY_AVAILABLE: ${{ steps.gpg_check.outputs.legacy_available }}
         run: |
-          echo 'Production APK and GPG signing keys are required for main nightly builds.' >&2
+          if [ "$AVAILABLE" != "true" ]; then
+            echo 'Production APK and NIST P-521 GPG signing keys are required for main nightly builds.' >&2
+          fi
+          if [ "$LEGACY_ENABLED" = "true" ] && [ "$LEGACY_AVAILABLE" != "true" ]; then
+            echo 'Legacy Ed25519 GPG signing key (GPG_LEGACY_PRIVATE_KEY) is required while ENABLE_LEGACY_CI_UPDATE is enabled.' >&2
+          fi
           exit 1
 
       - name: Setup Android SDK
@@ -312,38 +340,85 @@ jobs:
             -S "$SIGN_KEY_PASSWORD" \
             --strip
 
-      - name: Import GPG key
+      - name: Import GPG keys
         if: steps.gpg_check.outputs.available == 'true'
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_LEGACY_PRIVATE_KEY: ${{ secrets.GPG_LEGACY_PRIVATE_KEY }}
+          GPG_LEGACY_PASSPHRASE: ${{ secrets.GPG_LEGACY_PASSPHRASE }}
+          LEGACY_AVAILABLE: ${{ steps.gpg_check.outputs.legacy_available }}
         run: |
-          mkdir -p ~/.gnupg && chmod 700 ~/.gnupg
-          echo "$GPG_PRIVATE_KEY" > key.asc
-          gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --import key.asc
-          rm -f key.asc
+          set -euo pipefail
+          umask 077
+          gnupghome_v2="$RUNNER_TEMP/gnupg-v2"
+          rm -rf "$gnupghome_v2"
+          mkdir -p "$gnupghome_v2"
+          chmod 700 "$gnupghome_v2"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | GNUPGHOME="$gnupghome_v2" gpg \
+            --batch --yes --pinentry-mode loopback \
+            --passphrase "$GPG_PASSPHRASE" --import
+          echo "GNUPGHOME_V2=$gnupghome_v2" >> "$GITHUB_ENV"
+
+          if [ "$LEGACY_AVAILABLE" = "true" ]; then
+            gnupghome_legacy="$RUNNER_TEMP/gnupg-legacy"
+            rm -rf "$gnupghome_legacy"
+            mkdir -p "$gnupghome_legacy"
+            chmod 700 "$gnupghome_legacy"
+            printf '%s\n' "$GPG_LEGACY_PRIVATE_KEY" | GNUPGHOME="$gnupghome_legacy" gpg \
+              --batch --yes --pinentry-mode loopback \
+              --passphrase "$GPG_LEGACY_PASSPHRASE" --import
+            echo "GNUPGHOME_LEGACY=$gnupghome_legacy" >> "$GITHUB_ENV"
+          fi
 
       - name: Sign APK with GPG
         if: steps.gpg_check.outputs.available == 'true'
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_LEGACY_PASSPHRASE: ${{ secrets.GPG_LEGACY_PASSPHRASE }}
+          LEGACY_AVAILABLE: ${{ steps.gpg_check.outputs.legacy_available }}
         run: |
-          cd dist
-          mapfile -t APKS < <(find . -maxdepth 1 -type f -name '*.apk')
+          set -euo pipefail
+          mapfile -t APKS < <(find dist -maxdepth 1 -type f -name '*.apk')
           test "${#APKS[@]}" -eq 1
           TG_APK_NAME=$(basename -- "${APKS[0]}")
           echo "TG_APK_NAME=$TG_APK_NAME" >> "$GITHUB_ENV"
-          if [[ "${APKS[0]}" != './app-release.apk' ]]; then
-            mv -- "${APKS[0]}" app-release.apk
+          if [[ "${APKS[0]}" != 'dist/app-release.apk' ]]; then
+            mv -- "${APKS[0]}" dist/app-release.apk
           fi
-          gpg --detach-sign --local-user 'C09CE484EEA3F2D88E9CDCC8EBDB0D663D7AB2F6!' \
+          test -s dist/app-release.apk
+
+          rm -rf dist-v2
+          mkdir -p dist-v2
+          cp -- dist/app-release.apk dist-v2/app-release.apk
+          GNUPGHOME="$GNUPGHOME_V2" gpg --detach-sign \
+            --local-user 'E8FC863C4CE036A4EB0A770B48926F583409B7A6!' \
             --digest-algo SHA512 \
             --batch --yes --pinentry-mode loopback \
-            --passphrase "${{ secrets.GPG_PASSPHRASE }}" \
-            --output app-release.sig app-release.apk
-          test -s app-release.apk
-          test -s app-release.sig
+            --passphrase "$GPG_PASSPHRASE" \
+            --output dist-v2/app-release.sig dist-v2/app-release.apk
+          test -s dist-v2/app-release.apk
+          test -s dist-v2/app-release.sig
 
-      - name: Upload build artifact
+          if [ "$LEGACY_AVAILABLE" = "true" ]; then
+            GNUPGHOME="$GNUPGHOME_LEGACY" gpg --detach-sign \
+              --local-user 'C09CE484EEA3F2D88E9CDCC8EBDB0D663D7AB2F6!' \
+              --digest-algo SHA512 \
+              --batch --yes --pinentry-mode loopback \
+              --passphrase "$GPG_LEGACY_PASSPHRASE" \
+              --output dist/app-release.sig dist/app-release.apk
+            test -s dist/app-release.sig
+          fi
+
+      - name: Upload v2 build artifact
         if: steps.gpg_check.outputs.available == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Manager-arm64-v8a-v2
+          path: dist-v2/
+
+      - name: Upload legacy build artifact
+        if: steps.gpg_check.outputs.legacy_available == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: Manager-arm64-v8a
@@ -357,12 +432,14 @@ jobs:
           CI_COMMIT_SHA: ${{ github.sha }}
           CI_RUN_ID: ${{ github.run_id }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_LEGACY_PASSPHRASE: ${{ secrets.GPG_LEGACY_PASSPHRASE }}
+          LEGACY_AVAILABLE: ${{ steps.gpg_check.outputs.legacy_available }}
         run: |
           set -euo pipefail
-          mapfile -t MANAGER_APKS < <(find dist -maxdepth 1 -type f -name '*.apk')
-          test "${#MANAGER_APKS[@]}" -eq 1
-          MANAGER_APK=${MANAGER_APKS[0]}
-          mkdir -p update-metadata
+          MANAGER_APK=dist-v2/app-release.apk
+          test -s "$MANAGER_APK"
+          rm -rf update-metadata-v2 update-metadata
+          mkdir -p update-metadata-v2
           if command -v apkanalyzer >/dev/null 2>&1; then
             CI_VERSION_CODE=$(apkanalyzer manifest version-code "$MANAGER_APK")
           else
@@ -395,21 +472,42 @@ jobs:
               "apk_sha256": hashlib.sha256(apk_path.read_bytes()).hexdigest(),
               "apk_size": apk_path.stat().st_size,
           }
-          Path("update-metadata/ci-update.json").write_text(
+          Path("update-metadata-v2/ci-update.json").write_text(
               json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n",
               encoding="utf-8",
           )
           PY
-          gpg --detach-sign --local-user 'C09CE484EEA3F2D88E9CDCC8EBDB0D663D7AB2F6!' \
+          GNUPGHOME="$GNUPGHOME_V2" gpg --detach-sign \
+            --local-user 'E8FC863C4CE036A4EB0A770B48926F583409B7A6!' \
             --digest-algo SHA512 \
             --batch --yes --pinentry-mode loopback \
             --passphrase "$GPG_PASSPHRASE" \
-            --output update-metadata/ci-update.sig update-metadata/ci-update.json
-          test -s update-metadata/ci-update.json
-          test -s update-metadata/ci-update.sig
+            --output update-metadata-v2/ci-update.sig update-metadata-v2/ci-update.json
+          test -s update-metadata-v2/ci-update.json
+          test -s update-metadata-v2/ci-update.sig
 
-      - name: Upload CI update metadata
+          if [ "$LEGACY_AVAILABLE" = "true" ]; then
+            mkdir -p update-metadata
+            cp -- update-metadata-v2/ci-update.json update-metadata/ci-update.json
+            GNUPGHOME="$GNUPGHOME_LEGACY" gpg --detach-sign \
+              --local-user 'C09CE484EEA3F2D88E9CDCC8EBDB0D663D7AB2F6!' \
+              --digest-algo SHA512 \
+              --batch --yes --pinentry-mode loopback \
+              --passphrase "$GPG_LEGACY_PASSPHRASE" \
+              --output update-metadata/ci-update.sig update-metadata/ci-update.json
+            test -s update-metadata/ci-update.json
+            test -s update-metadata/ci-update.sig
+          fi
+
+      - name: Upload v2 CI update metadata
         if: steps.gpg_check.outputs.available == 'true' && github.ref_name == 'main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Manager-update-metadata-v2
+          path: update-metadata-v2/
+
+      - name: Upload legacy CI update metadata
+        if: steps.gpg_check.outputs.legacy_available == 'true' && github.ref_name == 'main'
         uses: actions/upload-artifact@v7
         with:
           name: Manager-update-metadata
@@ -417,51 +515,74 @@ jobs:
 
       - name: Prepare Cloudflare Pages update payload
         if: steps.gpg_check.outputs.available == 'true' && github.ref_name == 'main'
+        env:
+          LEGACY_AVAILABLE: ${{ steps.gpg_check.outputs.legacy_available }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import os
           import shutil
           import zipfile
           from pathlib import Path
 
-          manager_apks = list(Path("dist").glob("*.apk"))
-          if len(manager_apks) != 1:
-              raise SystemExit(f"Expected one Manager APK, found {len(manager_apks)}")
+          def write_track(apk_dir: Path, metadata_dir: Path, target_dir: Path) -> None:
+              apk = apk_dir / "app-release.apk"
+              apk_signature = apk_dir / "app-release.sig"
+              metadata = metadata_dir / "ci-update.json"
+              metadata_signature = metadata_dir / "ci-update.sig"
+              for required in (apk, apk_signature, metadata, metadata_signature):
+                  if not required.is_file():
+                      raise SystemExit(f"Missing required payload input: {required}")
 
-          apk_signature = Path("dist/app-release.sig")
-          if not apk_signature.is_file():
-              raise SystemExit("Missing app-release.sig")
+              target_dir.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(metadata, target_dir / "ci-update.json")
+              shutil.copy2(metadata_signature, target_dir / "ci-update.sig")
+              with zipfile.ZipFile(
+                  target_dir / "Manager-arm64-v8a.zip",
+                  mode="w",
+                  compression=zipfile.ZIP_DEFLATED,
+                  compresslevel=9,
+              ) as archive:
+                  archive.write(apk, arcname="app-release.apk")
+                  archive.write(apk_signature, arcname="app-release.sig")
 
           payload = Path("pages-payload")
-          payload.mkdir(exist_ok=True)
-          shutil.copy2("update-metadata/ci-update.json", payload / "ci-update.json")
-          shutil.copy2("update-metadata/ci-update.sig", payload / "ci-update.sig")
-          with zipfile.ZipFile(
-              payload / "Manager-arm64-v8a.zip",
-              mode="w",
-              compression=zipfile.ZIP_DEFLATED,
-              compresslevel=9,
-          ) as archive:
-              archive.write(manager_apks[0], arcname="app-release.apk")
-              archive.write(apk_signature, arcname="app-release.sig")
+          if payload.exists():
+              shutil.rmtree(payload)
+          payload.mkdir()
+
+          write_track(Path("dist-v2"), Path("update-metadata-v2"), payload / "v2")
+          if os.environ.get("LEGACY_AVAILABLE") == "true":
+              write_track(Path("dist"), Path("update-metadata"), payload)
           PY
-          mapfile -t PAGES_FILES < <(
-            find pages-payload -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort
-          )
-          test "${#PAGES_FILES[@]}" -eq 3
-          test "${PAGES_FILES[0]}" = 'Manager-arm64-v8a.zip'
-          test "${PAGES_FILES[1]}" = 'ci-update.json'
-          test "${PAGES_FILES[2]}" = 'ci-update.sig'
-          mapfile -t ARCHIVE_FILES < <(
-            unzip -Z1 pages-payload/Manager-arm64-v8a.zip | LC_ALL=C sort
-          )
-          test "${#ARCHIVE_FILES[@]}" -eq 2
-          test "${ARCHIVE_FILES[0]}" = 'app-release.apk'
-          test "${ARCHIVE_FILES[1]}" = 'app-release.sig'
-          test -s pages-payload/ci-update.json
-          test -s pages-payload/ci-update.sig
-          test "$(stat -c '%s' pages-payload/Manager-arm64-v8a.zip)" \
-            -le $((25 * 1024 * 1024))
+
+          verify_track() {
+            local dir="$1"
+            mapfile -t TRACK_FILES < <(
+              find "$dir" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort
+            )
+            test "${#TRACK_FILES[@]}" -eq 3
+            test "${TRACK_FILES[0]}" = 'Manager-arm64-v8a.zip'
+            test "${TRACK_FILES[1]}" = 'ci-update.json'
+            test "${TRACK_FILES[2]}" = 'ci-update.sig'
+            mapfile -t ARCHIVE_FILES < <(
+              unzip -Z1 "$dir/Manager-arm64-v8a.zip" | LC_ALL=C sort
+            )
+            test "${#ARCHIVE_FILES[@]}" -eq 2
+            test "${ARCHIVE_FILES[0]}" = 'app-release.apk'
+            test "${ARCHIVE_FILES[1]}" = 'app-release.sig'
+            test -s "$dir/ci-update.json"
+            test -s "$dir/ci-update.sig"
+            test "$(stat -c '%s' "$dir/Manager-arm64-v8a.zip")" -le $((25 * 1024 * 1024))
+          }
+
+          verify_track pages-payload/v2
+          if [ "$LEGACY_AVAILABLE" = "true" ]; then
+            verify_track pages-payload
+          else
+            mapfile -t ROOT_FILES < <(find pages-payload -mindepth 1 -maxdepth 1 -type f)
+            test "${#ROOT_FILES[@]}" -eq 0
+          fi
 
       - name: Deploy CI update payload to Cloudflare Pages
         if: steps.gpg_check.outputs.available == 'true' && github.ref_name == 'main'
@@ -478,6 +599,11 @@ jobs:
           if [[ "$TG_APK_NAME" != 'app-release.apk' ]]; then
             mv -- dist/app-release.apk "dist/$TG_APK_NAME"
           fi
+
+      - name: Clean up temporary GPG keyrings
+        if: always()
+        run: |
+          rm -rf "${GNUPGHOME_V2:-}" "${GNUPGHOME_LEGACY:-}"
 
       - name: Upload to telegram
         if: github.event_name == 'push' && (github.ref_name == 'main' || startsWith(github.ref_name, 'feat/')) && steps.need_upload.outputs.UPLOAD == 'true' && steps.determine.outputs.SKIP != 'true'

@@ -200,11 +200,16 @@ jobs:
 
     - name: Sign ksud with GPG
       if: github.event_name != 'pull_request'
+      env:
+        GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
       run: |
         cd userspace/ksud/build
         echo "Signing ksud..."
-        gpg --detach-sign --local-user an@anatdx.com --batch --yes --pinentry-mode loopback \
-          --passphrase "${{ secrets.GPG_PASSPHRASE }}" \
+        gpg --detach-sign \
+          --local-user 'E8FC863C4CE036A4EB0A770B48926F583409B7A6!' \
+          --digest-algo SHA512 \
+          --batch --yes --pinentry-mode loopback \
+          --passphrase "$GPG_PASSPHRASE" \
           --output "ksud.sig" "ksud"
         if [ -f "ksud.sig" ]; then
           echo "Signature created successfully"

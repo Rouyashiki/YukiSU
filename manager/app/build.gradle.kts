@@ -813,7 +813,7 @@ android {
             excludes += "kotlin-tooling-metadata.json"
             // Bouncy Castle bundles Picnic parameter tables and X.509 reviewer
             // messages as Java resources. CI update verification only uses
-            // OpenPGP Ed25519 signatures, so none of these resources are read.
+            // OpenPGP NIST P-521 ECDSA signatures, so none of these resources are read.
             excludes += "org/bouncycastle/pqc/legacy/picnic/lowmcL1.bin.properties"
             excludes += "org/bouncycastle/pqc/legacy/picnic/lowmcL3.bin.properties"
             excludes += "org/bouncycastle/pqc/legacy/picnic/lowmcL5.bin.properties"

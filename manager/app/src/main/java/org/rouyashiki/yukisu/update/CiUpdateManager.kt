@@ -32,6 +32,8 @@ import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
+import org.bouncycastle.bcpg.HashAlgorithmTags
+import org.bouncycastle.bcpg.PublicKeyAlgorithmTags
 import org.bouncycastle.openpgp.PGPCompressedData
 import org.bouncycastle.openpgp.PGPObjectFactory
 import org.bouncycastle.openpgp.PGPPublicKey
@@ -80,18 +82,19 @@ object CiUpdateManager {
     private const val TAG = "CiUpdateManager"
     private const val REPOSITORY = "Rouyashiki/YukiSU"
     private const val PAGES_BASE_URL = "https://yukisuupdates.rouyashiki.org"
+    private const val PAGES_V2_BASE_URL = "$PAGES_BASE_URL/v2"
     private const val RUNS_API =
         "https://api.github.com/repos/$REPOSITORY/actions/workflows/build-manager.yml/runs" +
             "?branch=main&status=success&per_page=1&exclude_pull_requests=true"
-    private const val PAGES_METADATA_URL = "$PAGES_BASE_URL/ci-update.json"
-    private const val PAGES_METADATA_SIGNATURE_URL = "$PAGES_BASE_URL/ci-update.sig"
+    private const val PAGES_METADATA_URL = "$PAGES_V2_BASE_URL/ci-update.json"
+    private const val PAGES_METADATA_SIGNATURE_URL = "$PAGES_V2_BASE_URL/ci-update.sig"
     private const val NIGHTLY_METADATA_URL =
         "https://nightly.link/$REPOSITORY/workflows/build-manager/main/" +
-            "Manager-update-metadata.zip"
+            "Manager-update-metadata-v2.zip"
     private const val PAGES_ARCHIVE_URL =
-        "$PAGES_BASE_URL/Manager-arm64-v8a.zip"
+        "$PAGES_V2_BASE_URL/Manager-arm64-v8a.zip"
     private const val NIGHTLY_ARCHIVE_URL =
-        "https://nightly.link/$REPOSITORY/workflows/build-manager/main/Manager-arm64-v8a.zip"
+        "https://nightly.link/$REPOSITORY/workflows/build-manager/main/Manager-arm64-v8a-v2.zip"
     private const val APK_NAME = "app-release.apk"
     private const val SIGNATURE_NAME = "app-release.sig"
     private const val UPDATE_CACHE_DIR = "ci-update"
@@ -99,10 +102,10 @@ object CiUpdateManager {
     private const val METADATA_NAME = "ci-update.json"
     private const val METADATA_SIGNATURE_NAME = "ci-update.sig"
     private const val CI_RUN_ID_META_DATA = "org.rouyashiki.yukisu.CI_RUN_ID"
-    private const val PRIMARY_KEY_FINGERPRINT = "71B2B58C2A543472BE0DA0D8F580A2CEEF67DC98"
+    internal const val PRIMARY_KEY_FINGERPRINT = "1917AD3567B48E939E55CA84CF8A8C17092FAA10"
     // Extend this set only when a new CI signing subkey is intentionally approved.
-    private val ALLOWED_SIGNING_SUBKEY_FINGERPRINTS = setOf(
-        "C09CE484EEA3F2D88E9CDCC8EBDB0D663D7AB2F6",
+    internal val ALLOWED_SIGNING_SUBKEY_FINGERPRINTS = setOf(
+        "E8FC863C4CE036A4EB0A770B48926F583409B7A6",
     )
 
     private const val MAX_ARCHIVE_BYTES = 32L * 1024 * 1024
@@ -208,7 +211,7 @@ object CiUpdateManager {
 
     private suspend fun latestNightlySignedMainRun(): CiRun {
         val updateDir = metadataCacheDir("ci-update-metadata-nightly")
-        val archive = File(updateDir, "Manager-update-metadata.zip")
+        val archive = File(updateDir, "Manager-update-metadata-v2.zip")
         val metadata = File(updateDir, METADATA_NAME)
         val signature = File(updateDir, METADATA_SIGNATURE_NAME)
         archive.delete()
@@ -774,27 +777,61 @@ object CiUpdateManager {
         data: InputStream,
         signatureInput: InputStream,
     ) {
-        val keyRings = context.assets.open("ci-update-public-key.asc").use { keyInput ->
-            PGPPublicKeyRingCollection(
-                PGPUtil.getDecoderStream(keyInput),
-                BcKeyFingerprintCalculator(),
+        context.assets.open("ci-update-public-key.asc").use { keyInput ->
+            verifyDetachedSignature(
+                context = context,
+                keyRingInput = keyInput,
+                data = data,
+                signatureInput = signatureInput,
             )
         }
+    }
+
+    internal fun verifyDetachedSignature(
+        context: Context,
+        keyRingInput: InputStream,
+        data: InputStream,
+        signatureInput: InputStream,
+        expectedPrimaryFingerprint: String = PRIMARY_KEY_FINGERPRINT,
+        allowedSubkeyFingerprints: Set<String> = ALLOWED_SIGNING_SUBKEY_FINGERPRINTS,
+    ) {
+        val keyRings = PGPPublicKeyRingCollection(
+            PGPUtil.getDecoderStream(keyRingInput),
+            BcKeyFingerprintCalculator(),
+        )
         val signature = readDetachedSignature(signatureInput)
+        check(signature.version == 4) {
+            context.getString(R.string.ci_update_error_signature_invalid)
+        }
+        check(signature.keyAlgorithm == PublicKeyAlgorithmTags.ECDSA) {
+            context.getString(R.string.ci_update_error_signature_invalid)
+        }
+        check(signature.hashAlgorithm == HashAlgorithmTags.SHA512) {
+            context.getString(R.string.ci_update_error_signature_invalid)
+        }
         val signingKey = keyRings.getPublicKey(signature.keyID)
             ?: error(context.getString(R.string.ci_update_error_signature_invalid))
 
         val owningRing = keyRings.keyRings.asSequence().firstOrNull { ring ->
             ring.getPublicKey(signingKey.keyID) != null
         } ?: error(context.getString(R.string.ci_update_error_signature_invalid))
-        check(fingerprint(owningRing.publicKey) == PRIMARY_KEY_FINGERPRINT) {
+        check(fingerprint(owningRing.publicKey) == expectedPrimaryFingerprint) {
+            context.getString(R.string.ci_update_error_signature_invalid)
+        }
+        check(!owningRing.publicKey.hasRevocation()) {
             context.getString(R.string.ci_update_error_signature_invalid)
         }
         check(!signingKey.isMasterKey) {
             context.getString(R.string.ci_update_error_signature_invalid)
         }
-        check(fingerprint(signingKey) in ALLOWED_SIGNING_SUBKEY_FINGERPRINTS) {
+        val signingFingerprint = fingerprint(signingKey)
+        check(signingFingerprint in allowedSubkeyFingerprints) {
             context.getString(R.string.ci_update_error_signature_invalid)
+        }
+        signature.hashedSubPackets?.issuerFingerprint?.let { issuer ->
+            check(issuer.fingerprint.toHex() == signingFingerprint) {
+                context.getString(R.string.ci_update_error_signature_invalid)
+            }
         }
         check(!signingKey.hasRevocation()) {
             context.getString(R.string.ci_update_error_signature_invalid)
@@ -805,7 +842,7 @@ object CiUpdateManager {
         checkSignatureTime(context, signingKey, signature.creationTime)
 
         signature.init(
-            Ed25519PgpContentVerifierProvider,
+            NistP521PgpContentVerifierProvider,
             signingKey,
         )
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
