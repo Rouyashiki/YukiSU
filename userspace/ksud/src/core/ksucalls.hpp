@@ -21,6 +21,7 @@ using GetInfoCmd = ksu_get_info_cmd;
 using ReportEventCmd = ksu_report_event_cmd;
 using SetSepolicyCmd = ksu_set_sepolicy_cmd;
 using CheckSafemodeCmd = ksu_check_safemode_cmd;
+using CheckFastbootdCmd = ksu_check_fastbootd_cmd;
 using GetFeatureCmd = ksu_get_feature_cmd;
 using SetFeatureCmd = ksu_set_feature_cmd;
 using GetWrapperFdCmd = ksu_get_wrapper_fd_cmd;
@@ -88,6 +89,7 @@ int report_services();
 void report_boot_complete();
 void report_module_mounted();
 bool check_kernel_safemode();
+bool check_kernel_fastbootd();
 
 int set_sepolicy(const void* payload, uint64_t payload_len);
 

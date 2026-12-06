@@ -50,6 +50,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif  // #ifdef __ANDROID__
+
 namespace ksud {
 
 namespace {
@@ -292,6 +296,33 @@ void ensure_zygiskd_running_if_enabled() {
     }
 }
 
+bool is_dynamic_partitions_enabled() {
+    const auto value = getprop("ro.boot.dynamic_partitions");
+    return value == "1" || value == "y" || value == "yes" || value == "on" || value == "true";
+}
+
+bool request_fastbootd_reboot() {
+    // Android init uses bootloader fastboot when dynamic partitions are disabled.
+    if (!is_dynamic_partitions_enabled()) {
+        LOGI("fastbootd rescue skipped: dynamic partitions are not enabled");
+        return false;
+    }
+
+#ifdef __ANDROID__
+    const int ret = __system_property_set("sys.powerctl", "reboot,fastboot");
+    if (ret != 0) {
+        LOGW("failed to request fastbootd reboot (%d), continue normal boot", ret);
+        return false;
+    }
+
+    LOGI("fastbootd rescue requested, rebooting through Android init");
+    return true;
+#else
+    LOGW("failed to request fastbootd reboot (unsupported platform), continue normal boot");
+    return false;
+#endif  // #ifdef __ANDROID__
+}
+
 }  // namespace
 
 int on_post_data_fs(std::string* error) {
@@ -320,6 +351,11 @@ int on_post_data_fs(std::string* error) {
 
     // Report to kernel first
     report_post_fs_data();
+
+    if (check_kernel_fastbootd() && request_fastbootd_reboot()) {
+        return 0;
+    }
+
     init_forced_features();
     load_and_apply_dynamic_managers();
 

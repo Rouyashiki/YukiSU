@@ -139,6 +139,10 @@ struct ksu_check_safemode_cmd {
   __u8 in_safe_mode;
 };
 
+struct ksu_check_fastbootd_cmd {
+  __u8 requested;
+};
+
 struct ksu_get_allow_list_cmd {
   __u32 uids[128];
   __u32 count;
@@ -378,6 +382,7 @@ struct ksu_su_prompt_key {
 #define KSU_IOCTL_GET_SULOG_FD_LEGACY _IOC(_IOC_WRITE, 'K', 20, 0)
 #define KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT _IO('K', 21)
 #define KSU_IOCTL_GET_UAPI_VERSION _IOR('K', 22, __u32)
+#define KSU_IOCTL_CHECK_FASTBOOTD _IOC(_IOC_READ, 'K', 23, 0)
 #define KSU_IOCTL_GET_FULL_VERSION _IOC(_IOC_READ, 'K', 100, 0)
 #define KSU_IOCTL_HOOK_TYPE _IOC(_IOC_READ, 'K', 101, 0)
 #define KSU_IOCTL_LIST_TRY_UMOUNT _IOC(_IOC_READ | _IOC_WRITE, 'K', 200, 0)

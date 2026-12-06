@@ -407,6 +407,23 @@ bool check_kernel_safemode() {
     return cmd.in_safe_mode != 0;
 }
 
+bool check_kernel_fastbootd() {
+    const int fd = get_driver_fd();
+    if (fd < 0) {
+        return false;
+    }
+
+    CheckFastbootdCmd cmd = {0};
+    if (ioctl(fd, KSU_IOCTL_CHECK_FASTBOOTD, &cmd) < 0) {
+        const int error = errno;
+        if (error != ENOTTY) {
+            LOGW("check_fastbootd ioctl failed: errno=%d (%s)", error, strerror(error));
+        }
+        return false;
+    }
+    return cmd.requested != 0;
+}
+
 int set_sepolicy(const void* payload, uint64_t payload_len) {
     SetSepolicyCmd ioctl_cmd = {payload_len, reinterpret_cast<uint64_t>(payload)};
     return ksuctl(KSU_IOCTL_SET_SEPOLICY, &ioctl_cmd);

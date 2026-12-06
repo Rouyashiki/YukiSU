@@ -663,8 +663,14 @@ static long __nocfi ksu_sys_fstat(const struct pt_regs *regs)
 // ---------------------------------------------------------------
 
 static unsigned int volumedown_pressed_count = 0;
+static unsigned int volumeup_pressed_count = 0;
 
 static bool is_volumedown_enough(unsigned int count)
+{
+	return count >= 3;
+}
+
+static bool is_volumeup_enough(unsigned int count)
 {
 	return count >= 3;
 }
@@ -682,7 +688,23 @@ static int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code,
 		}
 	}
 
+	if (*type == EV_KEY && *code == KEY_VOLUMEUP) {
+		int val = *value;
+		if (val) {
+			volumeup_pressed_count += 1;
+			if (is_volumeup_enough(volumeup_pressed_count)) {
+				stop_input_hook();
+			}
+		}
+	}
+
 	return 0;
+}
+
+bool ksu_is_fastbootd_requested(void)
+{
+	return !ksu_late_loaded && !ksu_boot_completed &&
+	       is_volumeup_enough(READ_ONCE(volumeup_pressed_count));
 }
 
 bool ksu_is_safe_mode_requested(void)
