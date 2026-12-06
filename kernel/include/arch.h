@@ -30,7 +30,7 @@
 #define SYS_FSTAT_SYMBOL "__arm64_sys_newfstat"
 #define SYS_PRCTL_SYMBOL "__arm64_sys_prctl"
 
-/* allow some architecutres to override `struct pt_regs` */
+/* allow some architectures to override `struct pt_regs` */
 #ifndef __PT_REGS_CAST
 #define __PT_REGS_CAST(x) (x)
 #endif // #ifndef __PT_REGS_CAST
