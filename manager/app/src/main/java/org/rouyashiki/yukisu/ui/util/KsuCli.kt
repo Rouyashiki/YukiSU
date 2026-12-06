@@ -1292,12 +1292,9 @@ suspend fun hasModuleMountProvider(): Boolean = withContext(Dispatchers.IO) {
 fun listModules(): String =
     ksudReadLines("module list").joinToString("\n").ifBlank { "[]" }
 
-fun getModuleCount(): Int {
-    val result = listModules()
-    runCatching {
-        val array = JSONArray(result)
-        return array.length()
-    }.getOrElse { return 0 }
+fun getModuleCount(modulesJson: String? = null): Int {
+    val result = modulesJson ?: listModules()
+    return runCatching { JSONArray(result).length() }.getOrDefault(0)
 }
 
 fun getSuperuserCount(): Int {
@@ -2178,40 +2175,84 @@ fun getMetaModuleImplement(): String {
     }
 }
 
-/** Module IDs of known third-party Zygisk implementations ("zygisksu" covers
- *  both ZygiskNext and NeoZygisk -- they share that id). "yukizygisk" is the
- *  standalone module; built-in YukiZygisk remains a kernel feature detected by
- *  its flag. These modules are force-disabled while the built-in feature is on. */
-val ZYGISK_IMPL_MODULE_IDS = listOf("zygisksu", "rezygisk", "yukizygisk")
+const val ZYGISK_IMPLEMENT_NONE = "None"
+const val ZYGISK_IMPLEMENT_BUILTIN = "YukiZygisk"
+const val ZYGISK_IMPLEMENT_ENABLED = "__enabled__"
 
 private const val YUKIZYGISK_STANDALONE_MODULE_ID = "yukizygisk"
 private const val YUKIZYGISK_STANDALONE_DISPLAY_NAME = "YukiZygisk-Standalone"
 
-suspend fun getZygiskImplement(): String = withContext(Dispatchers.IO) {
+// Marker binaries shipped by standalone Zygisk implementations (mirrors ksud's
+// module scan so older installed ksud binaries still detect without ID lists).
+private val ZYGISK_IMPL_MARKER_FILES = listOf(
+    "bin/zygiskd",
+    "bin/zygiskd64",
+    "bin/zygiskd32",
+    "bin/zygisk-ptrace64",
+    "bin/zygisk-ptrace32",
+)
+
+private fun JSONObject.optBoolFlag(key: String): Boolean {
+    return when (val value = opt(key)) {
+        is Boolean -> value
+        is String -> value.equals("true", ignoreCase = true) || value == "1"
+        is Number -> value.toInt() != 0
+        else -> false
+    }
+}
+
+private fun isSafeModuleDirId(dirId: String): Boolean =
+    dirId.isNotBlank() && !dirId.contains('/') && dirId != "." && dirId != ".."
+
+private fun hasZygiskImplMarker(dirId: String): Boolean {
+    if (!isSafeModuleDirId(dirId)) return false
+    return ZYGISK_IMPL_MARKER_FILES.any { marker ->
+        SuFile.open("/data/adb/modules/$dirId/$marker").isFile
+    }
+}
+
+suspend fun getZygiskImplement(modulesJson: String? = null): String = withContext(Dispatchers.IO) {
     // Built-in YukiZygisk wins: it's a kernel feature, not a /data/adb module.
-    if (getFeatureValue(Natives.FEATURE_YUKIZYGISK)) return@withContext "YukiZygisk"
+    if (getFeatureValue(Natives.FEATURE_YUKIZYGISK)) return@withContext ZYGISK_IMPLEMENT_BUILTIN
 
-    for (moduleId in ZYGISK_IMPL_MODULE_IDS) {
-        // skip disabled / pending-removal modules
-        if (SuFile.open("/data/adb/modules/$moduleId/disable").isFile || SuFile.open("/data/adb/modules/$moduleId/remove").isFile) continue
+    val modules = runCatching { JSONArray(modulesJson ?: listModules()) }.getOrNull()
+    if (modules != null) {
+        for (i in 0 until modules.length()) {
+            val obj = modules.optJSONObject(i) ?: continue
+            if (!obj.optBoolFlag("enabled") || obj.optBoolFlag("remove")) continue
 
-        val propFile = SuFile.open("/data/adb/modules/$moduleId/module.prop")
-        if (!propFile.isFile) continue
+            val id = obj.optString("id")
+            val dirId = obj.optString("dir_id").ifBlank { id }
+            val hasServerFlag = obj.has("zygiskImpl")
+            if (hasServerFlag && !obj.optBoolFlag("zygiskImpl")) continue
 
-        val prop = Properties()
-        prop.load(propFile.newInputStream())
+            val isActiveZygiskImpl = if (obj.optBoolFlag("update") || !hasServerFlag) {
+                // Pending updates may exist only in modules_update or add markers not yet active;
+                // verify the installed /data/adb/modules copy directly.
+                hasZygiskImplMarker(dirId)
+            } else {
+                true
+            }
+            if (!isActiveZygiskImpl) continue
 
-        val name = if (moduleId == YUKIZYGISK_STANDALONE_MODULE_ID) {
-            YUKIZYGISK_STANDALONE_DISPLAY_NAME
-        } else {
-            prop.getProperty("name")
+            val rawName = obj.optString("name").ifBlank { id.ifBlank { dirId } }
+            val name = if (dirId == YUKIZYGISK_STANDALONE_MODULE_ID || rawName == ZYGISK_IMPLEMENT_BUILTIN) {
+                YUKIZYGISK_STANDALONE_DISPLAY_NAME
+            } else {
+                rawName
+            }
+            Log.i(TAG, "Zygisk implement: $name")
+            return@withContext name
         }
-        Log.i(TAG, "Zygisk implement: $name")
-        return@withContext name
+    }
+
+    if (runCatching { Natives.isZygiskEnabled() }.getOrDefault(false)) {
+        Log.i(TAG, "Zygisk implement: active via ZYGISK_ENABLED")
+        return@withContext ZYGISK_IMPLEMENT_ENABLED
     }
 
     Log.i(TAG, "Zygisk implement: None")
-    "None"
+    ZYGISK_IMPLEMENT_NONE
 }
 
 fun addUmountPath(path: String, flags: Int): Boolean {

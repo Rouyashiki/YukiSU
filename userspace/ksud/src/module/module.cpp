@@ -58,6 +58,7 @@ struct ModuleInfo {
     std::string actionIcon;
     std::string webuiIcon;
     std::vector<std::string> runtimes;
+    bool zygisk_impl{};
     bool yz_conflict{};
     // Remaining module.prop entries, forwarded verbatim (updateJson, support, ...).
     std::map<std::string, std::string> extra_props;
@@ -119,6 +120,11 @@ bool file_exists(const std::string& path) {
 bool is_module_directory(const std::string& path) {
     struct stat st{};
     return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool is_regular_file(const std::string& path) {
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
 bool is_executable_file(const std::string& path) {
@@ -1095,20 +1101,27 @@ int module_run_action(const std::string& id) {
 namespace {
 
 bool is_dedicated_prop_key(const std::string& key) {
-    static constexpr std::array<std::string_view, 20> kDedicatedKeys = {
-        "id",         "dir_id",    "name",    "version",  "versionCode", "author", "description",
-        "enabled",    "update",    "remove",  "web",      "action",      "mount",  "metamodule",
-        "actionIcon", "webuiIcon", "runtime", "runtimes", "yzConflict",  "preinit"};
+    static constexpr std::array<std::string_view, 21> kDedicatedKeys = {
+        "id",          "dir_id",     "name",       "version",   "versionCode", "author",
+        "description", "enabled",    "update",     "remove",    "web",         "action",
+        "mount",       "metamodule", "actionIcon", "webuiIcon", "runtime",     "runtimes",
+        "zygiskImpl",  "yzConflict", "preinit"};
     return std::find(kDedicatedKeys.begin(), kDedicatedKeys.end(), key) != kDedicatedKeys.end();
 }
 
-// Third-party Zygisk implementations that cannot coexist with built-in YukiZygisk.
-constexpr std::array<std::string_view, 3> kZygiskImplModuleIds = {"zygisksu", "rezygisk",
-                                                                  "yukizygisk"};
+// Marker binaries shipped by standalone Zygisk implementations (Zygisk Next,
+// ReZygisk, NeoZygisk, standalone YukiZygisk, and forks on both 32/64-bit).
+constexpr std::array<std::string_view, 5> kZygiskImplMarkers = {
+    "bin/zygiskd", "bin/zygiskd64", "bin/zygiskd32", "bin/zygisk-ptrace64", "bin/zygisk-ptrace32",
+};
 
-bool is_zygisk_impl_module(const std::string& dir_id) {
-    return std::find(kZygiskImplModuleIds.begin(), kZygiskImplModuleIds.end(), dir_id) !=
-           kZygiskImplModuleIds.end();
+bool is_zygisk_impl_module(const std::string& module_path) {
+    for (const std::string_view marker : kZygiskImplMarkers) {
+        if (is_regular_file(module_path + "/" + std::string(marker))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Create the disable flag when it is missing. Returns whether anything changed.
@@ -1130,13 +1143,22 @@ bool ensure_module_disabled(const std::string& module_path) {
 bool disable_zygisk_impl_modules() {
     bool changed = false;
     for (const char* root : {MODULE_DIR, MODULE_UPDATE_DIR}) {
-        for (const std::string_view dir_id : kZygiskImplModuleIds) {
-            const std::string module_path = std::string(root) + std::string(dir_id);
-            if (!file_exists(module_path)) {
+        DIR* dir = opendir(root);
+        if (!dir) {
+            continue;
+        }
+        struct dirent* entry;
+        while ((entry = readdir(dir)) != nullptr) {
+            if (entry->d_name[0] == '.') {
+                continue;
+            }
+            const std::string module_path = std::string(root) + entry->d_name;
+            if (!is_module_directory(module_path) || !is_zygisk_impl_module(module_path)) {
                 continue;
             }
             changed = ensure_module_disabled(module_path) || changed;
         }
+        closedir(dir);
     }
     return changed;
 }
@@ -1167,6 +1189,7 @@ bool load_module_info(const std::string& module_path, const std::string& dir_id,
     info.mount = file_exists(module_path + "/system") && !file_exists(module_path + "/skip_mount");
 
     info.metamodule = is_metamodule(props);
+    info.zygisk_impl = is_zygisk_impl_module(module_path);
 
     if (props.count("actionIcon")) {
         info.actionIcon =
@@ -1227,6 +1250,7 @@ void collect_module_infos(const std::string& root_dir, bool pending_update,
         }
 
         modules[it->second].update = modules[it->second].update || info.update;
+        modules[it->second].zygisk_impl = modules[it->second].zygisk_impl || info.zygisk_impl;
     }
 
     closedir(dir);
@@ -1284,7 +1308,7 @@ int module_list() {
     const auto all_configs = module_config::load_all();
     for (ModuleInfo& module : modules) {
         if (yukizygisk_on) {
-            module.yz_conflict = is_zygisk_impl_module(module.dir_id);
+            module.yz_conflict = module.zygisk_impl;
         }
         const auto config_it = all_configs.find(module.dir_id);
         if (config_it != all_configs.end()) {
@@ -1325,6 +1349,7 @@ int module_list() {
             printf("%s\"%s\"", index == 0 ? "" : ", ", m.runtimes[index].c_str());
         }
         printf("]");
+        printf(",\n    \"zygiskImpl\": \"%s\"", m.zygisk_impl ? "true" : "false");
         printf(",\n    \"yzConflict\": \"%s\"", m.yz_conflict ? "true" : "false");
         if (!m.actionIcon.empty()) {
             printf(",\n    \"actionIcon\": \"%s\"", escape_json(m.actionIcon).c_str());

@@ -44,6 +44,7 @@ uint32_t get_dynamic_managers(struct ksu_dynamic_manager_app *apps,
                               uint32_t max_count);
 
 bool is_safe_mode();
+bool is_zygisk_enabled(void);
 
 bool is_manager();
 bool is_late_load_mode();

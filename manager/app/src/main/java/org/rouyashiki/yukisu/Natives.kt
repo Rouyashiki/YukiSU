@@ -96,6 +96,8 @@ object Natives {
     val isManager: Boolean
         external get
 
+    external fun isZygiskEnabled(): Boolean
+
     const val KSUD_INTEGRITY_UNAVAILABLE = 0
     const val KSUD_INTEGRITY_MATCH = 1
     const val KSUD_INTEGRITY_MISMATCH = 2

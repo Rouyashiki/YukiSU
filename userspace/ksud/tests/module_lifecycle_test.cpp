@@ -23,6 +23,7 @@ namespace {
 bool fail_fork = false;
 bool fail_rename = false;
 bool fail_props = false;
+bool yz_feature_on = false;
 int forks = 0;
 int renames = 0;
 int prop_writes = 0;
@@ -51,6 +52,7 @@ void reset_modules() {
     fs::create_directories(ksud::MODULE_UPDATE_DIR);
     put("/launched");
     fail_fork = fail_rename = fail_props = false;
+    yz_feature_on = false;
     forks = renames = prop_writes = 0;
     builtin_uninstall_result = 0;
     builtin_uninstalls.clear();
@@ -84,7 +86,7 @@ bool lsetfilecon(const std::filesystem::path&, const std::string&) {
     return true;
 }
 bool yz_feature_enabled() {
-    return false;
+    return yz_feature_on;
 }
 bool yz_is_zygisk_module(const std::string&) {
     return false;
@@ -562,6 +564,66 @@ void check_module_list_configs() {
     assert(module_undo_uninstall("zygisknextsu") == 0);
 }
 
+void check_zygisk_impl_detection() {
+    using namespace ksud;
+    reset_modules();
+
+    put(fs::path(MODULE_DIR) / "nyazygisk/module.prop", "id=nyazygisk\nname=NyaZygisk\n");
+    put(fs::path(MODULE_DIR) / "nyazygisk/bin/zygiskd64", "elf");
+
+    put(fs::path(MODULE_DIR) / "custom32/module.prop", "id=custom32\nname=Custom32\n");
+    put(fs::path(MODULE_DIR) / "custom32/bin/zygisk-ptrace32", "elf");
+
+    put(fs::path(MODULE_DIR) / "regular_mod/module.prop", "id=regular_mod\nname=Regular\n");
+    put(fs::path(MODULE_DIR) / "regular_mod/zygisk/arm64-v8a.so", "elf");
+    // A directory matching a marker name must not be treated as a binary.
+    fs::create_directories(fs::path(MODULE_DIR) / "regular_mod/bin/zygiskd");
+
+    put(fs::path(MODULE_UPDATE_DIR) / "pending_zygisk/module.prop",
+        "id=pending_zygisk\nname=PendingZygisk\n");
+    put(fs::path(MODULE_UPDATE_DIR) / "pending_zygisk/bin/zygiskd32", "elf");
+
+    auto [json_text, err] = capture_module_list();
+    assert(err.empty());
+    const auto parsed = json::parse(json_text);
+    assert(parsed.is_array());
+
+    auto find_mod = [&](const json::Value& list, const std::string& dir_id) -> const json::Value& {
+        for (const auto& item : list.as_array()) {
+            const auto* d = item.find("dir_id");
+            if (d && d->is_string() && d->as_string() == dir_id)
+                return item;
+        }
+        assert(false && "expected module missing from module_list");
+        return list.as_array().front();
+    };
+
+    assert(find_mod(parsed, "nyazygisk").find("zygiskImpl")->as_string() == "true");
+    assert(find_mod(parsed, "nyazygisk").find("yzConflict")->as_string() == "false");
+    assert(find_mod(parsed, "custom32").find("zygiskImpl")->as_string() == "true");
+    assert(find_mod(parsed, "pending_zygisk").find("zygiskImpl")->as_string() == "true");
+    assert(find_mod(parsed, "regular_mod").find("zygiskImpl")->as_string() == "false");
+
+    // Enabling built-in YukiZygisk force-disables any marker-matched Zygisk
+    // implementation regardless of module id, leaving ordinary modules alone.
+    yz_feature_on = true;
+    std::tie(json_text, err) = capture_module_list();
+    assert(err.empty());
+    const auto parsed_on = json::parse(json_text);
+    assert(parsed_on.is_array());
+
+    assert(fs::exists(fs::path(MODULE_DIR) / "nyazygisk/disable"));
+    assert(fs::exists(fs::path(MODULE_DIR) / "custom32/disable"));
+    assert(fs::exists(fs::path(MODULE_UPDATE_DIR) / "pending_zygisk/disable"));
+    assert(!fs::exists(fs::path(MODULE_DIR) / "regular_mod/disable"));
+    assert(find_mod(parsed_on, "nyazygisk").find("yzConflict")->as_string() == "true");
+    assert(find_mod(parsed_on, "nyazygisk").find("enabled")->as_string() == "false");
+    assert(find_mod(parsed_on, "custom32").find("yzConflict")->as_string() == "true");
+    assert(find_mod(parsed_on, "regular_mod").find("yzConflict")->as_string() == "false");
+    assert(find_mod(parsed_on, "regular_mod").find("enabled")->as_string() == "true");
+    yz_feature_on = false;
+}
+
 int main() {
     // Privileged filesystem cases are confined to a disposable child chroot.
     if (geteuid() != 0)
@@ -579,6 +641,7 @@ int main() {
         check_prune_errors();
         check_temp_configs();
         check_module_list_configs();
+        check_zygisk_impl_detection();
         _exit(0);
     }
     int status = 0;

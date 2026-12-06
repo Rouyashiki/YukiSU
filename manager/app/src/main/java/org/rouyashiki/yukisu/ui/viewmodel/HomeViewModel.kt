@@ -391,16 +391,22 @@ class HomeViewModel : ViewModel() {
                 0
             }
 
+            val modulesJson = try {
+                listModules()
+            } catch (_: Exception) {
+                null
+            }
+
             val moduleCount = try {
-                getModuleCount()
+                getModuleCount(modulesJson)
             } catch (_: Exception) {
                 0
             }
 
             val zygiskImplement = try {
-                getZygiskImplement()
+                getZygiskImplement(modulesJson)
             } catch (_: Exception) {
-                "None"
+                ZYGISK_IMPLEMENT_NONE
             }
 
             val metaModuleImplement = try {

@@ -546,6 +546,7 @@
     <string name="kernel_simple_kernel_summary">启用或禁用 YukiSU 内核版本显示的简洁模式</string>
     <!-- 备份和还原相关字符串 -->
     <string name="home_zygisk_implement">Zygisk 实现</string>
+    <string name="home_zygisk_implement_enabled">已启用</string>
     <string name="module_disabled_by_yukizygisk">YukiZygisk已启用，为防止冲突，此模块已禁用</string>
     <string name="module_disabled_standalone_yukizygisk">你都在用 YukiSU 了，为什么不直接用内置版呢:(</string>
     <string name="home_meta_module_implement">元模块实现</string>

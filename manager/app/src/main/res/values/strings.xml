@@ -552,6 +552,7 @@
     <string name="kernel_simple_kernel">Kernel Version Concise Mode</string>
     <string name="kernel_simple_kernel_summary">Enable or disable the clean mode displayed by the YukiSU kernel version</string>
     <string name="home_zygisk_implement">Zygisk implement</string>
+    <string name="home_zygisk_implement_enabled" tools:ignore="MissingTranslation">Enabled</string>
     <string name="module_disabled_by_yukizygisk" tools:ignore="MissingTranslation">YukiZygisk is enabled; this module is disabled to prevent conflicts</string>
     <string name="module_disabled_standalone_yukizygisk" tools:ignore="MissingTranslation">You are already using YukiSU. Why not use the built-in version instead? :(</string>
     <string name="home_meta_module_implement">Meta Module implement</string>

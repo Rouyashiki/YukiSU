@@ -203,6 +203,11 @@ bool is_safe_mode() {
   return false;
 }
 
+bool is_zygisk_enabled(void) {
+  const char *value = getenv("ZYGISK_ENABLED");
+  return value != NULL && value[0] != '\0' && strcmp(value, "0") != 0;
+}
+
 bool is_manager() {
   return (get_info(true).flags & KSU_GET_INFO_FLAG_MANAGER) != 0;
 }

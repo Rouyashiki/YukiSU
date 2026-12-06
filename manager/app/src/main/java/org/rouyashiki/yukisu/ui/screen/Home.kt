@@ -99,6 +99,9 @@ import org.rouyashiki.yukisu.ui.component.SuperKeyDialog
 import org.rouyashiki.yukisu.ui.component.rememberSuperKeyDialog
 import org.rouyashiki.yukisu.ui.component.SuperKeyAuthResult
 import org.rouyashiki.yukisu.ui.util.KsuCli
+import org.rouyashiki.yukisu.ui.util.ZYGISK_IMPLEMENT_BUILTIN
+import org.rouyashiki.yukisu.ui.util.ZYGISK_IMPLEMENT_ENABLED
+import org.rouyashiki.yukisu.ui.util.ZYGISK_IMPLEMENT_NONE
 import org.rouyashiki.yukisu.ui.activity.util.AppData
 import org.rouyashiki.yukisu.update.CiUpdateCard
 import kotlinx.coroutines.Dispatchers
@@ -1328,11 +1331,19 @@ private fun InfoCard(
                 icon = Icons.Default.LocalPolice,
             ))
         }
-        if (!isHideZygiskImplement && !isSimpleMode && systemInfo.zygiskImplement != "None") {
-            val isYukiZygisk = systemInfo.zygiskImplement == "YukiZygisk"
+        if (!isHideZygiskImplement && !isSimpleMode &&
+            systemInfo.zygiskImplement.isNotEmpty() &&
+            systemInfo.zygiskImplement != ZYGISK_IMPLEMENT_NONE
+        ) {
+            val isYukiZygisk = systemInfo.zygiskImplement == ZYGISK_IMPLEMENT_BUILTIN
+            val zygiskContent = if (systemInfo.zygiskImplement == ZYGISK_IMPLEMENT_ENABLED) {
+                stringResource(R.string.home_zygisk_implement_enabled)
+            } else {
+                systemInfo.zygiskImplement
+            }
             add(HomeInfoEntry(
                 label = stringResource(R.string.home_zygisk_implement),
-                content = systemInfo.zygiskImplement,
+                content = zygiskContent,
                 iconRes = R.drawable.ms_syringe,
                 trailing = if (isYukiZygisk) {
                     {

@@ -52,6 +52,8 @@ NativeBridgeNP(getSuperuserCount, jint) { return (jint)get_superuser_count(); }
 
 NativeBridgeNP(isSafeMode, jboolean) { return is_safe_mode(); }
 
+NativeBridgeNP(isZygiskEnabled, jboolean) { return is_zygisk_enabled(); }
+
 NativeBridgeNP(isManager, jboolean) { return is_manager(); }
 
 NativeBridgeNP(isLateLoadMode, jboolean) { return is_late_load_mode(); }
