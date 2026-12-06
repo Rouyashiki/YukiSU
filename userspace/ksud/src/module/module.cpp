@@ -1116,12 +1116,10 @@ constexpr std::array<std::string_view, 5> kZygiskImplMarkers = {
 };
 
 bool is_zygisk_impl_module(const std::string& module_path) {
-    for (const std::string_view marker : kZygiskImplMarkers) {
-        if (is_regular_file(module_path + "/" + std::string(marker))) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(kZygiskImplMarkers.begin(), kZygiskImplMarkers.end(),
+                       [&module_path](const std::string_view marker) {
+                           return is_regular_file(module_path + "/" + std::string(marker));
+                       });
 }
 
 // Create the disable flag when it is missing. Returns whether anything changed.
