@@ -100,6 +100,40 @@ class ModuleUpdateStateTest {
     }
 
     @Test
+    fun sharesAnActiveCheckAndPreservesTheLastUpdateAcrossATransientFailure() = runTest {
+        var now = 0L
+        val requests = mutableListOf<CompletableDeferred<ModuleUpdateInfo>>()
+        val state = ModuleUpdateState(this, StandardTestDispatcher(testScheduler), { now }) {
+            CompletableDeferred<ModuleUpdateInfo>().also(requests::add).await()
+        }
+        val modules = listOf(module("installed"))
+        state.refresh(modules)
+        runCurrent()
+        state.refresh(modules)
+        runCurrent()
+        assertEquals(1, requests.size)
+        requests.single().complete(update("v2"))
+        runCurrent()
+
+        state.refresh(modules, force = true)
+        runCurrent()
+        requests.last().completeExceptionally(java.io.IOException("offline"))
+        runCurrent()
+        assertEquals(update("v2"), state.updateInfo["installed"])
+        now = 59_999L
+        state.refresh(modules)
+        runCurrent()
+        assertEquals(2, requests.size)
+        now = 60_000L
+        state.refresh(modules)
+        runCurrent()
+        assertEquals(3, requests.size)
+        requests.last().complete(ModuleUpdateInfo())
+        runCurrent()
+        assertEquals(0, state.availableCount)
+    }
+
+    @Test
     fun lateResponsesCannotRestoreRemovedModulesOrOverwriteNewVersions() = runTest {
         val oldResponse = CompletableDeferred<Unit>()
         val state = ModuleUpdateState(this, StandardTestDispatcher(testScheduler)) {

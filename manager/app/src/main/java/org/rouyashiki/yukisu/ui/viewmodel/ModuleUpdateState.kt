@@ -17,14 +17,17 @@ import kotlinx.coroutines.withContext
 internal class ModuleUpdateState(
     private val scope: CoroutineScope,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     private val checkUpdate: suspend (ModuleViewModel.ModuleInfo) -> ModuleUpdateInfo,
 ) {
     private data class Signature(val id: String, val versionCode: Int, val updateJson: String)
-    private data class Entry(val signature: Signature, val info: ModuleUpdateInfo)
+    private class Check(val signature: Signature) {
+        var job: Job? = null
+        var nextCheckAt: Long? = Long.MIN_VALUE
+    }
 
-    private val cache = mutableMapOf<String, Entry>()
+    private val checks = mutableMapOf<String, Check>()
     private val requestSlots = Semaphore(4)
-    private var refreshJob: Job? = null
 
     var updateInfo by mutableStateOf<Map<String, ModuleUpdateInfo>>(emptyMap())
         private set
@@ -33,32 +36,40 @@ internal class ModuleUpdateState(
         get() = updateInfo.count { it.value.zipUrl.isNotBlank() }
 
     fun refresh(modules: List<ModuleViewModel.ModuleInfo>, force: Boolean = false) {
-        refreshJob?.cancel()
         val candidates = modules.filter {
             it.enabled && !it.remove && !it.update && it.updateJson.isNotBlank()
         }
         val signatures = candidates.associate { module ->
             module.dirId to Signature(module.id, module.versionCode, module.updateJson)
         }
-        cache.entries.removeAll { (id, entry) -> signatures[id] != entry.signature }
-        updateInfo = cache.mapValues { it.value.info }
+        checks.entries.removeAll { (id, check) ->
+            val stale = signatures[id] != check.signature
+            if (stale) check.job?.cancel()
+            stale
+        }
+        updateInfo = updateInfo.filterKeys(checks::containsKey)
 
-        refreshJob = scope.launch {
-            candidates.filter { force || it.dirId !in cache }.forEach { module ->
-                launch {
-                    val info = try {
-                        requestSlots.withPermit {
-                            withContext(dispatcher) { checkUpdate(module) }
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        ModuleUpdateInfo()
-                    }
+        for (module in candidates) {
+            val id = module.dirId
+            val check = checks.getOrPut(id) { Check(signatures.getValue(id)) }
+            if (!force) {
+                val nextCheckAt = check.nextCheckAt ?: continue
+                if (check.job?.isActive == true || elapsedMillis() < nextCheckAt) continue
+            }
+            check.job?.cancel()
+            check.job = scope.launch {
+                val info = try {
+                    requestSlots.withPermit { withContext(dispatcher) { checkUpdate(module) } }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
                     ensureActive()
-                    cache[module.dirId] = Entry(signatures.getValue(module.dirId), info)
-                    updateInfo = updateInfo + (module.dirId to info)
+                    check.nextCheckAt = elapsedMillis() + 60_000L
+                    return@launch
                 }
+                ensureActive()
+                check.nextCheckAt = null
+                updateInfo = updateInfo + (id to info)
             }
         }
     }

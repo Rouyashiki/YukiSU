@@ -218,55 +218,33 @@ private fun copyDownloadWithProgress(
     report(force = true)
 }
 
-fun checkNewVersion(): LatestVersionInfo {
-    val url = "https://api.github.com/repos/Anatdx/YukiSU/releases/latest"
-    val defaultValue = LatestVersionInfo()
-    return runCatching {
-        val request = Request.Builder()
-            .url(url)
-            .build()
+private val releaseUpdateClient by lazy {
+    ksuApp.okhttpClient.newBuilder()
+        .dispatcher(okhttp3.Dispatcher())
+        .callTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+}
 
-        ksuApp.okhttpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                Log.d("CheckUpdate", "Network request failed: ${response.message}")
-                return defaultValue
-            }
-            val body = response.body.string()
-            Log.d("CheckUpdate", "Return data: $body")
-            val json = org.json.JSONObject(body)
-
-            // 直接从 tag_name 提取版本号（如 v1.1）
-            val tagName = json.optString("tag_name", "")
-            val versionName = tagName.removePrefix("v") // 移除前缀 "v"
-
-            // 从 body 字段获取更新日志（保留换行符）
-            val changelog = json.optString("body")
-                .replace("\\r\\n", "\n") // 转换换行符
-
-            val assets = json.getJSONArray("assets")
-            for (i in 0 until assets.length()) {
-                val asset = assets.getJSONObject(i)
-                val name = asset.getString("name")
-                if (!name.endsWith(".apk")) continue
-
-                val regex = Regex("YukiSU.*_(\\d+)-release")
-                val matchResult = regex.find(name)
-                if (matchResult == null) {
-                    Log.d("CheckUpdate", "No matches found: $name, skip over")
-                    continue
-                }
-                val versionCode = matchResult.groupValues[1].toInt()
-
-                val downloadUrl = asset.getString("browser_download_url")
-                return LatestVersionInfo(
-                    versionCode,
-                    downloadUrl,
-                    changelog,
-                    versionName
-                )
-            }
-            Log.d("CheckUpdate", "No valid APK resource found, return default value")
-            defaultValue
-        }
-    }.getOrDefault(defaultValue)
+internal suspend fun checkNewVersion(): LatestVersionInfo {
+    val request = Request.Builder()
+        .url("https://api.github.com/repos/Anatdx/YukiSU/releases/latest")
+        .build()
+    val json = releaseUpdateClient.newCall(request).readResponse { org.json.JSONObject(it.body.string()) }
+    val versionName = json.optString("tag_name").removePrefix("v")
+    val changelog = json.optString("body").replace("\\r\\n", "\n")
+    val apkVersion = Regex("""YukiSU.*_(\d+)-release""")
+    val assets = json.getJSONArray("assets")
+    for (i in 0 until assets.length()) {
+        val asset = assets.getJSONObject(i)
+        val name = asset.getString("name")
+        if (!name.endsWith(".apk")) continue
+        val match = apkVersion.find(name) ?: continue
+        return LatestVersionInfo(
+            versionCode = match.groupValues[1].toInt(),
+            downloadUrl = asset.getString("browser_download_url"),
+            changelog = changelog,
+            versionName = versionName,
+        )
+    }
+    return LatestVersionInfo()
 }

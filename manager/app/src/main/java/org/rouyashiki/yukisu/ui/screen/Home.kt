@@ -87,7 +87,7 @@ import org.rouyashiki.yukisu.ui.theme.getCardColors
 import org.rouyashiki.yukisu.ui.theme.getCardElevation
 import org.rouyashiki.yukisu.ui.util.LocalSnackbarHost
 import org.rouyashiki.yukisu.ui.util.SoftRebootStatus
-import org.rouyashiki.yukisu.ui.util.checkNewVersion
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import org.rouyashiki.yukisu.ui.util.isSoftRebootBlockedByKasumi
 import org.rouyashiki.yukisu.ui.util.refreshSoftRebootStatus
 import org.rouyashiki.yukisu.ui.util.softRebootResultMessage
@@ -385,7 +385,11 @@ fun HomeScreen(navigator: DestinationsNavigator) {
                     val checkUpdate = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
                         .getBoolean("check_update", true)
                     if (checkUpdate) {
-                        UpdateCard()
+                        LifecycleResumeEffect(viewModel) {
+                            viewModel.checkReleaseUpdate()
+                            onPauseOrDispose {}
+                        }
+                        UpdateCard(viewModel.latestVersionInfo)
                     }
 
                     // 信息卡片
@@ -426,14 +430,8 @@ fun HomeScreen(navigator: DestinationsNavigator) {
 }
 
 @Composable
-fun UpdateCard() {
+private fun UpdateCard(newVersion: LatestVersionInfo) {
     val context = LocalContext.current
-    val latestVersionInfo = LatestVersionInfo()
-    val newVersion by produceState(initialValue = latestVersionInfo) {
-        value = withContext(Dispatchers.IO) {
-            checkNewVersion()
-        }
-    }
 
     val currentVersionCode = getManagerVersion(context).second
     val newVersionCode = newVersion.versionCode

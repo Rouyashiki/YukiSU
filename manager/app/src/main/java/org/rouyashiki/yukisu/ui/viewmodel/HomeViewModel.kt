@@ -2,6 +2,7 @@ package org.rouyashiki.yukisu.ui.viewmodel
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import android.system.Os
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,13 +18,17 @@ import org.rouyashiki.yukisu.ui.util.*
 import org.rouyashiki.yukisu.ui.util.module.LatestVersionInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-class HomeViewModel : ViewModel() {
+class HomeViewModel(
+    private val fetchRelease: suspend () -> LatestVersionInfo = ::checkNewVersion,
+    private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
+) : ViewModel() {
 
     data class SystemStatus(
         val isManager: Boolean = false,
@@ -107,6 +112,29 @@ class HomeViewModel : ViewModel() {
     private var loadingJobs = mutableListOf<Job>()
     private var lastRefreshTime = 0L
     private val refreshCooldown = 2000L
+    private var releaseCheckJob: Job? = null
+    private var nextReleaseCheckAt = 0L
+
+    fun checkReleaseUpdate(force: Boolean = false) {
+        if (releaseCheckJob?.isActive == true || (!force && elapsedRealtime() < nextReleaseCheckAt)) return
+        releaseCheckJob = viewModelScope.launch {
+            val result = try {
+                fetchRelease()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                android.util.Log.w("HomeViewModel", "Release check failed", error)
+                null
+            }
+            val retryIn = if (result != null && result.versionCode > 0) {
+                latestVersionInfo = result
+                60 * 60_000L
+            } else {
+                5 * 60_000L
+            }
+            nextReleaseCheckAt = elapsedRealtime() + retryIn
+        }
+    }
 
     fun loadUserSettings(context: Context) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -269,13 +297,7 @@ class HomeViewModel : ViewModel() {
                 val settingsPrefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
                 val checkUpdate = settingsPrefs.getBoolean("check_update", true)
                 if (checkUpdate) {
-                    try {
-                        val newVersionInfo = withContext(Dispatchers.IO) {
-                            checkNewVersion()
-                        }
-                        latestVersionInfo = newVersionInfo
-                    } catch (_: Exception) {
-                    }
+                    checkReleaseUpdate(force = forceRefresh)
                 }
             } catch (_: Exception) {
             } finally {

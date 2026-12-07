@@ -28,6 +28,7 @@ import org.rouyashiki.yukisu.BuildConfig
 import org.rouyashiki.yukisu.ui.util.HanziToPinyin
 import org.rouyashiki.yukisu.ui.util.listModules
 import org.rouyashiki.yukisu.ui.util.getRootShell
+import org.rouyashiki.yukisu.ui.util.readResponse
 import org.rouyashiki.yukisu.ui.util.module.ModuleRuntimeKind
 import org.rouyashiki.yukisu.ui.util.module.parseModuleRuntimeKinds
 import kotlinx.coroutines.withContext
@@ -176,6 +177,8 @@ class ModuleViewModel(
         val version = refreshVersion.get()
         if (loadedVersion != version && (fetchJob?.isActive != true || fetchingVersion != version)) {
             fetchModuleList()
+        } else if (loadedVersion == version && fetchJob?.isActive != true) {
+            moduleUpdates.refresh(modules)
         }
     }
 
@@ -235,8 +238,8 @@ class ModuleViewModel(
                     loadedVersion = version
                     moduleUpdates.refresh(moduleInfos, force = forceUpdateCheck)
 
-                    withContext(Dispatchers.IO) {
-                        if (::moduleSizeCache.isInitialized) {
+                    if (::moduleSizeCache.isInitialized) {
+                        withContext(inventoryDispatcher) {
                             val currentModules = moduleInfos.map { it.dirId }
                             moduleSizeCache.initializeCacheIfNeeded(currentModules)
                         }
@@ -262,33 +265,12 @@ class ModuleViewModel(
         if (m.updateJson.isEmpty() || m.remove || m.update || !m.enabled) {
             return empty
         }
-        val result = kotlin.runCatching {
-            val url = m.updateJson
-            Log.i(TAG, "checkUpdate url: $url")
-
-            val request = okhttp3.Request.Builder()
-                .url(url)
-                .header("User-Agent", CUSTOM_USER_AGENT)
-                .build()
-
-            updateClient.newCall(request).execute().use { response ->
-                Log.d(TAG, "checkUpdate code: ${response.code}")
-                if (response.isSuccessful) response.body.string() else ""
-            }
-        }.getOrElse { e ->
-            Log.e(TAG, "checkUpdate exception", e)
-            ""
-        }
-
-        Log.i(TAG, "checkUpdate result: $result")
-
-        if (result.isEmpty()) {
-            return empty
-        }
-
-        val updateJson = kotlin.runCatching {
-            JSONObject(result)
-        }.getOrNull() ?: return empty
+        val request = okhttp3.Request.Builder()
+            .url(m.updateJson)
+            .header("User-Agent", CUSTOM_USER_AGENT)
+            .cacheControl(okhttp3.CacheControl.Builder().noCache().build())
+            .build()
+        val updateJson = updateClient.newCall(request).readResponse { JSONObject(it.body.string()) }
 
         var version = updateJson.optString("version", "")
         version = sanitizeVersionString(version)

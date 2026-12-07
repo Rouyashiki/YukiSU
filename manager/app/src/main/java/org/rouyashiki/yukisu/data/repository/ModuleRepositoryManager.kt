@@ -4,18 +4,21 @@ import android.content.Context
 import android.util.AtomicFile
 import android.util.Log
 import org.rouyashiki.yukisu.data.registry.FileRegistryCache
+import org.rouyashiki.yukisu.data.registry.ModuleNotInIndexException
 import org.rouyashiki.yukisu.data.registry.RegistryClient
 import org.rouyashiki.yukisu.data.registry.RegistryFetcher
 import org.rouyashiki.yukisu.data.registry.RegistryUpdatePolicy
 import org.rouyashiki.yukisu.data.registry.RegistryUrls
 import org.rouyashiki.yukisu.data.registry.UpdateVerification
 import org.rouyashiki.yukisu.ksuApp
+import org.rouyashiki.yukisu.ui.util.readResponse
 import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -152,6 +155,7 @@ class ModuleRepositoryManager(
                 )
             }
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             Log.e(TAG, "Failed to refresh MMRL repository directory", error)
             mutex.withLock {
                 _mmrlDirectory.value = _mmrlDirectory.value.copy(
@@ -187,6 +191,7 @@ class ModuleRepositoryManager(
                 persistState()
             }
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             Log.e(TAG, "Failed to refresh repository ${source.id} (${source.url})", error)
             mutex.withLock {
                 _sources.value.firstOrNull { it.id == sourceId }?.let {
@@ -215,6 +220,7 @@ class ModuleRepositoryManager(
                 val loaded = try {
                     registry.loadDetail(moduleId)
                 } catch (error: Exception) {
+                    if (error is CancellationException) throw error
                     registry.currentCatalog()?.let { catalog ->
                         mutex.withLock {
                             snapshots[sourceId] = catalog.toRepositorySnapshot(sourceId, registry.baseUrl, snapshots[sourceId])
@@ -231,7 +237,7 @@ class ModuleRepositoryManager(
                     publishCatalog()
                     snapshot.modules.first { it.moduleId == moduleId }
                 }
-            }
+            }.onFailure { if (it is CancellationException) throw it }
         }
         if (source.format != RepositoryFormat.KERNEL_SU || module.detailsLoaded) {
             return Result.success(module)
@@ -260,7 +266,7 @@ class ModuleRepositoryManager(
                 publishCatalog()
                 enriched
             }
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     suspend fun verifyUpdate(
@@ -275,12 +281,17 @@ class ModuleRepositoryManager(
         sourceLock(KERNEL_SU_SOURCE_ID).withLock {
             val source = _sources.value.first { it.id == KERNEL_SU_SOURCE_ID }
             val registry = registry(source)
-            val catalog = runCatching { registry.catalog() }.getOrNull()
-            val inIndex = catalog?.find(moduleId) != null
-            val loaded = if (inIndex) runCatching { registry.loadDetail(moduleId) }.getOrNull() else null
+            val listed = registry.catalog().find(moduleId) != null
+            val detail = if (listed) {
+                try {
+                    registry.loadDetail(moduleId).detail
+                } catch (_: ModuleNotInIndexException) {
+                    null
+                }
+            } else null
             RegistryUpdatePolicy.decide(
                 registry.baseUrl, updateJsonUrl, zipUrl, versionCode,
-                registry.currentCatalog()?.let { it.find(moduleId) != null }, loaded?.detail,
+                registry.currentCatalog()?.let { it.find(moduleId) != null }, detail,
             )
         }
     }
@@ -434,7 +445,7 @@ class ModuleRepositoryManager(
         }.distinctBy { canonicalUrl(it.url) }
     }
 
-    private fun fetchSnapshot(source: RepositorySource): RepositorySnapshot {
+    private suspend fun fetchSnapshot(source: RepositorySource): RepositorySnapshot {
         if (source.format == RepositoryFormat.KERNEL_SU_V1) {
             val registry = registry(source)
             val loaded = registry.loadCatalog()
@@ -454,6 +465,7 @@ class ModuleRepositoryManager(
             }
             result.onSuccess { return it }
             val error = checkNotNull(result.exceptionOrNull())
+            if (error is CancellationException) throw error
             Log.e(TAG, "Failed repository candidate $url for ${source.id}", error)
             failures += error.describeFailure()
         }
@@ -469,7 +481,7 @@ class ModuleRepositoryManager(
 
     private data class FetchedBody(val finalUrl: String, val body: String)
 
-    private fun fetchBody(url: String, registryOrigin: String? = null): FetchedBody {
+    private suspend fun fetchBody(url: String, registryOrigin: String? = null): FetchedBody {
         val request = Request.Builder().url(url).build()
         val transport = if (registryOrigin == null) client else client.newBuilder()
             .addNetworkInterceptor { chain ->
@@ -478,8 +490,7 @@ class ModuleRepositoryManager(
                 }
                 chain.proceed(chain.request())
             }.build()
-        return transport.newCall(request).execute().use { response ->
-            check(response.isSuccessful) { "HTTP ${response.code} for $url" }
+        return transport.newCall(request).readResponse { response ->
             check(registryOrigin == null ||
                 RegistryUrls.isAllowedRestrictedResource(response.request.url.toString(), registryOrigin)
             ) { "Registry redirected outside its HTTPS origin" }
