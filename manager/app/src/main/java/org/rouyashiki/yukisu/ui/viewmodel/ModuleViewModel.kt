@@ -186,7 +186,7 @@ class ModuleViewModel : ViewModel() {
                         // ksud reads the YukiZygisk feature itself, does the Zygisk scan and
                         // the conflict force-disable in this one call, so the list and its
                         // tags land in a single state write.
-                        val result = listModules()
+                        val result = listModules(requireSuccess = true)
 
                         Log.i(TAG, "result: $result")
 

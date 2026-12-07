@@ -385,7 +385,7 @@ int run_module_config_cli(const char* module_id, const std::vector<std::string>&
     return rc;
 }
 
-std::pair<std::string, std::string> capture_module_list() {
+std::pair<std::string, std::string> capture_module_list(int expected_status = 0) {
     fflush(stdout);
     fflush(stderr);
     const fs::path out_file = "/tmp_stdout";
@@ -410,7 +410,7 @@ std::pair<std::string, std::string> capture_module_list() {
     assert(dup2(saved_err, STDERR_FILENO) == STDERR_FILENO);
     close(saved_out);
     close(saved_err);
-    assert(rc == 0);
+    assert(rc == expected_status);
 
     const auto out = ksud::read_file(out_file.string());
     const auto err = ksud::read_file(err_file.string());
@@ -420,6 +420,19 @@ std::pair<std::string, std::string> capture_module_list() {
     return {*out, *err};
 }
 }  // namespace
+
+void check_module_list_errors() {
+    using namespace ksud;
+    reset_modules();
+    fs::remove_all(MODULE_UPDATE_DIR);
+    assert(capture_module_list().first == "[\n]\n");
+    put(fs::path(MODULE_DIR) / "installed/module.prop", "id=installed\n");
+    put(fs::path(MODULE_UPDATE_DIR).parent_path());
+    assert(capture_module_list(1).first.empty());
+    fs::remove(fs::path(MODULE_UPDATE_DIR).parent_path());
+    fs::create_directories(fs::path(MODULE_DIR) / "unreadable/module.prop");
+    assert(capture_module_list(1).first.empty());
+}
 
 void check_module_list_configs() {
     using namespace ksud;
@@ -640,6 +653,7 @@ int main() {
         check_batch_errors();
         check_prune_errors();
         check_temp_configs();
+        check_module_list_errors();
         check_module_list_configs();
         check_zygisk_impl_detection();
         _exit(0);

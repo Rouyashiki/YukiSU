@@ -1289,8 +1289,14 @@ suspend fun hasModuleMountProvider(): Boolean = withContext(Dispatchers.IO) {
     }
 }
 
-fun listModules(): String =
-    ksudReadLines("module list").joinToString("\n").ifBlank { "[]" }
+fun listModules(requireSuccess: Boolean = false): String {
+    val result = getRootShell().newJob().add(ksudCmd("module list")).to(ArrayList(), null).exec()
+    if (requireSuccess) {
+        check(result.isSuccess) { "ksud module list failed with code ${result.code}" }
+        return result.out.joinToString("\n")
+    }
+    return result.out.filter(String::isNotBlank).joinToString("\n") { it.trim() }.ifBlank { "[]" }
+}
 
 fun getModuleCount(modulesJson: String? = null): Int {
     val result = modulesJson ?: listModules()

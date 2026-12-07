@@ -226,11 +226,12 @@ class ModuleRepositoryViewModel : ViewModel() {
     private suspend fun refreshInstalledModulesInternal() {
         val installedResult = withContext(Dispatchers.IO) {
             runCatching {
-                val array = JSONArray(listModules())
+                val array = JSONArray(listModules(requireSuccess = true))
                 buildMap {
                     for (index in 0 until array.length()) {
-                        val item = array.optJSONObject(index) ?: continue
-                        val id = item.optString("id").takeIf(String::isNotBlank) ?: continue
+                        val item = array.getJSONObject(index)
+                        val id = item.getString("id")
+                        require(id.isNotBlank()) { "Missing module ID at index $index" }
                         val rawVersionCode = item.opt("versionCode")
                         val versionCode = if (rawVersionCode is Number) {
                             rawVersionCode.toLong()

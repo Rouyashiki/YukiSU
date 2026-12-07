@@ -1161,14 +1161,15 @@ bool disable_zygisk_impl_modules() {
     return changed;
 }
 
-bool load_module_info(const std::string& module_path, const std::string& dir_id,
-                      bool pending_update, ModuleInfo& info) {
+int load_module_info(const std::string& module_path, const std::string& dir_id, bool pending_update,
+                     ModuleInfo& info) {
     const std::string prop_path = module_path + "/module.prop";
-    if (!file_exists(prop_path)) {
-        return false;
+    const auto content = read_file(prop_path);
+    if (!content) {
+        return errno;
     }
 
-    auto props = parse_module_prop(prop_path);
+    auto props = parse_module_prop_content(*content);
 
     // The directory name is the real identity: ksud and the manager address a
     // module by it, while module.prop's id is only a display/update key.
@@ -1212,30 +1213,32 @@ bool load_module_info(const std::string& module_path, const std::string& dir_id,
         info.extra_props.emplace(key, value);
     }
 
-    return true;
+    return 0;
 }
 
-void collect_module_infos(const std::string& root_dir, bool pending_update,
+bool collect_module_infos(const std::string& root_dir, bool pending_update,
                           std::vector<ModuleInfo>& modules,
                           std::map<std::string, size_t>& module_index) {
-    DIR* dir = opendir(root_dir.c_str());
-    if (!dir) {
-        return;
-    }
-
-    struct dirent* entry;
-    while ((entry = readdir(dir)) != nullptr) {
-        if (entry->d_name[0] == '.') {
-            continue;
-        }
-        const std::string module_path = root_dir + entry->d_name;
-        if (!is_module_directory(module_path)) {
+    std::error_code error;
+    std::filesystem::directory_iterator entry(root_dir, error);
+    const std::filesystem::directory_iterator end;
+    if (error == std::errc::no_such_file_or_directory)
+        return true;
+    for (; !error && entry != end; entry.increment(error)) {
+        const std::string dir_id = entry->path().filename().string();
+        if (dir_id.front() == '.') {
             continue;
         }
 
         ModuleInfo info;
-        if (!load_module_info(module_path, entry->d_name, pending_update, info)) {
+        const int status = load_module_info(entry->path().string(), dir_id, pending_update, info);
+        if (status == ENOENT || status == ENOTDIR) {
             continue;
+        }
+        if (status != 0) {
+            (void)fprintf(stderr, "Cannot read %s/module.prop: %s\n", entry->path().c_str(),
+                          strerror(status));
+            return false;
         }
 
         // Index by directory name: the pending copy under MODULE_UPDATE_DIR shares
@@ -1251,7 +1254,11 @@ void collect_module_infos(const std::string& root_dir, bool pending_update,
         modules[it->second].zygisk_impl = modules[it->second].zygisk_impl || info.zygisk_impl;
     }
 
-    closedir(dir);
+    if (error) {
+        (void)fprintf(stderr, "Cannot list %s: %s\n", root_dir.c_str(), error.message().c_str());
+        return false;
+    }
+    return true;
 }
 
 bool parse_bool_config(std::string_view value) {
@@ -1300,8 +1307,10 @@ int module_list() {
 
     std::vector<ModuleInfo> modules;
     std::map<std::string, size_t> module_index;
-    collect_module_infos(MODULE_DIR, false, modules, module_index);
-    collect_module_infos(MODULE_UPDATE_DIR, true, modules, module_index);
+    if (!collect_module_infos(MODULE_DIR, false, modules, module_index) ||
+        !collect_module_infos(MODULE_UPDATE_DIR, true, modules, module_index)) {
+        return 1;
+    }
 
     const auto all_configs = module_config::load_all();
     for (ModuleInfo& module : modules) {

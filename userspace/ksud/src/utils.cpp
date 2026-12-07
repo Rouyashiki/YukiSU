@@ -562,7 +562,9 @@ std::optional<std::string> read_file(const std::string& path) {
             break;
         if (errno == EINTR)
             continue;
+        const int error = errno;
         close(fd);
+        errno = error;
         return std::nullopt;
     }
     close(fd);
