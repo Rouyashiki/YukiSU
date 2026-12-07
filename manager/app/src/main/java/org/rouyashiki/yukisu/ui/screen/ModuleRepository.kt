@@ -58,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -73,6 +74,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.rouyashiki.yukisu.Natives
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.data.registry.RegistryUrls
 import org.rouyashiki.yukisu.data.repository.CompatibilityStatus
@@ -86,6 +90,7 @@ import org.rouyashiki.yukisu.data.repository.RepositoryModuleVersion
 import org.rouyashiki.yukisu.data.repository.RepositorySource
 import org.rouyashiki.yukisu.data.repository.displayName
 import org.rouyashiki.yukisu.ui.component.SearchAppBar
+import org.rouyashiki.yukisu.ui.util.hasMagisk
 import org.rouyashiki.yukisu.ui.component.DownloadProgressDialog
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
 import org.rouyashiki.yukisu.ui.component.YukiIcon
@@ -1097,6 +1102,10 @@ fun ModuleRepositoryDetailScreen(
     val missingDependencies = module?.dependencies?.filterNot {
         viewModel.installedModules.containsKey(it)
     }.orEmpty()
+    val moduleInstallAllowed by produceState(initialValue = false) {
+        value = withContext(Dispatchers.IO) { !Natives.isSafeMode && !hasMagisk() }
+    }
+    val actionAvailable = module?.isScript == true || moduleInstallAllowed
     var selectedVersion by remember { mutableStateOf<RepositoryModuleVersion?>(null) }
     var downloadingVersion by remember { mutableStateOf<RepositoryModuleVersion?>(null) }
     var downloadProgress by remember { mutableStateOf(DownloadProgress()) }
@@ -1342,13 +1351,14 @@ fun ModuleRepositoryDetailScreen(
                         version.version == module.declaredVersion,
                     isInstalled = installed?.versionCode == version.versionCode,
                     isScript = module.isScript,
+                    actionAvailable = actionAvailable,
                     onInstall = { selectedVersion = version },
                 )
             }
         }
     }
 
-    selectedVersion?.let { version ->
+    selectedVersion?.takeIf { actionAvailable }?.let { version ->
         val switchingSource = binding != null && binding.sourceId != sourceId
         YukiAlertDialog(
             onDismissRequest = { selectedVersion = null },
@@ -1493,6 +1503,7 @@ private fun VersionCard(
     isDeclared: Boolean,
     isInstalled: Boolean,
     isScript: Boolean,
+    actionAvailable: Boolean,
     onInstall: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1530,12 +1541,14 @@ private fun VersionCard(
                     }
                 }
             }
-            RepositoryButton(onClick = onInstall) {
-                Text(
-                    if (isScript) stringResource(R.string.script_run)
-                    else if (isInstalled) stringResource(R.string.repository_reinstall)
-                    else stringResource(R.string.install)
-                )
+            if (actionAvailable) {
+                RepositoryButton(onClick = onInstall) {
+                    Text(
+                        if (isScript) stringResource(R.string.script_run)
+                        else if (isInstalled) stringResource(R.string.repository_reinstall)
+                        else stringResource(R.string.install)
+                    )
+                }
             }
         }
     }

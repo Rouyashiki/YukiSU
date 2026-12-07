@@ -835,6 +835,10 @@ int module_install(const std::string& zip_path) {
         printf("! %s\n", uapi_error.c_str());
         return 1;
     }
+    if (is_safe_mode()) {
+        printf("! Module installation is disabled in safe mode\n");
+        return 1;
+    }
 
     const auto boot_completed = getprop("sys.boot_completed");
     if (!boot_completed || *boot_completed != "1") {
