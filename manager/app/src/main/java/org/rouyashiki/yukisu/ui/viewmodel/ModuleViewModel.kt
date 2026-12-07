@@ -18,6 +18,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import org.rouyashiki.yukisu.data.registry.UpdateVerification
 import org.rouyashiki.yukisu.data.repository.ModuleRepositoryProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -36,6 +37,7 @@ import java.text.Collator
 import java.text.DecimalFormat
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.log10
 import kotlin.math.pow
 import androidx.core.content.edit
@@ -57,7 +59,10 @@ fun rememberModuleViewModel(): ModuleViewModel = viewModel(
         ?: checkNotNull(LocalViewModelStoreOwner.current),
 )
 
-class ModuleViewModel : ViewModel() {
+class ModuleViewModel(
+    private val readInventory: suspend () -> String = { listModules(requireSuccess = true) },
+    private val inventoryDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : ViewModel() {
 
     companion object {
         private const val TAG = "ModuleViewModel"
@@ -68,7 +73,9 @@ class ModuleViewModel : ViewModel() {
     private val moduleUpdates = ModuleUpdateState(viewModelScope, checkUpdate = ::checkUpdate)
     private val fetchMutex = Mutex()
     private var fetchJob: Job? = null
-    private var hasLoaded = false
+    private val refreshVersion = AtomicLong()
+    private var loadedVersion: Long? = null
+    private var fetchingVersion: Long? = null
     private val updateClient = okhttp3.OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -160,33 +167,33 @@ class ModuleViewModel : ViewModel() {
         modules.filter { it.matchesSearch(search) }.sortedWith(comparator)
     }
 
-    var isNeedRefresh by mutableStateOf(false)
-        private set
-
     fun markNeedRefresh() {
-        isNeedRefresh = true
+        refreshVersion.incrementAndGet()
         refreshModuleSizeCache()
     }
 
     fun ensureModuleListLoaded() {
-        if ((!hasLoaded || isNeedRefresh) && fetchJob?.isActive != true) {
+        val version = refreshVersion.get()
+        if (loadedVersion != version && (fetchJob?.isActive != true || fetchingVersion != version)) {
             fetchModuleList()
         }
     }
 
     fun fetchModuleList(forceUpdateCheck: Boolean = false) {
+        val version = refreshVersion.get()
         fetchJob?.cancel()
+        fetchingVersion = version
         fetchJob = viewModelScope.launch {
             fetchMutex.withLock {
                 isRefreshing = true
                 val start = SystemClock.elapsedRealtime()
 
                 try {
-                    val moduleInfos = withContext(Dispatchers.IO) {
+                    val moduleInfos = withContext(inventoryDispatcher) {
                         // ksud reads the YukiZygisk feature itself, does the Zygisk scan and
                         // the conflict force-disable in this one call, so the list and its
                         // tags land in a single state write.
-                        val result = listModules(requireSuccess = true)
+                        val result = readInventory()
 
                         Log.i(TAG, "result: $result")
 
@@ -225,8 +232,7 @@ class ModuleViewModel : ViewModel() {
                     }
 
                     modules = moduleInfos
-                    hasLoaded = true
-                    isNeedRefresh = false
+                    loadedVersion = version
                     moduleUpdates.refresh(moduleInfos, force = forceUpdateCheck)
 
                     withContext(Dispatchers.IO) {

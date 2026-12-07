@@ -1053,8 +1053,8 @@ private fun ModuleList(
         }
 
         if (success) {
-            viewModel.fetchModuleList()
             viewModel.markNeedRefresh()
+            viewModel.fetchModuleList()
         }
         if (!isUninstall) return
         val message = if (success) {
