@@ -63,6 +63,7 @@ const std::map<std::string, uint32_t>& get_feature_map() {
         {"kasumi_sucompat", KSU_FEATURE_KASUMI_SUCOMPAT},
         {"kasumi", KSU_FEATURE_KASUMI},
         {"unshare_mnt", KSU_FEATURE_UNSHARE_MNT},
+        {"avc_spoof", KSU_FEATURE_AVC_SPOOF},
     };
     return map;
 }
@@ -105,6 +106,9 @@ const std::map<uint32_t, const char*>& get_feature_descriptions() {
         {KSU_FEATURE_UNSHARE_MNT,
          "Mount View Cleanup - rebuilds the namespace after module unmounting and normalizes "
          "visible propagation IDs (off by default)"},
+        {KSU_FEATURE_AVC_SPOOF,
+         "AVC Suppress - suppresses YukiSU and module SELinux AVC denial records via kernel "
+         "policydb dontaudit rules (off by default)"},
     };
     return desc;
 }

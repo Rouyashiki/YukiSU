@@ -81,10 +81,11 @@ internal fun featureQuery(
 
 private val featureQueries = listOf(
     Natives.FEATURE_SU_COMPAT, Natives.FEATURE_KASUMI_SUCOMPAT, Natives.FEATURE_MAGISK_COMPAT,
-    Natives.FEATURE_KASUMI, Natives.FEATURE_SELINUX_HIDE, Natives.FEATURE_KERNEL_UMOUNT,
-    Natives.FEATURE_UNSHARE_MNT, Natives.FEATURE_SULOG, Natives.FEATURE_ADB_ROOT,
-    Natives.FEATURE_SHELL_SU_ADB_ONLY, Natives.FEATURE_DEFAULT_NO_NEW_PRIVS,
-    Natives.FEATURE_YUKIZYGISK, Natives.FEATURE_HIDE_BOOTLOADER,
+    Natives.FEATURE_KASUMI, Natives.FEATURE_SELINUX_HIDE, Natives.FEATURE_AVC_SPOOF,
+    Natives.FEATURE_KERNEL_UMOUNT, Natives.FEATURE_UNSHARE_MNT, Natives.FEATURE_SULOG,
+    Natives.FEATURE_ADB_ROOT, Natives.FEATURE_SHELL_SU_ADB_ONLY,
+    Natives.FEATURE_DEFAULT_NO_NEW_PRIVS, Natives.FEATURE_YUKIZYGISK,
+    Natives.FEATURE_HIDE_BOOTLOADER,
 ).associateWith { featureQuery(it) }
 
 private val kasumiInitialization = FeatureQuery(blocksWrites = false) { Natives.kasumiIsInitialized() }
@@ -259,6 +260,7 @@ internal fun FeatureControlPage(
             }
         } else {
             val selinuxHide = rememberFeatureToggleState(Natives.FEATURE_SELINUX_HIDE, readFeature)
+            val avcSpoof = rememberFeatureToggleState(Natives.FEATURE_AVC_SPOOF, readFeature)
             val traditional = rememberFeatureToggleState(Natives.FEATURE_SU_COMPAT, readFeature)
             val ksm = rememberFeatureToggleState(Natives.FEATURE_KASUMI_SUCOMPAT, readFeature)
             val magiskCompat = rememberFeatureToggleState(Natives.FEATURE_MAGISK_COMPAT, readFeature)
@@ -478,6 +480,22 @@ internal fun FeatureControlPage(
                                 state = unshareMnt,
                                 featureId = Natives.FEATURE_UNSHARE_MNT,
                                 featureName = "unshare_mnt",
+                                kernelEnabled = enabled,
+                                onFailure = { snackbarHost.showSnackbar(failedMessage) }
+                            )
+                        }
+                    )
+
+                    FeatureSwitchItem(
+                        icon = Icons.Filled.Shield,
+                        title = stringResource(R.string.settings_avc_spoof),
+                        summary = stringResource(R.string.settings_avc_spoof_summary),
+                        state = avcSpoof,
+                        onChange = { enabled ->
+                            scope.persistFeature(
+                                state = avcSpoof,
+                                featureId = Natives.FEATURE_AVC_SPOOF,
+                                featureName = "avc_spoof",
                                 kernelEnabled = enabled,
                                 onFailure = { snackbarHost.showSnackbar(failedMessage) }
                             )

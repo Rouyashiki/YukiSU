@@ -66,6 +66,7 @@ internal fun BootConfigControls(
             R.string.settings_adb_root,
             R.string.settings_selinux_hide,
             R.string.settings_shell_su_adb_only,
+            R.string.settings_avc_spoof,
         )
         val choices = listOf(
             stringResource(R.string.install_feature_unlocked),

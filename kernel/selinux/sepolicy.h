@@ -65,6 +65,10 @@ bool ksu_auditallowxperm(struct policydb *db, const char *src, const char *tgt,
 bool ksu_dontauditxperm(struct policydb *db, const char *src, const char *tgt,
 			const char *cls, const char *range);
 
+bool ksu_set_auditdeny_raw(struct policydb *db, u32 src, u32 tgt, u16 cls,
+			   u32 data, u32 *old_data);
+void ksu_prune_redundant_auditdeny(struct policydb *db);
+
 // Type rules
 bool ksu_type_transition(struct policydb *db, const char *src, const char *tgt,
 			 const char *cls, const char *def, const char *obj);

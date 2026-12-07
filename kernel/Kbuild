@@ -39,6 +39,7 @@ kernelsu-objs += supercall/perm.o
 kernelsu-objs += supercall/supercall.o
 kernelsu-objs += policy/feature.o
 kernelsu-objs += feature/adb_root.o
+kernelsu-objs += feature/avc_spoof.o
 kernelsu-objs += feature/selinux_hide.o
 kernelsu-objs += feature/shell_su_adb_only.o
 kernelsu-objs += feature/hide_bootloader.o

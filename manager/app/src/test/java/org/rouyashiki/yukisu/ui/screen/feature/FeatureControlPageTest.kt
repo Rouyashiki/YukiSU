@@ -19,6 +19,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.isNotEnabled
@@ -475,6 +476,32 @@ class FeatureControlPageTest {
             releaseFirst.complete(Unit)
             releaseSecond.complete(Unit)
         }
+    }
+
+    @Test
+    fun avcSpoofSwitchRendersStandaloneState() {
+        val resources = RuntimeEnvironment.getApplication().resources
+        val yukisuTitle = resources.getString(R.string.yukisu_features)
+        val title = resources.getString(R.string.settings_avc_spoof)
+        val summary = resources.getString(R.string.settings_avc_spoof_summary)
+        compose.setContent {
+            FeatureControlPage(
+                onBack = {},
+                load = { true },
+                readFeature = {
+                    when (it) {
+                        Natives.FEATURE_AVC_SPOOF -> FeatureReading(true, "supported")
+                        else -> FeatureReading(null, "unsupported")
+                    }
+                },
+                initialization = FeatureQuery(blocksWrites = false) { false },
+            )
+        }
+        compose.onNodeWithText(title).performScrollTo().assertIsEnabled().assertIsOn()
+        compose.onNodeWithText(summary).assertExists()
+        val yukisuTop = compose.onNodeWithText(yukisuTitle).fetchSemanticsNode().boundsInRoot.top
+        val avcTop = compose.onNodeWithText(title).fetchSemanticsNode().boundsInRoot.top
+        assertTrue(avcTop > yukisuTop)
     }
 
     @Test

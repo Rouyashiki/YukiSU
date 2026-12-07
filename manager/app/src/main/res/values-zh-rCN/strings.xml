@@ -400,6 +400,8 @@
     <string name="settings_disable_kernel_umount_summary">关闭 KernelSU 控制的内核级 umount 行为。</string>
     <string name="settings_selinux_hide">启用 SELinux 隐藏</string>
     <string name="settings_selinux_hide_summary">对应用侧 SELinux 探测隐藏 KernelSU 策略改动。</string>
+    <string name="settings_avc_spoof">抑制 AVC 拒绝日志</string>
+    <string name="settings_avc_spoof_summary">通过内核 SELinux 策略 dontaudit 规则静默 YukiSU 与模块的 AVC 审计日志。</string>
     <string name="feature_status_unsupported_summary">内核不支持此功能。</string>
     <string name="feature_state_unavailable">暂时无法读取当前功能状态。</string>
     <string name="feature_status_managed_summary">此功能由模块管理。</string>

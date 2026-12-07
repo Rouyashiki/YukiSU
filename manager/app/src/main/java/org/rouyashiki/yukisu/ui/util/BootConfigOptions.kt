@@ -5,6 +5,7 @@ import kotlinx.parcelize.Parcelize
 
 val bootForceFeatureNames = listOf(
     "su_compat", "kernel_umount", "sulog", "adb_root", "selinux_hide", "shell_su_adb_only",
+    "avc_spoof",
 )
 
 @Parcelize

@@ -37,6 +37,9 @@ bool is_adbd(const struct cred *cred);
 
 void apply_kernelsu_rules(void);
 void cache_sid(void);
+bool ksu_selinux_get_avc_spoof(void);
+int ksu_selinux_set_avc_spoof(bool enabled);
+void ksu_selinux_exit_avc_spoof(void);
 
 u32 ksu_get_ksu_file_sid(void);
 

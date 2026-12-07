@@ -18,20 +18,32 @@ struct KsuConfigArgs {
 
     bool add_forced_feature(std::string_view input) {
         // Keep legacy feature ID 5 out of the boot override list.
-        constexpr std::array<std::string_view, 7> names = {
-            "su_compat", "kernel_umount",    "sulog", "adb_root", "selinux_hide",
-            "",          "shell_su_adb_only"};
+        struct ForcedFeatureEntry {
+            std::uint32_t id;
+            std::string_view name;
+        };
+        constexpr std::array<ForcedFeatureEntry, 7> entries = {{
+            {0, "su_compat"},
+            {1, "kernel_umount"},
+            {2, "sulog"},
+            {3, "adb_root"},
+            {4, "selinux_hide"},
+            {6, "shell_su_adb_only"},
+            {108, "avc_spoof"},
+        }};
         const auto separator = input.find('=');
         if (separator == std::string_view::npos)
             return false;
         const auto name = input.substr(0, separator);
         auto number = input.substr(separator + 1);
-        std::size_t id = 0;
-        for (; id < names.size(); ++id) {
-            if (!names[id].empty() && (name == names[id] || name == std::to_string(id)))
+        std::string_view canonical_name;
+        for (const auto& entry : entries) {
+            if (name == entry.name || name == std::to_string(entry.id)) {
+                canonical_name = entry.name;
                 break;
+            }
         }
-        if (id == names.size() || number.empty())
+        if (canonical_name.empty() || number.empty())
             return false;
         int base = 10;
         if (number.size() > 2 && number[0] == '0' && (number[1] == 'x' || number[1] == 'X')) {
@@ -43,7 +55,7 @@ struct KsuConfigArgs {
             std::from_chars(number.data(), number.data() + number.size(), value, base);
         if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size())
             return false;
-        forced_features.push_back(std::string(names[id]) + ":" + std::to_string(value));
+        forced_features.push_back(std::string(canonical_name) + ":" + std::to_string(value));
         return true;
     }
 

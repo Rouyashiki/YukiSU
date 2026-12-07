@@ -1,9 +1,11 @@
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
+#include <linux/bitmap.h>
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/list.h>
+#include <linux/overflow.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
@@ -1186,6 +1188,555 @@ static void apply_root_domain_rules(struct policydb *db, const char *domain)
 	ksu_dontaudit(db, "untrusted_app", domain, "dir", "getattr");
 }
 
+struct ksu_avc_auditdeny_saved {
+	u32 src;
+	u32 tgt;
+	u16 cls;
+	u32 orig_data;
+};
+
+struct ksu_avc_spoof_journal {
+	struct ksu_avc_auditdeny_saved *av;
+	size_t av_count;
+	size_t av_cap;
+};
+
+/* Protected by selinux_state.policy_mutex. */
+static bool avc_spoof_applied;
+static u32 avc_spoof_stock_type_limit;
+static struct ksu_avc_spoof_journal avc_spoof_journal;
+
+static const char *const avc_spoof_root_domains[] = {
+    KERNEL_SU_DOMAIN,
+    KSU_LEGACY_SU_DOMAIN,
+    "magisk",
+};
+
+static const char *const avc_spoof_all_targets[] = {
+    KERNEL_SU_DOMAIN, KSU_LEGACY_SU_DOMAIN, "magisk",
+    KERNEL_SU_FILE,   "kagami_image",
+};
+
+static const char *const avc_spoof_seed_attrs[] = {
+    "domain",
+    "file_type",
+    "property_type",
+    "dev_type",
+    "fs_type",
+    "service_manager_type",
+    "hwservice_manager_type",
+    "vndservice_manager_type",
+    "port_type",
+    "node_type",
+    "netif_type",
+    "sysfs_type",
+    "proc_type",
+    "keystore2_key_type",
+};
+
+static void avc_spoof_journal_free(struct ksu_avc_spoof_journal *journal)
+{
+	kvfree(journal->av);
+	memset(journal, 0, sizeof(*journal));
+}
+
+static int avc_spoof_grow_array(void **buf, size_t *cap, size_t count,
+				size_t needed, size_t elem_size)
+{
+	size_t new_cap;
+	size_t bytes;
+	void *new_buf;
+
+	if (needed <= *cap)
+		return 0;
+
+	new_cap = *cap ? *cap : 256;
+	while (new_cap < needed) {
+		if (check_mul_overflow(new_cap, (size_t)2, &new_cap)) {
+			new_cap = needed;
+			break;
+		}
+	}
+
+	if (check_mul_overflow(new_cap, elem_size, &bytes))
+		return -EOVERFLOW;
+
+	new_buf = kvmalloc(bytes, GFP_KERNEL);
+	if (!new_buf)
+		return -ENOMEM;
+
+	if (count)
+		memcpy(new_buf, *buf, count * elem_size);
+	kvfree(*buf);
+	*buf = new_buf;
+	*cap = new_cap;
+	return 0;
+}
+
+static int avc_spoof_journal_push_av(struct ksu_avc_spoof_journal *journal,
+				     u32 src, u32 tgt, u16 cls, u32 orig_data)
+{
+	int ret;
+	struct ksu_avc_auditdeny_saved *entry;
+
+	ret = avc_spoof_grow_array((void **)&journal->av, &journal->av_cap,
+				   journal->av_count, journal->av_count + 1,
+				   sizeof(*journal->av));
+	if (ret)
+		return ret;
+
+	entry = &journal->av[journal->av_count++];
+	entry->src = src;
+	entry->tgt = tgt;
+	entry->cls = cls;
+	entry->orig_data = orig_data;
+	return 0;
+}
+
+static u32 avc_spoof_lookup_type(struct policydb *db, const char *name)
+{
+	struct type_datum *td = symtab_search(&db->p_types, name);
+
+	if (!td || td->value == 0 || td->value > db->p_types.nprim)
+		return 0;
+	return td->value;
+}
+
+static int avc_spoof_apply_pair_av(struct policydb *db,
+				   struct ksu_avc_spoof_journal *delta, u32 src,
+				   u32 tgt, const u16 *classes, u32 class_count)
+{
+	u32 i;
+
+	for (i = 0; i < class_count; i++) {
+		u32 old_data = ~0U;
+		int ret;
+
+		ret = avc_spoof_grow_array((void **)&delta->av, &delta->av_cap,
+					   delta->av_count, delta->av_count + 1,
+					   sizeof(*delta->av));
+		if (ret)
+			return ret;
+
+		if (!ksu_set_auditdeny_raw(db, src, tgt, classes[i], 0U,
+					   &old_data))
+			return -ENOMEM;
+		if (old_data == 0U)
+			continue;
+
+		ret = avc_spoof_journal_push_av(delta, src, tgt, classes[i],
+						old_data);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * Build a compact set of existing attributes/types that covers every concrete
+ * type in db, including attribute-less types such as security and unlabeled.
+ */
+static int avc_spoof_build_target_cover(struct policydb *db, u32 **out_cover,
+					u32 *out_count)
+{
+	u32 ntypes = db->p_types.nprim;
+	unsigned long *selected;
+	u32 *cover;
+	u32 count = 0;
+	u32 idx;
+	size_t i;
+
+	if (!ntypes || !db->type_val_to_struct || !db->type_attr_map_array) {
+		*out_cover = NULL;
+		*out_count = 0;
+		return 0;
+	}
+
+	selected =
+	    kvcalloc(BITS_TO_LONGS(ntypes), sizeof(*selected), GFP_KERNEL);
+	if (!selected)
+		return -ENOMEM;
+
+	cover = kvcalloc(ntypes, sizeof(*cover), GFP_KERNEL);
+	if (!cover) {
+		kvfree(selected);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(avc_spoof_seed_attrs); i++) {
+		struct type_datum *td =
+		    symtab_search(&db->p_types, avc_spoof_seed_attrs[i]);
+
+		if (!td || !td->attribute || td->value == 0 ||
+		    td->value > ntypes)
+			continue;
+		if (!test_bit(td->value - 1, selected)) {
+			__set_bit(td->value - 1, selected);
+			cover[count++] = td->value;
+		}
+	}
+
+	for (idx = 0; idx < ntypes; idx++) {
+		struct type_datum *td = db->type_val_to_struct[idx];
+		struct ebitmap *attr_map;
+		struct ebitmap_node *enode;
+		unsigned int bit;
+		bool covered = false;
+		u32 pick = idx + 1;
+		u32 j;
+
+		if (!td || td->attribute)
+			continue;
+
+		attr_map = &db->type_attr_map_array[idx];
+		for (j = 0; j < count; j++) {
+			if (ksu_ebitmap_has_bit(attr_map, cover[j] - 1)) {
+				covered = true;
+				break;
+			}
+		}
+		if (covered)
+			continue;
+
+		ebitmap_for_each_positive_bit(attr_map, enode, bit)
+		{
+			if (bit < ntypes && bit != idx &&
+			    db->type_val_to_struct[bit] &&
+			    db->type_val_to_struct[bit]->attribute) {
+				pick = bit + 1;
+				break;
+			}
+		}
+
+		if (!test_bit(pick - 1, selected)) {
+			__set_bit(pick - 1, selected);
+			cover[count++] = pick;
+		}
+	}
+
+	kvfree(selected);
+	*out_cover = cover;
+	*out_count = count;
+	return 0;
+}
+
+static bool avc_spoof_has_type(const u32 *list, u32 count, u32 type_val)
+{
+	u32 i;
+
+	for (i = 0; i < count; i++) {
+		if (list[i] == type_val)
+			return true;
+	}
+	return false;
+}
+
+static void avc_spoof_add_unique_type(u32 *list, u32 *count, u32 max_count,
+				      u32 type_val)
+{
+	if (!type_val || *count >= max_count ||
+	    avc_spoof_has_type(list, *count, type_val))
+		return;
+	list[(*count)++] = type_val;
+}
+
+/*
+ * Collect explicit root/file types plus every concrete type added after stock
+ * policy load (e.g. module sepolicy types such as lsposed_files). Module types
+ * carrying the "domain" attribute also receive outgoing suppression.
+ */
+static int avc_spoof_collect_targets(struct policydb *db, u32 **out_targets,
+				     u32 *out_target_count, u32 **out_sources,
+				     u32 *out_source_count)
+{
+	u32 ntypes = db->p_types.nprim;
+	u32 dynamic_count = 0;
+	u32 max_targets;
+	u32 max_sources;
+	u32 *targets;
+	u32 *sources;
+	u32 target_count = 0;
+	u32 source_count = 0;
+	u32 domain_attr;
+	u32 idx;
+	size_t i;
+
+	if (avc_spoof_stock_type_limit && avc_spoof_stock_type_limit < ntypes)
+		dynamic_count = ntypes - avc_spoof_stock_type_limit;
+
+	max_targets = ARRAY_SIZE(avc_spoof_all_targets) + dynamic_count;
+	max_sources = ARRAY_SIZE(avc_spoof_root_domains) + dynamic_count;
+
+	targets = kvcalloc(max_targets, sizeof(*targets), GFP_KERNEL);
+	if (!targets)
+		return -ENOMEM;
+
+	sources = kvcalloc(max_sources, sizeof(*sources), GFP_KERNEL);
+	if (!sources) {
+		kvfree(targets);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(avc_spoof_all_targets); i++)
+		avc_spoof_add_unique_type(
+		    targets, &target_count, max_targets,
+		    avc_spoof_lookup_type(db, avc_spoof_all_targets[i]));
+
+	for (i = 0; i < ARRAY_SIZE(avc_spoof_root_domains); i++)
+		avc_spoof_add_unique_type(
+		    sources, &source_count, max_sources,
+		    avc_spoof_lookup_type(db, avc_spoof_root_domains[i]));
+
+	domain_attr = avc_spoof_lookup_type(db, "domain");
+	if (dynamic_count && db->type_val_to_struct) {
+		for (idx = avc_spoof_stock_type_limit; idx < ntypes; idx++) {
+			struct type_datum *td = db->type_val_to_struct[idx];
+
+			if (!td || td->attribute || td->value == 0 ||
+			    td->value > ntypes)
+				continue;
+
+			avc_spoof_add_unique_type(targets, &target_count,
+						  max_targets, td->value);
+			if (domain_attr && db->type_attr_map_array &&
+			    ksu_ebitmap_has_bit(&db->type_attr_map_array[idx],
+						domain_attr - 1)) {
+				avc_spoof_add_unique_type(
+				    sources, &source_count, max_sources,
+				    td->value);
+			}
+		}
+	}
+
+	*out_targets = targets;
+	*out_target_count = target_count;
+	*out_sources = sources;
+	*out_source_count = source_count;
+	return 0;
+}
+
+static int avc_spoof_apply_locked(struct policydb *db,
+				  struct ksu_avc_spoof_journal *delta)
+{
+	u16 *classes = NULL;
+	u32 class_count = 0;
+	u32 *targets = NULL;
+	u32 target_count = 0;
+	u32 *sources = NULL;
+	u32 source_count = 0;
+	u32 *cover = NULL;
+	u32 cover_count = 0;
+	u32 i;
+	u32 t;
+	int ret = 0;
+
+	if (!db || !db->p_classes.nprim || !db->class_val_to_struct)
+		return 0;
+
+	classes = kvcalloc(db->p_classes.nprim, sizeof(*classes), GFP_KERNEL);
+	if (!classes)
+		return -ENOMEM;
+
+	for (i = 0; i < db->p_classes.nprim; i++) {
+		struct class_datum *cd = db->class_val_to_struct[i];
+
+		if (cd && cd->value > 0 && cd->value <= U16_MAX)
+			classes[class_count++] = (u16)cd->value;
+	}
+
+	ret = avc_spoof_collect_targets(db, &targets, &target_count, &sources,
+					&source_count);
+	if (ret)
+		goto out;
+
+	ret = avc_spoof_build_target_cover(db, &cover, &cover_count);
+	if (ret)
+		goto out;
+
+	for (i = 0; i < cover_count; i++) {
+		for (t = 0; t < target_count; t++) {
+			ret = avc_spoof_apply_pair_av(db, delta, cover[i],
+						      targets[t], classes,
+						      class_count);
+			if (ret)
+				goto out;
+		}
+	}
+
+	for (t = 0; t < source_count; t++) {
+		for (i = 0; i < cover_count; i++) {
+			ret = avc_spoof_apply_pair_av(db, delta, sources[t],
+						      cover[i], classes,
+						      class_count);
+			if (ret)
+				goto out;
+		}
+	}
+
+	/*
+	 * Non-domain custom types (e.g. ksu_file, lsposed_files) act as the
+	 * source SID in SECCLASS_FILESYSTEM associate checks against fs types.
+	 */
+	{
+		struct class_datum *fs_cd =
+		    symtab_search(&db->p_classes, "filesystem");
+		u16 fs_cls =
+		    (fs_cd && fs_cd->value > 0 && fs_cd->value <= U16_MAX)
+			? (u16)fs_cd->value
+			: 0;
+
+		if (fs_cls) {
+			for (t = 0; t < target_count; t++) {
+				if (avc_spoof_has_type(sources, source_count,
+						       targets[t]))
+					continue;
+				for (i = 0; i < cover_count; i++) {
+					ret = avc_spoof_apply_pair_av(
+					    db, delta, targets[t], cover[i],
+					    &fs_cls, 1);
+					if (ret)
+						goto out;
+				}
+			}
+		}
+	}
+
+out:
+	kvfree(cover);
+	kvfree(sources);
+	kvfree(targets);
+	kvfree(classes);
+	return ret;
+}
+
+static int avc_spoof_restore_locked(struct policydb *db,
+				    const struct ksu_avc_spoof_journal *journal)
+{
+	size_t i;
+
+	for (i = journal->av_count; i > 0; i--) {
+		const struct ksu_avc_auditdeny_saved *e = &journal->av[i - 1];
+
+		if (!ksu_set_auditdeny_raw(db, e->src, e->tgt, e->cls,
+					   e->orig_data, NULL))
+			return -ENOMEM;
+	}
+
+	ksu_prune_redundant_auditdeny(db);
+	return 0;
+}
+
+bool ksu_selinux_get_avc_spoof(void)
+{
+	return READ_ONCE(avc_spoof_applied);
+}
+
+int ksu_selinux_set_avc_spoof(bool enabled)
+{
+	struct selinux_policy *old_pol;
+	struct selinux_policy *pol;
+	struct ksu_avc_spoof_journal delta = {};
+	int ret = 0;
+
+	mutex_lock(&selinux_state.policy_mutex);
+
+	old_pol = rcu_dereference_protected(
+	    selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
+	if (enabled == avc_spoof_applied)
+		goto out_unlock;
+
+	if (!old_pol || (enabled && !avc_spoof_lookup_type(&old_pol->policydb,
+							   KERNEL_SU_DOMAIN))) {
+		ret = enabled ? -EAGAIN : 0;
+		goto out_unlock;
+	}
+
+	if (enabled) {
+		pol = ksu_dup_sepolicy(old_pol);
+		if (IS_ERR(pol)) {
+			ret = PTR_ERR(pol);
+			pr_err("avc_spoof: failed to dup policy: %d\n", ret);
+			goto out_unlock;
+		}
+
+		ret = avc_spoof_apply_locked(&pol->policydb, &delta);
+		if (ret) {
+			avc_spoof_journal_free(&delta);
+			ksu_destroy_sepolicy(pol);
+			pr_err(
+			    "avc_spoof: failed to apply dontaudit rules: %d\n",
+			    ret);
+			goto out_unlock;
+		}
+
+		publish_policy(pol, old_pol);
+		avc_spoof_journal_free(&avc_spoof_journal);
+		avc_spoof_journal = delta;
+		WRITE_ONCE(avc_spoof_applied, true);
+		pr_info("avc_spoof: applied %zu dontaudit rules\n",
+			avc_spoof_journal.av_count);
+	} else {
+		pol = ksu_dup_sepolicy(old_pol);
+		if (IS_ERR(pol)) {
+			ret = PTR_ERR(pol);
+			pr_err(
+			    "avc_spoof: failed to dup policy for restore: %d\n",
+			    ret);
+			goto out_unlock;
+		}
+
+		ret = avc_spoof_restore_locked(&pol->policydb,
+					       &avc_spoof_journal);
+		if (ret) {
+			ksu_destroy_sepolicy(pol);
+			pr_err("avc_spoof: failed to restore auditdeny state: "
+			       "%d\n",
+			       ret);
+			goto out_unlock;
+		}
+
+		publish_policy(pol, old_pol);
+		avc_spoof_journal_free(&avc_spoof_journal);
+		WRITE_ONCE(avc_spoof_applied, false);
+		pr_info("avc_spoof: restored policydb auditdeny state\n");
+	}
+
+out_unlock:
+	mutex_unlock(&selinux_state.policy_mutex);
+	return ret;
+}
+
+static int avc_spoof_reapply_and_publish_locked(struct selinux_policy *pol,
+						struct selinux_policy *old_pol)
+{
+	struct ksu_avc_spoof_journal new_journal = {};
+	int ret;
+
+	lockdep_assert_held(&selinux_state.policy_mutex);
+
+	ret = avc_spoof_apply_locked(&pol->policydb, &new_journal);
+	if (ret) {
+		avc_spoof_journal_free(&new_journal);
+		return ret;
+	}
+
+	publish_policy(pol, old_pol);
+	avc_spoof_journal_free(&avc_spoof_journal);
+	avc_spoof_journal = new_journal;
+	return 0;
+}
+
+void ksu_selinux_exit_avc_spoof(void)
+{
+	if (ksu_selinux_set_avc_spoof(false)) {
+		mutex_lock(&selinux_state.policy_mutex);
+		avc_spoof_journal_free(&avc_spoof_journal);
+		WRITE_ONCE(avc_spoof_applied, false);
+		mutex_unlock(&selinux_state.policy_mutex);
+	}
+}
+
 void apply_kernelsu_rules(void)
 {
 	struct selinux_policy *pol, *old_pol;
@@ -1199,6 +1750,8 @@ void apply_kernelsu_rules(void)
 
 	old_pol = rcu_dereference_protected(
 	    selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
+	if (!avc_spoof_stock_type_limit && old_pol)
+		avc_spoof_stock_type_limit = old_pol->policydb.p_types.nprim;
 	mutex_lock(&ksu_backup_mutex);
 	pol = dup_policy_for_kernel_rules(old_pol);
 	mutex_unlock(&ksu_backup_mutex);
@@ -1500,6 +2053,41 @@ static void reset_avc_cache(u32 seqno)
 	selinux_xfrm_notify_policyload();
 }
 
+static bool sepol_batch_needs_avc_spoof_sync(const u8 *payload, size_t len)
+{
+	struct sepol_batch_cursor cursor = {
+	    .cur = payload,
+	    .end = payload + len,
+	};
+
+	while (cursor.cur < cursor.end) {
+		struct sepol_data header;
+		const char *arg;
+		int expected_argc;
+		u32 i;
+
+		if (sepol_read_cmd_header(&cursor, &header) < 0)
+			return false;
+		expected_argc = sepol_expected_argc(header.cmd);
+		if (expected_argc < 0 || expected_argc > KSU_SEPOLICY_MAX_ARGS)
+			return false;
+		for (i = 0; i < (u32)expected_argc; i++) {
+			if (sepol_read_string(&cursor, &arg) < 0)
+				return false;
+		}
+
+		if (header.cmd == KSU_SEPOLICY_CMD_TYPE ||
+		    header.cmd == KSU_SEPOLICY_CMD_TYPE_ATTR ||
+		    header.cmd == KSU_SEPOLICY_CMD_ATTR ||
+		    (header.cmd == KSU_SEPOLICY_CMD_NORMAL_PERM &&
+		     header.subcmd ==
+			 KSU_SEPOLICY_SUBCMD_NORMAL_PERM_DONTAUDIT))
+			return true;
+	}
+
+	return false;
+}
+
 int handle_sepolicy(void __user *user_data, u64 data_len)
 {
 	struct selinux_policy *pol, *old_pol;
@@ -1509,6 +2097,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	int ret;
 	int success_cmd_count;
 	u32 cmd_index;
+	bool resync_avc_spoof;
 
 	if (!user_data || !data_len)
 		return -EINVAL;
@@ -1541,6 +2130,15 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 		goto out_unlock;
 	}
 	db = &pol->policydb;
+
+	resync_avc_spoof =
+	    avc_spoof_applied &&
+	    sepol_batch_needs_avc_spoof_sync(payload, (size_t)data_len);
+	if (resync_avc_spoof) {
+		ret = avc_spoof_restore_locked(db, &avc_spoof_journal);
+		if (ret)
+			goto out_drop_new_policy;
+	}
 
 	cursor.cur = payload;
 	cursor.end = payload + (size_t)data_len;
@@ -1590,7 +2188,13 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 		cmd_index++;
 	}
 
-	publish_policy(pol, old_pol);
+	if (resync_avc_spoof) {
+		ret = avc_spoof_reapply_and_publish_locked(pol, old_pol);
+		if (ret)
+			goto out_drop_new_policy;
+	} else {
+		publish_policy(pol, old_pol);
+	}
 	ret = success_cmd_count;
 	goto out_unlock;
 
@@ -1744,7 +2348,19 @@ int yz_fixed_policy_apply(const struct yz_fixed_policy_config *config,
 		ksu_destroy_sepolicy(policy);
 		goto unlock;
 	}
-	publish_policy(policy, old);
+	if (avc_spoof_applied &&
+	    policy->policydb.p_types.nprim != old->policydb.p_types.nprim) {
+		ret = avc_spoof_restore_locked(&policy->policydb,
+					       &avc_spoof_journal);
+		if (!ret)
+			ret = avc_spoof_reapply_and_publish_locked(policy, old);
+		if (ret) {
+			ksu_destroy_sepolicy(policy);
+			goto unlock;
+		}
+	} else {
+		publish_policy(policy, old);
+	}
 applied:
 	yz_fixed_boot_config = config;
 	yz_fixed_generation = policy->latest_granting;

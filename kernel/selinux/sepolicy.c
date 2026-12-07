@@ -5,6 +5,7 @@
 #include <linux/printk.h>
 #include <linux/seqlock.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 
@@ -1068,6 +1069,91 @@ bool ksu_dontauditxperm(struct policydb *db, const char *src, const char *tgt,
 {
 	return add_xperm_rule(db, src, tgt, cls, range, AVTAB_XPERMS_DONTAUDIT,
 			      false);
+}
+
+bool ksu_set_auditdeny_raw(struct policydb *db, u32 src, u32 tgt, u16 cls,
+			   u32 data, u32 *old_data)
+{
+	struct avtab_key key = {
+	    .source_type = src,
+	    .target_type = tgt,
+	    .target_class = cls,
+	    .specified = AVTAB_AUDITDENY,
+	};
+	struct avtab_node *node;
+
+	if (!db || !src || src > U16_MAX || !tgt || tgt > U16_MAX || !cls)
+		return false;
+
+	node = avtab_search_node(&db->te_avtab, &key);
+	if (old_data)
+		*old_data = node ? node->datum.u.data : ~0U;
+
+	if (data == ~0U) {
+		if (node)
+			node->datum.u.data = ~0U;
+		return true;
+	}
+
+	if (!node) {
+		node = get_avtab_node(db, &key, NULL);
+		if (!node)
+			return false;
+	}
+
+	node->datum.u.data = data;
+	return true;
+}
+
+void ksu_prune_redundant_auditdeny(struct policydb *db)
+{
+	struct avtab removed = {};
+	struct avtab_node *n;
+	struct avtab_node *prev;
+	struct avtab_node *next;
+	u32 i;
+
+	if (!db || !db->te_avtab.htable || !db->te_avtab.nslot)
+		return;
+
+	if (avtab_alloc(&removed, 1) < 0)
+		return;
+
+	for (i = 0; i < db->te_avtab.nslot; i++) {
+		prev = NULL;
+		for (n = db->te_avtab.htable[i]; n; n = next) {
+			size_t shrink_size;
+
+			next = n->next;
+			if (n->key.specified != AVTAB_AUDITDENY ||
+			    n->datum.u.data != ~0U) {
+				prev = n;
+				continue;
+			}
+
+			if (prev)
+				prev->next = next;
+			else
+				db->te_avtab.htable[i] = next;
+
+			if (db->te_avtab.nel > 0)
+				db->te_avtab.nel--;
+
+			shrink_size = sizeof(n->key.source_type) +
+				      sizeof(n->key.target_type) +
+				      sizeof(n->key.target_class) +
+				      sizeof(n->key.specified) +
+				      sizeof(n->datum.u.data);
+			if (db->len >= shrink_size)
+				db->len -= shrink_size;
+
+			n->next = removed.htable[0];
+			removed.htable[0] = n;
+			removed.nel++;
+		}
+	}
+
+	avtab_destroy(&removed);
 }
 
 // Type rules
