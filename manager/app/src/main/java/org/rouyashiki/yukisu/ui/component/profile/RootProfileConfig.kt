@@ -2,7 +2,11 @@ package org.rouyashiki.yukisu.ui.component.profile
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -15,20 +19,20 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.maxkeppeker.sheets.core.models.base.Header
 import com.maxkeppeker.sheets.core.models.base.rememberUseCaseState
-import com.maxkeppeler.sheets.input.InputDialog
-import com.maxkeppeler.sheets.input.models.*
 import com.maxkeppeler.sheets.list.ListDialog
 import com.maxkeppeler.sheets.list.models.ListOption
 import com.maxkeppeler.sheets.list.models.ListSelection
+import kotlinx.coroutines.delay
 import org.rouyashiki.yukisu.Natives
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.profile.Capabilities
 import org.rouyashiki.yukisu.profile.Groups
 import org.rouyashiki.yukisu.ui.component.SuperDropdown
 import org.rouyashiki.yukisu.ui.component.rememberCustomDialog
+import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
+import org.rouyashiki.yukisu.ui.component.YukiDialogTheme
 import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.component.YukiSwitch
-import org.rouyashiki.yukisu.ui.component.YukiDialogTheme
 import org.rouyashiki.yukisu.ui.component.performClickHapticFeedback
 import org.rouyashiki.yukisu.ui.util.isSepolicyValid
 
@@ -365,6 +369,79 @@ private fun UidPanel(uid: Int, label: String, onUidChange: (Int) -> Unit) {
     })
 }
 
+private val selinuxDomainPattern = Regex("^[a-z_]+:[a-z0-9_]+:[a-z0-9_]+(:[a-z0-9_]+)?$")
+
+@Composable
+internal fun ProfileSelinuxDialog(
+    initialDomain: String,
+    initialRules: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String, String) -> Unit,
+    validateRules: suspend (String) -> Boolean = ::isSepolicyValid,
+) {
+    val domain = rememberTextFieldState(initialDomain)
+    val rules = rememberTextFieldState(initialRules)
+    val draftDomain = domain.text.toString()
+    val draftRules = rules.text.toString()
+    val domainValid = selinuxDomainPattern.matches(draftDomain)
+    var rulesValid by remember(draftRules) { mutableStateOf<Boolean?>(if (draftRules.isBlank()) true else null) }
+    LaunchedEffect(draftRules) {
+        if (draftRules.isNotBlank()) {
+            delay(250)
+            rulesValid = validateRules(draftRules)
+        }
+    }
+
+    YukiAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.profile_selinux_context)) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    state = domain,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.profile_selinux_domain)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
+                    lineLimits = TextFieldLineLimits.SingleLine,
+                    isError = !domainValid,
+                    supportingText = if (domainValid) null else {
+                        { Text(stringResource(R.string.profile_selinux_domain_format)) }
+                    },
+                )
+                OutlinedTextField(
+                    state = rules,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.profile_selinux_rules)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                    lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 3, maxHeightInLines = 10),
+                    isError = rulesValid == false,
+                    supportingText = if (rulesValid == false) {
+                        { Text(stringResource(R.string.profile_selinux_rules_invalid)) }
+                    } else null,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = domainValid && rulesValid == true,
+                onClick = {
+                    if (domain.text.toString() == draftDomain && rules.text.toString() == draftRules &&
+                        domainValid && rulesValid == true
+                    ) {
+                        onConfirm(draftDomain, draftRules)
+                    }
+                },
+            ) { Text(stringResource(R.string.confirm)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+        },
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SELinuxPanel(
@@ -373,80 +450,16 @@ private fun SELinuxPanel(
 ) {
     val editSELinuxDialog = rememberCustomDialog { dismiss ->
         val feedbackView = LocalView.current
-        var domain by remember { mutableStateOf(profile.context) }
-        var rules by remember { mutableStateOf(profile.rules) }
-
-        val inputOptions = listOf(
-            InputTextField(
-                text = domain,
-                header = InputHeader(
-                    title = stringResource(id = R.string.profile_selinux_domain),
-                ),
-                type = InputTextFieldType.OUTLINED,
-                required = true,
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Ascii,
-                    imeAction = ImeAction.Next
-                ),
-                resultListener = {
-                    domain = it ?: ""
-                },
-                validationListener = { value ->
-                    // value can be a-zA-Z0-9_
-                    val regex = Regex("^[a-z_]+:[a-z0-9_]+:[a-z0-9_]+(:[a-z0-9_]+)?$")
-                    if (value?.matches(regex) == true) ValidationResult.Valid
-                    else ValidationResult.Invalid("Domain must be in the format of \"user:role:type:level\"")
-                }
-            ),
-            InputTextField(
-                text = rules,
-                header = InputHeader(
-                    title = stringResource(id = R.string.profile_selinux_rules),
-                ),
-                type = InputTextFieldType.OUTLINED,
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Ascii,
-                ),
-                singleLine = false,
-                resultListener = {
-                    rules = it ?: ""
-                },
-                validationListener = { value ->
-                    if (isSepolicyValid(value)) ValidationResult.Valid
-                    else ValidationResult.Invalid("SELinux rules is invalid!")
-                }
-            )
+        ProfileSelinuxDialog(
+            initialDomain = profile.context,
+            initialRules = profile.rules,
+            onDismiss = dismiss,
+            onConfirm = { domain, rules ->
+                feedbackView.performClickHapticFeedback()
+                onSELinuxChange(domain, rules)
+                dismiss()
+            },
         )
-
-
-        MaterialTheme(
-            colorScheme = MaterialTheme.colorScheme.copy(
-                surface = MaterialTheme.colorScheme.surfaceContainerHigh
-            )
-        ) {
-            YukiDialogTheme {
-                InputDialog(
-                    state = rememberUseCaseState(
-                        visible = true,
-                        onFinishedRequest = {
-                            feedbackView.performClickHapticFeedback()
-                            onSELinuxChange(domain, rules)
-                        },
-                        onCloseRequest = {
-                            dismiss()
-                        }),
-                    header = Header.Default(
-                        title = stringResource(R.string.profile_selinux_context),
-                    ),
-                    selection = InputSelection(
-                        input = inputOptions,
-                        onPositiveClick = { _ ->
-                            // Handled by the individual field result listeners.
-                        },
-                    )
-                )
-            }
-        }
     }
 
     ListItem(content = {

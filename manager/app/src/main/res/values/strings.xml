@@ -226,6 +226,8 @@
     <string name="profile_umount_modules_summary">Enabling this option will allow KernelSU to restore any modified files by the modules for this app</string>
     <string name="profile_selinux_domain">Domain</string>
     <string name="profile_selinux_rules">Rules</string>
+    <string name="profile_selinux_domain_format" tools:ignore="MissingTranslation">Use the form user:role:type or user:role:type:level.</string>
+    <string name="profile_selinux_rules_invalid" tools:ignore="MissingTranslation">Could not validate these SELinux rules.</string>
     <string name="module_update">Update</string>
     <plurals name="module_updates_available" tools:ignore="MissingTranslation">
         <item quantity="one">%1$d module update available</item>

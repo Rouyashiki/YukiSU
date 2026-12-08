@@ -222,6 +222,8 @@
     <string name="profile_umount_modules_summary">启用该选项后将允许 KernelSU 为本应用还原被模块修改过的文件。</string>
     <string name="profile_selinux_domain">域</string>
     <string name="profile_selinux_rules">规则</string>
+    <string name="profile_selinux_domain_format">请使用 user:role:type 或 user:role:type:level 格式。</string>
+    <string name="profile_selinux_rules_invalid">无法验证这些 SELinux 规则。</string>
     <string name="module_update">更新</string>
     <plurals name="module_updates_available">
         <item quantity="other">%1$d 个模块待更新</item>

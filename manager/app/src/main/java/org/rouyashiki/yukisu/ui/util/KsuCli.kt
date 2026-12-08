@@ -2090,9 +2090,15 @@ fun hasMagisk(): Boolean {
     return result.isSuccess
 }
 
-fun isSepolicyValid(rules: String?): Boolean {
-    if (rules.isNullOrBlank()) return true
-    return execKsud("sepolicy check ${shellArg(rules)}")
+internal suspend fun isSepolicyValid(rules: String): Boolean = withContext(Dispatchers.IO) {
+    try {
+        rules.isBlank() || execKsud("sepolicy check ${shellArg(rules)}")
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        Log.w(TAG, "Failed to check SELinux rules", error)
+        false
+    }
 }
 
 fun getSepolicy(pkg: String): String {
