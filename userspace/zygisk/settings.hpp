@@ -257,15 +257,18 @@ inline bool boot_matches_config(const json::Value &config, bool *matches) {
 
 inline bool recover_policy_config(const std::string &path,
                                   const std::string *requested = nullptr) {
+  const bool policy_config = path == ksud::YUKIZYGISK_CONFIG_PATH;
   const auto pending = path + kPolicyPending;
   std::string journal;
   if (!crash::read_bounded(pending, kMaxPolicyJournal, &journal,
                            crash::FileSource::RootPrivateSingleLink)) {
     const int error = errno;
     if (error == ENOENT) {
-      if (requested)
+      if (requested) {
         errno = ESTALE;
-      return !requested;
+        return false;
+      }
+      return !policy_config || fixed_policy::retire_stale_reboot_required();
     }
     struct stat st{};
     if (lstat(pending.c_str(), &st) != 0 ||
@@ -289,7 +292,8 @@ inline bool recover_policy_config(const std::string &path,
   if (prepared)
     baseline.remove_prefix(1);
   const auto retire = [&](bool committed) {
-    if (!remove_policy_file(pending))
+    if (!remove_policy_file(pending) ||
+        (policy_config && !fixed_policy::retire_stale_reboot_required()))
       return false;
     if (requested && (!committed || *requested != document)) {
       errno = ESTALE;

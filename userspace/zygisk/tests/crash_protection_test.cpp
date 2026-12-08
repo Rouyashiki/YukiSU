@@ -205,6 +205,8 @@ static bool stage_test_profile(const json::Value &root) {
 static void policy_configuration(const fs::path &base) {
   namespace settings = yukizygisk::settings;
   namespace policy = yukizygisk::fixed_policy;
+  const auto host_boot_id = boot_id();
+  assert(!host_boot_id.empty());
   fs::create_directories(base);
   const pid_t isolated = fork();
   assert(isolated >= 0);
@@ -215,7 +217,8 @@ static void policy_configuration(const fs::path &base) {
     return;
   }
   assert(chroot(base.c_str()) == 0 && chdir("/") == 0);
-  fs::create_directories("/dev");
+  fs::create_directories("/proc/sys/kernel/random");
+  put("/proc/sys/kernel/random/boot_id", host_boot_id + "\n");
   const std::string path = ksud::YUKIZYGISK_CONFIG_PATH;
   fs::create_directories(fs::path(path).parent_path());
   fs::create_directories(ksud::PREINIT_DIR_DEFAULT);
@@ -422,8 +425,56 @@ static void policy_configuration(const fs::path &base) {
     put(path, original);
     assert(settings::read(path, &root) && get(path) == original);
     assert(!fs::exists(profile) && !fs::exists(pending));
-    assert(fs::remove(policy::kRebootRequired));
+    assert(!fs::exists(profile) && policy::reboot_required() &&
+           fs::remove(policy::kRebootRequired));
+    assert(!policy::reboot_required());
   }
+  assert(policy::mark_reboot_required() && policy::reboot_required());
+  assert(!fs::exists("/dev/ksu-yukizygisk-policy.reboot-required"));
+  // Corrupted or multi-linked markers must fail closed and self-heal on write.
+  put(policy::kRebootRequired, "\n");
+  assert(chmod(policy::kRebootRequired, 0644) == 0);
+  assert(policy::reboot_required());
+  assert(chmod(fs::path(path).parent_path().c_str(), 0777) == 0);
+  assert(policy::mark_reboot_required() && policy::reboot_required());
+  struct stat healed{};
+  assert(lstat(policy::kRebootRequired, &healed) == 0 &&
+         (healed.st_mode & 0777) == 0600 && healed.st_nlink == 1);
+  assert(lstat(fs::path(path).parent_path().c_str(), &healed) == 0 &&
+         (healed.st_mode & 0022) == 0);
+  put("/proc/sys/kernel/random/boot_id",
+      "ffffffff-eeee-4ddd-8ccc-bbbbbbbbbbbb\n");
+  assert(!policy::reboot_required() && fs::exists(policy::kRebootRequired));
+  put("/proc/sys/kernel/random/boot_id", "\n");
+  assert(policy::reboot_required());
+  put("/proc/sys/kernel/random/boot_id",
+      "ffffffff-eeee-4ddd-8ccc-bbbbbbbbbbbb\n");
+  assert(policy::retire_stale_reboot_required() &&
+         !fs::exists(policy::kRebootRequired));
+  put("/proc/sys/kernel/random/boot_id", "\n");
+  assert(!policy::reboot_required());
+  put("/proc/sys/kernel/random/boot_id",
+      "ffffffff-eeee-4ddd-8ccc-bbbbbbbbbbbb\n");
+  // A symlink marker must stay fail-closed without breaking retire/read, and
+  // mark_reboot_required must replace the link rather than its target.
+  const auto decoy = path + ".marker-decoy";
+  put(decoy, "untouched");
+  fs::create_symlink(decoy, policy::kRebootRequired);
+  assert(policy::retire_stale_reboot_required() && policy::reboot_required());
+  assert(policy::mark_reboot_required() && policy::reboot_required());
+  assert(lstat(policy::kRebootRequired, &healed) == 0 &&
+         S_ISREG(healed.st_mode) && (healed.st_mode & 0777) == 0600 &&
+         get(decoy) == "untouched");
+  fs::remove(decoy);
+  assert(chmod(policy::kDirectory, 0777) == 0);
+  assert(policy::reboot_required());
+  assert(!policy::mark_reboot_required() && errno == EPERM);
+  assert(chmod(policy::kDirectory, 0700) == 0);
+  fs::remove_all(policy::kDirectory);
+  assert(chmod(fs::path(path).parent_path().c_str(), 0777) == 0);
+  assert(!policy::reboot_required());
+  assert(lstat(fs::path(path).parent_path().c_str(), &healed) == 0 &&
+         (healed.st_mode & 0022) == 0);
   _exit(0);
 }
 

@@ -442,6 +442,8 @@ bool save_yukizygisk_policy_boot() {
     config_store::ScopedFd lock(config_store::lock_config(YUKIZYGISK_CONFIG_PATH));
     if (lock.get() < 0)
         return false;
+    if (!yukizygisk::fixed_policy::retire_stale_reboot_required())
+        return false;
     if (!prepare_yukizygisk_policy_dirs())
         return false;
     yz_fixed_policy_config previous{};

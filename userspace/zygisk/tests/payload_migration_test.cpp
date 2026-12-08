@@ -147,11 +147,22 @@ int main(int argc, char **argv) {
   assert(read_file(policy.string()) == initial_profile);
   assert(write_file(YUKIZYGISK_CONFIG_PATH, config_before_restore) &&
          save_yukizygisk_policy_boot());
-  assert(!fs::exists(policy) && fs::remove(fixed::kRebootRequired));
+  assert(!fs::exists(policy) && fixed::reboot_required());
+  assert(write_file(fixed::kRebootRequired,
+                    "00000000-1111-4222-8333-444444444444\n"));
+  assert(chmod(fixed::kRebootRequired, 0600) == 0);
+  assert(!fixed::reboot_required());
+  assert(save_yukizygisk_policy_boot() && !fs::exists(fixed::kRebootRequired));
   assert(fixed::status_json({}, true).at("reboot_required").as_bool() == false);
   // Legacy umask(0) builds left /metadata/*/ksu group/world-writable; policy
   // updates must tighten root-owned directories and still reject non-root ones.
   const mode_t saved_umask = ::umask(0);
+  fs::remove_all(fixed::kDirectory);
+  assert(chmod(YUKIZYGISK_STATE_DIR, 0777) == 0);
+  assert(save_yukizygisk_policy_boot() && !fixed::reboot_required());
+  struct stat state_st{};
+  assert(stat(YUKIZYGISK_STATE_DIR, &state_st) == 0 &&
+         (state_st.st_mode & 0022) == 0);
   assert(chmod(PREINIT_DIR_DEFAULT, 0777) == 0);
   assert(save_yukizygisk_policy_boot());
   struct stat preinit_st{};
