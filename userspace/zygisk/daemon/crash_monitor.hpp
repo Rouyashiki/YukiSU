@@ -43,6 +43,7 @@ public:
   Monitor(Monitor &&) = delete;
   Monitor &operator=(Monitor &&) = delete;
   void set_modules(std::vector<Module> modules);
+  void refresh_module_identity(const std::string &path);
   void start(std::string directory, uint8_t abi);
   void on_exit(const yz_zygote_exit_event &event);
   void on_native_exit(const yz_target_exit_event &event,

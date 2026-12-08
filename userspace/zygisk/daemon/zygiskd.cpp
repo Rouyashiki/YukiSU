@@ -104,6 +104,7 @@ uint64_t g_start_ticks = 0;
 uint64_t g_poll_returns = 0;
 uint64_t g_poll_timeouts = 0;
 bool have_live_runtime_consumers();
+void retire_companions_for_library(const std::string &path);
 
 yukizygisk::crash::Monitor
     g_crash_monitor("/data/tombstones", [](const char *message) {
@@ -314,7 +315,59 @@ void latch_native_mode() {
         g_native_modules_disabled ? 1U : 0U);
 }
 
+struct DirStamp {
+  dev_t dev = 0;
+  ino_t ino = 0;
+  nlink_t nlink = 0;
+  off_t size = 0;
+  timespec mtim{};
+  timespec ctim{};
+  bool valid = false;
+
+  void capture(const struct stat &st) {
+    dev = st.st_dev;
+    ino = st.st_ino;
+    nlink = st.st_nlink;
+    size = st.st_size;
+    mtim = st.st_mtim;
+    ctim = st.st_ctim;
+    valid = true;
+  }
+
+  [[nodiscard]] bool matches(const struct stat &st) const {
+    return valid && dev == st.st_dev && ino == st.st_ino &&
+           nlink == st.st_nlink && size == st.st_size &&
+           mtim.tv_sec == st.st_mtim.tv_sec &&
+           mtim.tv_nsec == st.st_mtim.tv_nsec &&
+           ctim.tv_sec == st.st_ctim.tv_sec &&
+           ctim.tv_nsec == st.st_ctim.tv_nsec;
+  }
+};
+
+DirStamp g_modules_dir_stamp;
+
+int open_module_path(const char *path, int flags) {
+  for (unsigned attempt = 0;; ++attempt) {
+    const int fd = open(path, flags);
+    if (fd >= 0 || errno != ENOENT || attempt >= 3)
+      return fd;
+    usleep(1000);
+  }
+}
+
+void sync_crash_monitor_modules() {
+  std::vector<yukizygisk::crash::Module> crash_modules;
+  crash_modules.reserve(g_modules.size() + g_native_modules.size());
+  for (const auto &module : g_modules)
+    crash_modules.push_back({module.name, module.lib_path, {}, true});
+  for (const auto &module : g_native_modules)
+    crash_modules.push_back({module.module_id, module.lib_path});
+  g_crash_monitor.set_modules(std::move(crash_modules));
+}
+
 bool rescan_modules(bool initial = false) {
+  struct stat dir_st{};
+  const bool have_dir_st = stat(kModulesDir, &dir_st) == 0;
   const bool frozen = g_catalog.frozen();
   const auto modules = scan_modules();
   std::vector<NativeModule> scanned = g_native_modules_disabled
@@ -344,20 +397,47 @@ bool rescan_modules(bool initial = false) {
     entry.has_companion = module.has_companion;
     entries.push_back(std::move(entry));
   }
+  std::vector<std::string> changed_libraries;
   const bool catalog_ok =
       initial
           ? g_catalog.initialize(yukizygisk::health::kRecoveryDirectory,
                                  sizeof(void *) == 8 ? 2 : 1,
                                  yukizygisk::crash::boot_id(), g_lifetime_lock,
                                  have_live_runtime_consumers(), &entries)
-          : g_catalog.replace(&entries);
+          : g_catalog.replace(&entries, &changed_libraries);
   if (!catalog_ok) {
     DLOGE("module catalog unavailable: errno=%d reboot_required=%d", errno,
           g_catalog.reboot_required());
     return false;
   }
-  if (!initial && frozen)
+  if (!initial && frozen) {
+    for (const auto &library : changed_libraries)
+      retire_companions_for_library(library);
+    size_t seen_zygisk = 0;
+    size_t appended = 0;
+    for (const auto &entry : entries) {
+      if (entry.kind != 1)
+        continue;
+      if (seen_zygisk < g_modules.size()) {
+        ++seen_zygisk;
+        continue;
+      }
+      g_modules.push_back({entry.id, entry.library});
+      ++seen_zygisk;
+      ++appended;
+    }
+    sync_crash_monitor_modules();
+    if (!changed_libraries.empty() || appended != 0) {
+      DLOGI("reloaded frozen catalog: updated_libs=%zu appended_zygisk=%zu "
+            "total_zygisk=%zu",
+            changed_libraries.size(), appended, g_modules.size());
+    }
+    if (have_dir_st)
+      g_modules_dir_stamp.capture(dir_st);
+    else
+      g_modules_dir_stamp = {};
     return true;
+  }
   g_modules.clear();
   g_native_targets.clear();
   g_native_modules.clear();
@@ -376,13 +456,11 @@ bool rescan_modules(bool initial = false) {
   if (!publish_native_targets())
     return false;
 #endif // #if defined(__LP64__)
-  std::vector<yukizygisk::crash::Module> crash_modules;
-  crash_modules.reserve(g_modules.size() + g_native_modules.size());
-  for (const auto &module : g_modules)
-    crash_modules.push_back({module.name, module.lib_path, {}, true});
-  for (const auto &module : g_native_modules)
-    crash_modules.push_back({module.module_id, module.lib_path});
-  g_crash_monitor.set_modules(std::move(crash_modules));
+  sync_crash_monitor_modules();
+  if (have_dir_st)
+    g_modules_dir_stamp.capture(dir_st);
+  else
+    g_modules_dir_stamp = {};
   DLOGI("found %zu zygisk module(s), %zu native module(s) for %s",
         g_modules.size(), g_native_modules.size(), kAbi);
   return true;
@@ -531,17 +609,22 @@ bool send_module_image(int client, int fd) {
 }
 
 int copy_file_to_memfd(const std::string &path) {
-  int src = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (!g_catalog.validate_library_fd(path, src)) {
+  int src = open_module_path(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (src < 0) {
     DLOGE("module memfd: open failed path=%s err=%s", path.c_str(),
           strerror(errno));
-    if (src >= 0)
-      close(src);
     return -1;
   }
 
-  struct stat st{};
-  if (fstat(src, &st) != 0 || st.st_size <= 0 || !S_ISREG(st.st_mode)) {
+  struct stat before{};
+  if (fstat(src, &before) != 0) {
+    DLOGE("module memfd: fstat failed path=%s err=%s", path.c_str(),
+          strerror(errno));
+    close(src);
+    return -1;
+  }
+  if (!S_ISREG(before.st_mode) || before.st_uid != 0 || before.st_size <= 0) {
+    errno = (!S_ISREG(before.st_mode) || before.st_uid != 0) ? EACCES : EINVAL;
     DLOGE("module memfd: invalid source path=%s err=%s", path.c_str(),
           strerror(errno));
     close(src);
@@ -557,14 +640,16 @@ int copy_file_to_memfd(const std::string &path) {
     return -1;
   }
 
-  if (ftruncate(mfd, st.st_size) != 0) {
+  if (ftruncate(mfd, before.st_size) != 0) {
     DLOGE("module memfd: ftruncate failed size=%lld err=%s",
-          static_cast<long long>(st.st_size), strerror(errno));
+          static_cast<long long>(before.st_size), strerror(errno));
     close(mfd);
     close(src);
     return -1;
   }
 
+  yukizygisk::catalog::Sha256 hash;
+  off_t total_read = 0;
   std::vector<uint8_t> buf(size_t{64} * 1024);
   while (true) {
     ssize_t r = read(src, buf.data(), buf.size());
@@ -579,6 +664,16 @@ int copy_file_to_memfd(const std::string &path) {
       close(src);
       return -1;
     }
+    if (static_cast<uint64_t>(r) >
+        static_cast<uint64_t>(before.st_size - total_read)) {
+      DLOGE("module memfd: concurrent growth detected path=%s", path.c_str());
+      close(mfd);
+      close(src);
+      errno = EAGAIN;
+      return -1;
+    }
+    hash.update(buf.data(), static_cast<size_t>(r));
+    total_read += static_cast<off_t>(r);
 
     const uint8_t *p = buf.data();
     size_t left = static_cast<size_t>(r);
@@ -604,12 +699,41 @@ int copy_file_to_memfd(const std::string &path) {
     }
   }
 
-  if (!g_catalog.validate_library_fd(path, src)) {
+  struct stat after{};
+  const bool consistent = fstat(src, &after) == 0 &&
+                          total_read == before.st_size &&
+                          yukizygisk::catalog::same_file(before, after);
+  if (!consistent) {
+    DLOGE("module memfd: source mutated during read path=%s", path.c_str());
     close(src);
+    close(mfd);
+    errno = EAGAIN;
+    return -1;
+  }
+
+  struct stat named{};
+  const bool settled = stat(path.c_str(), &named) == 0 &&
+                       yukizygisk::catalog::same_file(after, named);
+  close(src);
+
+  bool identity_changed = false;
+  bool content_changed = false;
+  const std::string digest = hash.finish();
+  if (!g_catalog.observe_library_image(path, after, digest, settled,
+                                       &identity_changed, &content_changed)) {
+    DLOGE("module memfd: catalog rejected path=%s err=%s", path.c_str(),
+          strerror(errno));
     close(mfd);
     return -1;
   }
-  close(src);
+  if (identity_changed || content_changed) {
+    g_crash_monitor.refresh_module_identity(path);
+    DLOGI("module memfd: refreshed image path=%s sha256=%s content_changed=%u",
+          path.c_str(), digest.c_str(), content_changed ? 1U : 0U);
+  }
+  if (content_changed)
+    retire_companions_for_library(path);
+
   if (lseek(mfd, 0, SEEK_SET) < 0) {
     DLOGE("module memfd: rewind failed err=%s", strerror(errno));
     close(mfd);
@@ -641,7 +765,7 @@ int copy_file_to_memfd(const std::string &path) {
   close(mfd);
 
   DLOGI("module memfd: staged size=%lld fd=%d",
-        static_cast<long long>(st.st_size), ro_fd);
+        static_cast<long long>(before.st_size), ro_fd);
   return ro_fd;
 }
 
@@ -775,6 +899,17 @@ void reset_companion(Companion &companion, bool terminate) {
     }
   }
   companion = {};
+}
+
+void retire_companions_for_library(const std::string &path) {
+  const size_t limit = std::min(g_modules.size(), g_companions.size());
+  for (size_t index = 0; index < limit; ++index) {
+    if (g_modules[index].lib_path != path || g_companions[index].pid <= 0)
+      continue;
+    DLOGI("retiring stale companion for '%s' pid=%d after image update",
+          g_modules[index].name.c_str(), g_companions[index].pid);
+    reset_companion(g_companions[index], true);
+  }
 }
 
 bool refresh_companion(uint32_t index) {
@@ -1695,6 +1830,15 @@ bool rescan_modules_for_reload() {
   return rescan_modules();
 }
 
+void maybe_refresh_frozen_modules() {
+  if (!g_catalog.frozen() || g_catalog.reboot_required())
+    return;
+  struct stat dir_st{};
+  if (stat(kModulesDir, &dir_st) != 0 || g_modules_dir_stamp.matches(dir_st))
+    return;
+  (void)rescan_modules_for_reload();
+}
+
 void reap_terminating_companions() {
   for (size_t index = g_terminating_companions.size(); index > 0; --index) {
     pid_t result;
@@ -1889,6 +2033,7 @@ void handle_client(int client) {
     send_health(client);
     break;
   case zygiskd::Request::GetModuleCount: {
+    maybe_refresh_frozen_modules();
     uint32_t n = static_cast<uint32_t>(g_modules.size());
     write_exact(client, &n, sizeof(n));
     break;
@@ -1948,7 +2093,7 @@ void handle_client(int client) {
       break;
     }
     std::string dir = std::string(kModulesDir) + "/" + g_modules[idx].name;
-    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open_module_path(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     struct ucred cr{};
     socklen_t crlen = sizeof(cr);
     bool policy_armed = false;

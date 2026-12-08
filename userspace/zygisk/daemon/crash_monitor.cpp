@@ -108,6 +108,16 @@ void Monitor::set_modules(std::vector<Module> modules) {
   modules_ = std::move(modules);
 }
 
+void Monitor::refresh_module_identity(const std::string &path) {
+  const std::string identity = image_identity(path);
+  if (identity.empty())
+    return;
+  for (auto &module : modules_) {
+    if (module.path == path)
+      module.identity = identity;
+  }
+}
+
 void Monitor::start(std::string directory, uint8_t abi) {
   directory_ = std::move(directory);
   abi_ = abi;
