@@ -5,7 +5,7 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
-import androidx.compose.material3.OutlinedTextField
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -113,7 +113,7 @@ fun HandleWebUIEvent(
                     },
                     text = {
                         Column {
-                            OutlinedTextField(
+                            YukiOutlinedTextField(
                                 label = { Text(event.message) },
                                 value = state.value,
                                 onValueChange = { state.value = it },

@@ -73,6 +73,7 @@ import org.rouyashiki.yukisu.ui.component.YukiIcon
 import org.rouyashiki.yukisu.ui.component.YukiSwitch
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
 import org.rouyashiki.yukisu.ui.component.YukiDialogTheme
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.component.rememberConfirmDialog
 import org.rouyashiki.yukisu.ui.component.rememberCustomDialog
 import org.rouyashiki.yukisu.ui.component.rememberLoadingDialog
@@ -469,7 +470,7 @@ fun InstallScreen(
             onDismissRequest = { showDownloadDialog = false },
             title = { Text(stringResource(R.string.download_dialog_title)) },
             text = {
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = downloadUrl,
                     onValueChange = { downloadUrl = it },
                     label = { Text(stringResource(R.string.download_dialog_msg)) },
@@ -709,7 +710,7 @@ fun InstallScreen(
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
                                 modifier = Modifier.padding(bottom = 12.dp)
                             )
-                            OutlinedTextField(
+                            YukiOutlinedTextField(
                                 value = if (usingSavedKey) "********" else superKey,
                                 onValueChange = { newValue ->
                                     if (usingSavedKey) {
@@ -717,7 +718,7 @@ fun InstallScreen(
                                         // type the new key from scratch.
                                         usingSavedKey = false
                                         superKey = ""
-                                        return@OutlinedTextField
+                                        return@YukiOutlinedTextField
                                     }
                                     superKey = newValue
                                     if (newValue.equals("transright", ignoreCase = true) && !ThemeConfig.isTransPrideUnlocked) {
@@ -871,7 +872,7 @@ fun InstallScreen(
                                     }
                                     YukiExpandableContent(visible = blockModulesEnabled) {
                                         Spacer(modifier = Modifier.height(12.dp))
-                                        OutlinedTextField(
+                                        YukiOutlinedTextField(
                                             value = blockModules,
                                             onValueChange = {
                                                 blockModules = it

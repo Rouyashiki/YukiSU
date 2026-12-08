@@ -36,7 +36,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -69,6 +68,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.rouyashiki.yukisu.R
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.component.YukiSwitch
 import org.rouyashiki.yukisu.ui.component.rememberConfirmDialog
 import org.rouyashiki.yukisu.ui.theme.CardStyleProvider.getTopAppBarColors
@@ -1118,7 +1118,7 @@ private fun UtsFieldEditorItem(
             ) {
                 Column {
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
+                    YukiOutlinedTextField(
                         value = value,
                         onValueChange = { text ->
                             val updated = field.update(template, text)

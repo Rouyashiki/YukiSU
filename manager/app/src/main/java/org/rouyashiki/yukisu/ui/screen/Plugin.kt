@@ -50,7 +50,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.Text
@@ -85,6 +84,7 @@ import org.rouyashiki.yukisu.ui.component.AnimatedFab
 import org.rouyashiki.yukisu.ui.component.ConfirmResult
 import org.rouyashiki.yukisu.ui.component.SearchAppBar
 import org.rouyashiki.yukisu.ui.component.YukiIcon
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.motion.YukiExpandArrow
 import org.rouyashiki.yukisu.ui.component.YukiPullToRefreshBox
 import org.rouyashiki.yukisu.ui.component.YukiSwitch
@@ -902,7 +902,7 @@ internal fun PluginConfigDialog(
                                 expanded = expanded,
                                 onExpandedChange = { if (!isSaving) expanded = it },
                             ) {
-                                OutlinedTextField(
+                                YukiOutlinedTextField(
                                     value = values[field.key] ?: field.default,
                                     onValueChange = {},
                                     readOnly = true,
@@ -939,7 +939,7 @@ internal fun PluginConfigDialog(
                                 text = configFieldLabel(field, locale),
                                 style = MaterialTheme.typography.labelMedium,
                             )
-                            OutlinedTextField(
+                            YukiOutlinedTextField(
                                 value = values[field.key] ?: field.default,
                                 onValueChange = {
                                     resets.remove(field.key)

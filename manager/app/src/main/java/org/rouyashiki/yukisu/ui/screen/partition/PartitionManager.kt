@@ -73,7 +73,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -107,6 +106,7 @@ import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.SearchAppBar
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
 import org.rouyashiki.yukisu.ui.component.YukiIcon
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.component.YukiSwitch
 import org.rouyashiki.yukisu.ui.screen.FlashIt
 import org.rouyashiki.yukisu.ui.theme.ExpressiveListGroupMinHeight
@@ -953,7 +953,7 @@ private fun BackupLocationDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = backupDirectory,
                     onValueChange = onBackupDirectoryChange,
                     enabled = enabled,

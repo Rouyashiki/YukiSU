@@ -12,7 +12,6 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -58,7 +57,7 @@ fun DynamicManagerCompatDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = version,
                     onValueChange = { version = it },
                     modifier = Modifier.fillMaxWidth(),
@@ -68,7 +67,7 @@ fun DynamicManagerCompatDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = uapi,
                     onValueChange = { uapi = it },
                     modifier = Modifier.fillMaxWidth(),
@@ -78,7 +77,7 @@ fun DynamicManagerCompatDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = fullVersion,
                     onValueChange = { fullVersion = it },
                     modifier = Modifier.fillMaxWidth(),

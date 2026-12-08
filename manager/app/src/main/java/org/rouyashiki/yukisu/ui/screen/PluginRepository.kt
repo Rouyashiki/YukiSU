@@ -46,6 +46,7 @@ import org.rouyashiki.yukisu.ui.component.DownloadProgressDialog
 import org.rouyashiki.yukisu.ui.component.SearchAppBar
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
 import org.rouyashiki.yukisu.ui.component.YukiIcon
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.component.YukiSwitch
 import org.rouyashiki.yukisu.ui.theme.CardStyleProvider.getCardColors
 import org.rouyashiki.yukisu.ui.theme.CardStyleProvider.getCardElevation
@@ -649,14 +650,14 @@ private fun AddPluginRepositorySourceDialog(
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text(stringResource(R.string.repository_source_name_optional)) },
                     singleLine = true,
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = url,
                     onValueChange = { url = it },
                     modifier = Modifier.fillMaxWidth(),

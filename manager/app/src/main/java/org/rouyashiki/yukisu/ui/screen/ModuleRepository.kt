@@ -48,7 +48,6 @@ import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -90,6 +89,7 @@ import org.rouyashiki.yukisu.ui.component.SearchAppBar
 import org.rouyashiki.yukisu.ui.component.DownloadProgressDialog
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
 import org.rouyashiki.yukisu.ui.component.YukiIcon
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.component.YukiSwitch
 import org.rouyashiki.yukisu.ui.theme.CardStyleProvider.getTopAppBarColors
 import org.rouyashiki.yukisu.ui.theme.CardConfig
@@ -745,7 +745,7 @@ private fun MmrlDirectorySection(
     }
 
     Column(Modifier.fillMaxSize()) {
-        OutlinedTextField(
+        YukiOutlinedTextField(
             value = search,
             onValueChange = onSearchChange,
             modifier = Modifier
@@ -1026,7 +1026,7 @@ private fun AddRepositorySourceDialog(
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text(stringResource(R.string.repository_source_name_optional)) },
@@ -1034,7 +1034,7 @@ private fun AddRepositorySourceDialog(
                     enabled = !isAdding,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = url,
                     onValueChange = { url = it; error = null },
                     label = { Text(stringResource(R.string.repository_source_url)) },

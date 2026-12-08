@@ -5,6 +5,7 @@ import org.rouyashiki.yukisu.ui.motion.YukiExpandableContent
 import org.rouyashiki.yukisu.ui.motion.YukiExpandArrow
 import org.rouyashiki.yukisu.ui.component.rememberYukiTopAppBarScrollBehavior
 import org.rouyashiki.yukisu.ui.component.YukiLargeTopAppBar
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -110,7 +111,7 @@ internal fun ScriptRunContent(state: ScriptRunUiState, actions: ScriptRunActions
                                         error?.let { Text(paramErrorText(param, it), color = MaterialTheme.colorScheme.error) }
                                     }
                                 }
-                                is ScriptParam.Text, is ScriptParam.Integer -> OutlinedTextField(
+                                is ScriptParam.Text, is ScriptParam.Integer -> YukiOutlinedTextField(
                                     value = value,
                                     onValueChange = { actions.onValueChange(param.key, it) },
                                     label = { Text(param.label) },

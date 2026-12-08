@@ -25,6 +25,7 @@ import androidx.compose.ui.semantics.stateDescription
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.YukiIcon
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.component.YukiSwitch
 import org.rouyashiki.yukisu.ui.motion.YukiExpandableContent
 import org.rouyashiki.yukisu.ui.motion.YukiExpandArrow
@@ -200,7 +201,7 @@ internal fun KasumiMountConfigDialog(
                             }
                         }
                         KasumiBypassSwitch(moduleBypass || newBypass, { newBypass = it }, !isSaving && !moduleBypass && (bypassSupported || newBypass))
-                        OutlinedTextField(
+                        YukiOutlinedTextField(
                             value = newPath,
                             onValueChange = { newPath = it },
                             enabled = !isSaving,

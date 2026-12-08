@@ -5,7 +5,6 @@ import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -125,7 +124,7 @@ fun SearchAppBar(
             useFlexibleHeader -> 6.dp
             else -> 14.dp
         }
-        OutlinedTextField(
+        YukiOutlinedTextField(
             shape = CircleShape,
             modifier = Modifier
                 .fillMaxWidth()
@@ -163,10 +162,10 @@ fun SearchAppBar(
             keyboardOptions = KeyboardOptions.Default.copy(
                 imeAction = ImeAction.Done
             ),
-            keyboardActions = KeyboardActions(onDone = {
+            onKeyboardAction = {
                 keyboardController?.hide()
                 if (onSearch) onConfirm?.invoke()
-            })
+            }
         )
     }
 

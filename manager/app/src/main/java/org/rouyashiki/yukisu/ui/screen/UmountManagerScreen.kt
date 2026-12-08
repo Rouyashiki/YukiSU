@@ -29,6 +29,7 @@ import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.rememberConfirmDialog
 import org.rouyashiki.yukisu.ui.component.ConfirmResult
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.theme.CardStyleProvider.getTopAppBarColors
 import org.rouyashiki.yukisu.ui.theme.CardConfig
 import org.rouyashiki.yukisu.ui.theme.getCardColors
@@ -381,7 +382,7 @@ fun AddUmountPathDialog(
         title = { Text(stringResource(R.string.add_umount_path)) },
         text = {
             Column {
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = path,
                     onValueChange = { path = it },
                     label = { Text(stringResource(R.string.mount_path)) },
@@ -391,7 +392,7 @@ fun AddUmountPathDialog(
 
                 Spacer(modifier = Modifier.height(SPACING_MEDIUM))
 
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = flags,
                     onValueChange = { flags = it },
                     label = { Text(stringResource(R.string.umount_flags)) },

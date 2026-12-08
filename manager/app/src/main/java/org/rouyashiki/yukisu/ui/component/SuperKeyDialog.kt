@@ -3,8 +3,9 @@ package org.rouyashiki.yukisu.ui.component
 import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Visibility
@@ -22,8 +23,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -35,6 +34,7 @@ import org.rouyashiki.yukisu.ui.theme.ThemeManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 /**
@@ -113,25 +113,33 @@ fun SuperKeyDialog(
     val authFailedMessage = stringResource(id = R.string.superkey_auth_failed)
     val emptyKeyMessage = stringResource(id = R.string.superkey_input_hint)
 
-    fun checkEasterEgg(input: String): Boolean {
+    fun checkEasterEgg(input: String) {
         if (input.equals("transright", ignoreCase = true) && !ThemeConfig.isTransPrideUnlocked) {
             ThemeManager.unlockTransPride(context)
             ThemeConfig.currentTheme = ThemeColors.TransPride
             ThemeManager.saveThemeColors(context, "trans")
             Toast.makeText(context, "🏳️‍⚧️ Trans Rights! ✨", Toast.LENGTH_LONG).show()
-            return true
         }
-        return false
     }
 
     if (state.isVisible) {
         // SuperKey is user input that must survive process death / config change.
-        var superKeyInput by rememberSaveable { mutableStateOf("") }
+        val superKeyState = rememberTextFieldState()
+        val superKeyInput = superKeyState.text.toString()
         var isPasswordVisible by rememberSaveable { mutableStateOf(false) }
         var isLoading by remember { mutableStateOf(false) }
         var errorMessage by remember { mutableStateOf<String?>(null) }
         val focusRequester = remember { FocusRequester() }
         val keyboardController = LocalSoftwareKeyboardController.current
+
+        LaunchedEffect(superKeyState) {
+            snapshotFlow { superKeyState.text.toString() }
+                .drop(1)
+                .collect { newValue ->
+                    errorMessage = null
+                    checkEasterEgg(newValue)
+                }
+        }
 
         LaunchedEffect(Unit) {
             delay(100)
@@ -200,32 +208,25 @@ fun SuperKeyDialog(
                     Spacer(modifier = Modifier.height(24.dp))
 
                     // Password input field
-                    OutlinedTextField(
-                        value = superKeyInput,
-                        onValueChange = { newValue ->
-                            superKeyInput = newValue
-                            errorMessage = null
-                            checkEasterEgg(newValue)
-                        },
+                    OutlinedSecureTextField(
+                        state = superKeyState,
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(focusRequester),
                         label = { Text(stringResource(id = R.string.superkey_input_hint)) },
                         placeholder = { Text(stringResource(id = R.string.superkey_input_placeholder)) },
-                        visualTransformation = if (isPasswordVisible) {
-                            VisualTransformation.None
+                        textObfuscationMode = if (isPasswordVisible) {
+                            TextObfuscationMode.Visible
                         } else {
-                            PasswordVisualTransformation()
+                            TextObfuscationMode.Hidden
                         },
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Password,
                             imeAction = ImeAction.Done
                         ),
-                        keyboardActions = KeyboardActions(
-                            onDone = {
-                                keyboardController?.hide()
-                            }
-                        ),
+                        onKeyboardAction = {
+                            keyboardController?.hide()
+                        },
                         trailingIcon = {
                             IconButton(onClick = { isPasswordVisible = !isPasswordVisible }) {
                                 Icon(
@@ -242,7 +243,6 @@ fun SuperKeyDialog(
                                 )
                             }
                         },
-                        singleLine = true,
                         isError = errorMessage != null,
                         supportingText = errorMessage?.let { { Text(it) } },
                         enabled = !isLoading,

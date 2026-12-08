@@ -11,7 +11,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
@@ -21,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import org.rouyashiki.yukisu.Natives
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.screen.SettingItem
 import org.rouyashiki.yukisu.ui.util.getKsud
 import kotlinx.coroutines.CoroutineStart
@@ -123,7 +123,7 @@ internal fun SuPathSetting(
                 Column {
                     Text(stringResource(R.string.su_compat_path_help))
                     Spacer(Modifier.height(12.dp))
-                    OutlinedTextField(
+                    YukiOutlinedTextField(
                         value = input,
                         onValueChange = { input = it; error = null },
                         modifier = Modifier.fillMaxWidth(),

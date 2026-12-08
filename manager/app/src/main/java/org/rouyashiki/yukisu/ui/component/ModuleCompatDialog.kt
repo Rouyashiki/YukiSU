@@ -13,7 +13,6 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -100,7 +99,7 @@ fun ModuleCompatDialog(onDismiss: () -> Unit) {
                     enabled = initialized && !busy,
                     onCheckedChange = { enabled = it },
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = ksudCode,
                     onValueChange = { ksudCode = it },
                     label = { Text(stringResource(R.string.module_compat_ksud_code)) },
@@ -111,7 +110,7 @@ fun ModuleCompatDialog(onDismiss: () -> Unit) {
                     isError = ksudValue == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = kernelCode,
                     onValueChange = { kernelCode = it },
                     label = { Text(stringResource(R.string.module_compat_kernel_code)) },
@@ -122,7 +121,7 @@ fun ModuleCompatDialog(onDismiss: () -> Unit) {
                     isError = kernelValue == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = uapi,
                     onValueChange = { uapi = it },
                     label = { Text(stringResource(R.string.module_compat_uapi)) },
@@ -133,7 +132,7 @@ fun ModuleCompatDialog(onDismiss: () -> Unit) {
                     isError = uapiValue == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
-                OutlinedTextField(
+                YukiOutlinedTextField(
                     value = ksudVersion,
                     onValueChange = { ksudVersion = it },
                     label = { Text(stringResource(R.string.module_compat_ksud_version)) },

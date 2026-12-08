@@ -17,7 +17,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -54,6 +53,7 @@ import org.rouyashiki.yukisu.ui.util.rememberSnackbarController
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.YukiIcon
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.motion.LocalYukiMotion
 import org.rouyashiki.yukisu.ui.motion.yukiAnimateContentSize
 import org.rouyashiki.yukisu.ui.motion.YukiExpandArrow
@@ -707,7 +707,7 @@ internal fun SettingTextField(
             ) { editing ->
                 Box(Modifier.then(if (editing != isEditing) Modifier.clearAndSetSemantics {} else Modifier)) {
                     if (editing) {
-                        OutlinedTextField(
+                        YukiOutlinedTextField(
                             value = value,
                             onValueChange = onValueChange,
                             modifier = Modifier
@@ -793,35 +793,35 @@ internal fun MapsSpoofCard(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedTextField(
+                    YukiOutlinedTextField(
                         value = tIno,
                         onValueChange = { tIno = it },
                         label = { Text(stringResource(R.string.kasumi_maps_target_ino)) },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )
-                    OutlinedTextField(
+                    YukiOutlinedTextField(
                         value = tDev,
                         onValueChange = { tDev = it },
                         label = { Text(stringResource(R.string.kasumi_maps_target_dev)) },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )
-                    OutlinedTextField(
+                    YukiOutlinedTextField(
                         value = sIno,
                         onValueChange = { sIno = it },
                         label = { Text(stringResource(R.string.kasumi_maps_spoof_ino)) },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )
-                    OutlinedTextField(
+                    YukiOutlinedTextField(
                         value = sDev,
                         onValueChange = { sDev = it },
                         label = { Text(stringResource(R.string.kasumi_maps_spoof_dev)) },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )
-                    OutlinedTextField(
+                    YukiOutlinedTextField(
                         value = path,
                         onValueChange = { path = it },
                         label = { Text(stringResource(R.string.kasumi_maps_spoof_path)) },
@@ -1241,7 +1241,7 @@ internal fun LogsTab(
                         LaunchedEffect(searchExpanded) {
                             if (searchExpanded) searchFocus.requestFocus()
                         }
-                        OutlinedTextField(
+                        YukiOutlinedTextField(
                             value = search,
                             onValueChange = { search = it },
                             enabled = searchExpanded,
@@ -1256,10 +1256,10 @@ internal fun LogsTab(
                                 }
                             },
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                            keyboardActions = KeyboardActions(onSearch = {
+                            onKeyboardAction = {
                                 focusManager.clearFocus()
                                 keyboard?.hide()
-                            }),
+                            },
                         )
                     } else {
                         Box(Modifier.weight(1f)) {

@@ -7,7 +7,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -24,7 +23,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -37,6 +35,7 @@ import com.ramcosta.composedestinations.result.ResultBackNavigator
 import org.rouyashiki.yukisu.Natives
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.YukiIcon
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.component.profile.RootProfileConfig
 import org.rouyashiki.yukisu.ui.theme.CardStyleProvider.getTopAppBarColors
 import org.rouyashiki.yukisu.ui.theme.CardConfig.cardAlpha
@@ -335,8 +334,7 @@ private fun TextEdit(
             containerColor = Color.Transparent,
         ),
         content = {
-        val keyboardController = LocalSoftwareKeyboardController.current
-        OutlinedTextField(
+        YukiOutlinedTextField(
             value = text,
             modifier = Modifier.fillMaxWidth(),
             label = { Text(label) },
@@ -353,9 +351,6 @@ private fun TextEdit(
             keyboardOptions = KeyboardOptions(
                 keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next
             ),
-            keyboardActions = KeyboardActions(onDone = {
-                keyboardController?.hide()
-            }),
             onValueChange = onValueChange
         )
     })

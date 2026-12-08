@@ -2,7 +2,6 @@ package org.rouyashiki.yukisu.ui.component.profile
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -27,6 +26,7 @@ import org.rouyashiki.yukisu.profile.Capabilities
 import org.rouyashiki.yukisu.profile.Groups
 import org.rouyashiki.yukisu.ui.component.SuperDropdown
 import org.rouyashiki.yukisu.ui.component.rememberCustomDialog
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.component.YukiSwitch
 import org.rouyashiki.yukisu.ui.component.YukiDialogTheme
 import org.rouyashiki.yukisu.ui.component.performClickHapticFeedback
@@ -42,7 +42,7 @@ fun RootProfileConfig(
 ) {
     Column(modifier = modifier) {
         if (!fixedName) {
-            OutlinedTextField(
+            YukiOutlinedTextField(
                 label = { Text(stringResource(R.string.profile_name)) },
                 value = profile.name,
                 onValueChange = { onProfileChange(profile.copy(name = it)) }
@@ -333,7 +333,7 @@ private fun UidPanel(uid: Int, label: String, onUidChange: (Int) -> Unit) {
         }
         val keyboardController = LocalSoftwareKeyboardController.current
 
-        OutlinedTextField(
+        YukiOutlinedTextField(
             modifier = Modifier.fillMaxWidth(),
             label = { Text(label) },
             value = uid.toString(),
@@ -342,13 +342,13 @@ private fun UidPanel(uid: Int, label: String, onUidChange: (Int) -> Unit) {
                 keyboardType = KeyboardType.Number,
                 imeAction = ImeAction.Done
             ),
-            keyboardActions = KeyboardActions(onDone = {
+            onKeyboardAction = {
                 keyboardController?.hide()
-            }),
+            },
             onValueChange = {
                 if (it.isEmpty()) {
                     onUidChange(0)
-                    return@OutlinedTextField
+                    return@YukiOutlinedTextField
                 }
                 val valid = isTextValidUid(it)
 
@@ -450,7 +450,7 @@ private fun SELinuxPanel(
     }
 
     ListItem(content = {
-        OutlinedTextField(
+        YukiOutlinedTextField(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable {

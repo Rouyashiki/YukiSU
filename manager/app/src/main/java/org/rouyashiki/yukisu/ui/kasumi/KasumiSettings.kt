@@ -3,7 +3,6 @@ package org.rouyashiki.yukisu.ui.kasumi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -28,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import org.rouyashiki.yukisu.ui.util.SnackbarController
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.YukiIcon
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.motion.YukiExpandableContent
 import org.rouyashiki.yukisu.ui.motion.YukiExpandArrow
 import org.rouyashiki.yukisu.ui.kasumi.util.KasumiUiAdapter as Controller
@@ -196,7 +196,7 @@ internal fun ConfigChoice(title: String, value: String, values: List<String>, en
         Text(title, style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(4.dp))
         ExposedDropdownMenuBox(expanded = expanded && enabled, onExpandedChange = { if (enabled) expanded = it }) {
-            OutlinedTextField(value = labels[value] ?: value, onValueChange = {}, readOnly = true, enabled = enabled,
+            YukiOutlinedTextField(value = labels[value] ?: value, onValueChange = {}, readOnly = true, enabled = enabled,
                 modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
                 trailingIcon = { YukiExpandArrow(expanded && enabled) })
             ExposedDropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
@@ -223,7 +223,7 @@ internal fun MountSourceInput(value: String, enabled: Boolean, onSave: (String) 
             style = MaterialTheme.typography.titleMedium,
         )
         Spacer(Modifier.height(4.dp))
-        OutlinedTextField(
+        YukiOutlinedTextField(
             value = draft,
             onValueChange = { draft = it },
             modifier = Modifier.fillMaxWidth(),
@@ -242,7 +242,7 @@ internal fun MountSourceInput(value: String, enabled: Boolean, onSave: (String) 
                 { Text(stringResource(R.string.kasumi_mountsource_invalid)) }
             } else null,
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { save() }),
+            onKeyboardAction = { save() },
         )
     }
 }
@@ -367,7 +367,7 @@ private fun UserHideRulesCard(
         } }
         KasumiControlGroup(MoreSettingsItemPosition.Last) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(newPath, onNewPathChange, Modifier.weight(1f), enabled = enabled && !working,
+                YukiOutlinedTextField(newPath, onNewPathChange, Modifier.weight(1f), enabled = enabled && !working,
                     singleLine = true, placeholder = { Text(stringResource(R.string.kasumi_user_hide_placeholder)) })
                 Button(onClick = { change(newPath.trim(), false, newBypass) }, enabled = enabled && !working && newPath.startsWith('/') && newPath != "/system/bin/su") {
                     Text(stringResource(R.string.kasumi_user_hide_add))

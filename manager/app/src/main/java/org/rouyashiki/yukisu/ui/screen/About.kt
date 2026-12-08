@@ -5,6 +5,7 @@ import org.rouyashiki.yukisu.ui.motion.YukiExpandableContent
 import org.rouyashiki.yukisu.ui.motion.YukiExpandArrow
 import org.rouyashiki.yukisu.ui.component.rememberYukiTopAppBarScrollBehavior
 import org.rouyashiki.yukisu.ui.component.YukiLargeTopAppBar
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -43,7 +44,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -263,7 +263,7 @@ fun OpenSourceLicensesScreen(navigator: DestinationsNavigator) {
     var query by rememberSaveable { mutableStateOf("") }
     AboutScaffold(stringResource(R.string.open_source_licenses), navigator) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            OutlinedTextField(
+            YukiOutlinedTextField(
                 value = query, onValueChange = { query = it }, singleLine = true,
                 label = { Text(stringResource(R.string.open_source_search)) },
                 leadingIcon = { Icon(Icons.Default.Search, null) },

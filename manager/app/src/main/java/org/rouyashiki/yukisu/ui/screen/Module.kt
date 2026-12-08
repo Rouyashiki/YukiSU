@@ -702,8 +702,7 @@ fun ModuleScreen(navigator: DestinationsNavigator) {
                         }
                     }
 
-                    // 名称输入框
-                    OutlinedTextField(
+                    YukiOutlinedTextField(
                         value = shortcutName,
                         onValueChange = { shortcutName = it },
                         label = { Text(stringResource(id = R.string.module_shortcut_name_label)) },

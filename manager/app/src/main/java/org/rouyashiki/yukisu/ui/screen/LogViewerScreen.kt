@@ -499,7 +499,7 @@ private fun LogControlPanel(
                             }
                         }
                     ) {
-                        OutlinedTextField(
+                        YukiOutlinedTextField(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
@@ -1007,7 +1007,7 @@ private fun LogViewerTopBar(
         YukiExpandableContent(
             visible = showSearchBar,
         ) {
-            OutlinedTextField(
+            YukiOutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchQueryChange,
                 modifier = Modifier

@@ -1,7 +1,6 @@
 package org.rouyashiki.yukisu.ui.component.profile
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -10,6 +9,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import org.rouyashiki.yukisu.Natives
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.SwitchItem
+import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 
 @Composable
 fun AppProfileConfig(
@@ -21,7 +21,7 @@ fun AppProfileConfig(
 ) {
     Column(modifier = modifier) {
         if (!fixedName) {
-            OutlinedTextField(
+            YukiOutlinedTextField(
                 label = { Text(stringResource(R.string.profile_name)) },
                 value = profile.name,
                 onValueChange = { onProfileChange(profile.copy(name = it)) }
