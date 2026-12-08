@@ -95,7 +95,8 @@ target_include_directories(zygisk PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../..)  # repo root for uapi/yukizygisk.h
 
 target_compile_options(zygisk PRIVATE
-    -Os -fno-exceptions -fno-rtti
+    "$<$<NOT:$<CONFIG:Debug>>:-Oz>" -fno-exceptions -fno-rtti
+    "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANGUAGE:C,CXX>>:-flto=full>"
     -ffunction-sections -fdata-sections -fvisibility=hidden
     # zygisk core is injected and runs across fork()+specialize, where the
     # stack canary in TLS shifts -- disable the stack protector to avoid
@@ -112,7 +113,10 @@ target_link_options(zygisk PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/zygisk.
                     -Wl,--as-needed -Wl,--exclude-libs,ALL
                     -Wl,-z,now -Wl,-z,relro -Wl,-Bsymbolic-functions
                     -Wl,--wrap=pthread_key_create -Wl,--wrap=pthread_key_delete -Wl,--wrap=fork
-                    -Wl,-z,max-page-size=16384)
+                    -Wl,-z,max-page-size=16384
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Oz>"
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-flto=full>"
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--icf=safe>")
 yukisu_enable_clang_tidy(zygisk CXX)
 
 add_library(yukizncore SHARED
@@ -145,7 +149,8 @@ target_include_directories(yukizncore PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ksud/third_party/ndk-busybox/archival/libarchive/unxz
     ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 target_compile_options(yukizncore PRIVATE
-    -Os
+    "$<$<NOT:$<CONFIG:Debug>>:-Oz>"
+    "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANGUAGE:C,CXX>>:-flto=full>"
     -ffunction-sections -fdata-sections -fvisibility=hidden
     -fno-stack-protector
     $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
@@ -163,7 +168,10 @@ target_link_options(yukizncore PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/yuk
                     -Wl,--as-needed -Wl,--exclude-libs,ALL
                     -Wl,-z,now -Wl,-z,relro -Wl,-Bsymbolic-functions
                     -Wl,--wrap=pthread_key_create -Wl,--wrap=pthread_key_delete -Wl,--wrap=fork
-                    -Wl,-z,max-page-size=16384)
+                    -Wl,-z,max-page-size=16384
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Oz>"
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-flto=full>"
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--icf=safe>")
 # The C sources on this target are vendored BusyBox/XZ; check our C++ only.
 yukisu_enable_clang_tidy(yukizncore CXX)
 
