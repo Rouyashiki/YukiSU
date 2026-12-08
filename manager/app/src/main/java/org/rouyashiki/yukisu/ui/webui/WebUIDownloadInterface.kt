@@ -118,7 +118,12 @@ class WebUIDownloadInterface(private val state: WebUIState) {
                     Toast.makeText(context, context.getString(R.string.webui_download_failed, displayName), Toast.LENGTH_LONG).show()
                 }
             } finally {
-                pendingUri?.let { uri -> runCatching { context.contentResolver.delete(uri, null, null) } }
+                pendingUri?.let { uri ->
+                    try {
+                        context.contentResolver.delete(uri, null, null)
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         }.invokeOnCompletion { cleanup() }
         return true

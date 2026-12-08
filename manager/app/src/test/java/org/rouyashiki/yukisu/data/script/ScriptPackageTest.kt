@@ -56,8 +56,10 @@ class ScriptPackageTest {
 
     private fun validZip(vararg extra: Entry) = zip(file("module.prop", prop), file("action.sh", "echo hi\n"), *extra)
 
-    private fun assertReason(reason: ScriptPackageException.Reason, block: () -> Unit) {
-        val e = assertThrows(ScriptPackageException::class.java) { block() }
+    private fun assertReason(reason: ScriptPackageException.Reason, block: () -> Any?) {
+        val e = assertThrows(ScriptPackageException::class.java) {
+            val _ = block()
+        }
         assertEquals(reason, e.reason)
     }
 

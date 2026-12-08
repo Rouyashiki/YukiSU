@@ -66,7 +66,7 @@ internal fun featureQuery(
     prepare = {
         if (id == Natives.FEATURE_DEFAULT_NO_NEW_PRIVS) {
             try {
-                migrateDefaults()
+                val _ = migrateDefaults()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -167,7 +167,9 @@ internal fun CoroutineScope.persistFeature(
                     val previous = readValue() ?: return false
                     if (!writeValue(kernelEnabled)) return false
                     if (afterPersist()) return true
-                    writeValue(previous)
+                    if (!writeValue(previous)) {
+                        Log.w("FeatureControl", "Failed to roll back $featureName")
+                    }
                     afterPostRollback()
                 } catch (error: Exception) {
                     Log.w("FeatureControl", "Failed to update $featureName", error)

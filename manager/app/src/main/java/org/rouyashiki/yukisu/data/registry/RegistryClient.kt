@@ -92,11 +92,12 @@ class RegistryClient(
             if (modules.buildId == index.buildId) {
                 val catalog = RegistryCatalog(index, modules.modules, fromCache = false)
                 current = catalog
-                runCatching {
+                try {
                     cache.write(
                         CATALOG_KEY,
                         RegistryParser.DEFAULT_JSON.encodeToString(CachedCatalog.serializer(), CachedCatalog(indexText, modulesText))
                     )
+                } catch (_: Throwable) {
                 }
                 return catalog
             }
@@ -182,7 +183,10 @@ class RegistryClient(
         val key = "readme-${detail.id}"
         return try {
             val html = fetcher.fetch(resolve(path))
-            runCatching { cache.write(key, detail.buildId + "\n" + html) }
+            try {
+                cache.write(key, detail.buildId + "\n" + html)
+            } catch (_: Throwable) {
+            }
             Readme(html)
         } catch (e: Exception) {
             val cached = runCatching { cache.read(key) }.getOrNull() ?: throw e
@@ -193,7 +197,10 @@ class RegistryClient(
     }
 
     private fun writeDetail(id: String, text: String) {
-        runCatching { cache.write("detail-$id", text) }
+        try {
+            cache.write("detail-$id", text)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun readCachedDetail(id: String): ApiModuleDetail? = runCatching {

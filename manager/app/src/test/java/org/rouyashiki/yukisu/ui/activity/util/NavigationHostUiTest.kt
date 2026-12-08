@@ -279,7 +279,7 @@ class NavigationHostUiTest {
             compose.onNodeWithTag("open").performClick()
             frames(4)
             val entering = bounds("detail")
-            compose.onNodeWithTag("back").performSemanticsAction(SemanticsActions.OnClick) { it() }
+            compose.onNodeWithTag("back").performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
             frames(1)
             val exiting = bounds("detail")
             assertEquals(entering.left, exiting.left, 1f)

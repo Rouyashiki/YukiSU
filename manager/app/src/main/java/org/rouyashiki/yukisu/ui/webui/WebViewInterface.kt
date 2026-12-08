@@ -174,7 +174,10 @@ open class WebViewInterface(
                 }
             }
         }.whenComplete { _, _ ->
-            runCatching { shell.close() }
+            try {
+                shell.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 

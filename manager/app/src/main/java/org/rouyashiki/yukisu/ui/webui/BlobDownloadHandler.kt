@@ -67,7 +67,10 @@ internal class BlobDownloadHandler {
     @Synchronized
     fun cancelDownload(id: String) {
         pendingDownloads.remove(id)?.let {
-            runCatching { it.output.close() }
+            try {
+                it.output.close()
+            } catch (_: Throwable) {
+            }
             it.download.file.delete()
         }
     }

@@ -51,10 +51,11 @@ internal class SuCompatController(
         if (saved && current.matches(mode, magisk) != false) return@withLock true to current
 
         // set-save persists both mutually exclusive features, including rollback.
-        runCatching {
+        try {
             if (applyMode(previousMode, current, read) && read().magisk != previousMagisk) {
-                write("magisk_compat", previousMagisk)
+                val _ = write("magisk_compat", previousMagisk)
             }
+        } catch (_: Throwable) {
         }
         false to read()
     }

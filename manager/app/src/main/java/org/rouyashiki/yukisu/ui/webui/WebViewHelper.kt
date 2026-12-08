@@ -160,7 +160,12 @@ internal suspend fun prepareWebView(activity: Activity, moduleId: String, state:
                 state.uiEvent = WebUIEvent.WebViewReady
             }
         } finally {
-            if (!attached) shell.runCatching { close() }
+            if (!attached) {
+                try {
+                    shell.close()
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 }

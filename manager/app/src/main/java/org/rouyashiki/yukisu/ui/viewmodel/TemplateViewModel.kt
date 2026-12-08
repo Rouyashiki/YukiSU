@@ -128,7 +128,7 @@ class TemplateViewModel : ViewModel() {
             val templates = listAppProfileTemplates().mapNotNull(::getTemplateInfoById).filter {
                 it.local
             }
-            templates.ifEmpty {
+            if (templates.isEmpty()) {
                 onTemplateEmpty()
                 return@withContext
             }

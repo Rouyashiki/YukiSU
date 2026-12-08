@@ -972,7 +972,7 @@ private fun SwipeActionContainer(
                                     val destination = -maxRevealPx
                                     snapshotFlow { !motion.enabled || targetOffsetX != destination || offsetX == destination }.first { it }
                                     if (targetOffsetX == destination) {
-                                        onSwipeLeft()
+                                        val _ = onSwipeLeft()
                                         revealingAction = false
                                         targetOffsetX = 0f
                                     }
@@ -985,7 +985,7 @@ private fun SwipeActionContainer(
                                     val destination = maxRevealPx
                                     snapshotFlow { !motion.enabled || targetOffsetX != destination || offsetX == destination }.first { it }
                                     if (targetOffsetX == destination) {
-                                        onSwipeRight()
+                                        val _ = onSwipeRight()
                                         revealingAction = false
                                         targetOffsetX = 0f
                                     }

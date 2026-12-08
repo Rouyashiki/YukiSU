@@ -35,7 +35,10 @@ internal object AllowlistPackageReader {
             }
             return AllowlistPlan.Inventory(packages)
         } finally {
-            runCatching { service.closeBackupSnapshot(snapshot) }
+            try {
+                service.closeBackupSnapshot(snapshot)
+            } catch (_: Throwable) {
+            }
         }
     }
 

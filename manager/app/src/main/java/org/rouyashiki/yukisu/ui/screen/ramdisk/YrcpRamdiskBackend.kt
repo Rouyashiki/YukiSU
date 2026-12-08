@@ -243,7 +243,10 @@ internal class YrcpRamdiskBackend private constructor(
             replace(created.id, source)
             stat(created.id)
         } catch (error: Throwable) {
-            runCatching { session.remove(created.id.toNodeId(), recursive = false) }
+            try {
+                session.remove(created.id.toNodeId(), recursive = false)
+            } catch (_: Throwable) {
+            }
             throw error
         }
     }
@@ -422,7 +425,7 @@ internal class YrcpSession private constructor(
 
     private val diagnosticThread = Thread(
         {
-            runCatching {
+            try {
                 process.errorStream.bufferedReader().useLines { lines ->
                     lines.forEach { line ->
                         Log.d(TAG, line)
@@ -434,6 +437,7 @@ internal class YrcpSession private constructor(
                         }
                     }
                 }
+            } catch (_: Throwable) {
             }
         },
         "yrcp-ksud-stderr",
@@ -724,8 +728,9 @@ internal class YrcpSession private constructor(
 
     suspend fun close() {
         if (closed) return
-        runCatching {
+        try {
             requestBytes(OPCODE_CLOSE, ByteArray(0)).requireEmpty()
+        } catch (_: Throwable) {
         }
         closeNow()
         withContext(Dispatchers.IO) {
@@ -738,9 +743,9 @@ internal class YrcpSession private constructor(
     fun closeNow() {
         if (closed) return
         closed = true
-        runCatching { requests.close() }
-        runCatching { responses.close() }
-        runCatching { process.errorStream.close() }
+        try { requests.close() } catch (_: Throwable) {}
+        try { responses.close() } catch (_: Throwable) {}
+        try { process.errorStream.close() } catch (_: Throwable) {}
         if (process.isAlive) process.destroy()
     }
 

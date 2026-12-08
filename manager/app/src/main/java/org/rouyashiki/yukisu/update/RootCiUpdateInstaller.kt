@@ -58,14 +58,15 @@ internal class RootCiUpdateInstaller private constructor(
             output.close()
             remoteWrite.await()
         } catch (error: Exception) {
-            runCatching {
+            try {
                 writeSide.closeWithError(
                     error.message
                         ?: context.getString(R.string.ci_update_error_stream_failed)
                 )
+            } catch (_: Throwable) {
             }
-            runCatching { output.close() }
-            runCatching { remoteWrite.await() }
+            try { output.close() } catch (_: Throwable) {}
+            try { remoteWrite.await() } catch (_: Throwable) {}
             throw error
         }
     }
@@ -107,7 +108,10 @@ internal class RootCiUpdateInstaller private constructor(
             }
         } finally {
             pendingIntent.cancel()
-            runCatching { context.unregisterReceiver(receiver) }
+            try {
+                context.unregisterReceiver(receiver)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -116,7 +120,10 @@ internal class RootCiUpdateInstaller private constructor(
     }
 
     override fun close() {
-        runCatching { RootService.unbind(connection) }
+        try {
+            RootService.unbind(connection)
+        } catch (_: Throwable) {
+        }
     }
 
     companion object {
@@ -165,7 +172,10 @@ internal class RootCiUpdateInstaller private constructor(
 
                     continuation.invokeOnCancellation {
                         if (completed.compareAndSet(false, true)) {
-                            runCatching { RootService.unbind(connection) }
+                            try {
+                                RootService.unbind(connection)
+                            } catch (_: Throwable) {
+                            }
                         }
                     }
 

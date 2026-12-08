@@ -99,7 +99,10 @@ class WebUIState {
         downloadInterface = null
         webViewInterface?.destroy()
         webViewInterface = null
-        rootShell?.runCatching { close() }
+        try {
+            rootShell?.close()
+        } catch (_: Throwable) {
+        }
         rootShell = null
     }
 }
