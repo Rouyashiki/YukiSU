@@ -1,9 +1,13 @@
 #include "hot_install.hpp"
+#include "../core/ksucalls.hpp"
 #include "../defs.hpp"
 #include "../log.hpp"
 #include "../sepolicy/sepolicy.hpp"
 #include "../utils.hpp"
+#include "../yzctl.hpp"
 #include "module.hpp"
+
+#include "uapi/yukizygisk.h"
 
 #include <unistd.h>
 #include <algorithm>
@@ -204,6 +208,10 @@ bool apply_hot_install(const std::string& module_id, bool is_metamodule,
     const auto rule_file = (live_dir / "sepolicy.rule").string();
     if (fs::exists(rule_file, error) && sepolicy_apply_file(rule_file) != 0)
         printf("! Failed to apply sepolicy.rule\n");
+
+    if (yz_feature_enabled()) {
+        (void)ksuctl(KSU_IOCTL_YZ_RELOAD, nullptr);
+    }
 
     if (!fs::exists(live_dir / "skip_mount", error)) {
         for (const char* partition : {"system", "vendor", "product", "system_ext", "odm"}) {
