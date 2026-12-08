@@ -65,8 +65,13 @@ int ensure_yukizygisk(bool ignore_if_exist) {
             result = 1;
             continue;
         }
-        chmod(p.dest, 0644);
-        lsetfilecon(p.dest, SYSTEM_LIB_CON);
+        struct stat payload_st{};
+        if (lstat(p.dest, &payload_st) != 0 || (payload_st.st_mode & 07777) != 0644) {
+            chmod(p.dest, 0644);
+        }
+        if (lgetfilecon(p.dest) != SYSTEM_LIB_CON) {
+            lsetfilecon(p.dest, SYSTEM_LIB_CON);
+        }
         LOGI("yukizygisk: staged %s", p.dest);
     }
     if (result == 0) {

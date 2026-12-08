@@ -66,6 +66,16 @@ class EmbedAssetsTest(unittest.TestCase):
                 payload,
                 zlib.decompress(extract_array(source, "asset_payload_bin")),
             )
+            self.assertEqual(
+                hashlib.sha256(payload).digest(),
+                extract_array(source, "asset_payload_bin_sha256"),
+            )
+            self.assertIn("AssetCodec::Zlib, 0, 0, asset_payload_bin_sha256", source)
+            self.assertLess(
+                source.index("if (existing_asset_matches(dest_path, *entry))"),
+                source.index("unlink(dest_path.c_str());"),
+            )
+            self.assertIn("(bin_st.st_mode & 07777) != 0755", source)
 
     def test_lkms_share_one_deterministic_xz_stream(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -116,6 +126,10 @@ class EmbedAssetsTest(unittest.TestCase):
 
             script = extract_array(source, "asset_installer_sh")
             self.assertEqual(b"#!/bin/sh\necho ok\n", zlib.decompress(script))
+            self.assertEqual(
+                hashlib.sha256(b"#!/bin/sh\necho ok\n").digest(),
+                extract_array(source, "asset_installer_sh_sha256"),
+            )
 
             corrupted = bytearray(packed)
             corrupted[len(corrupted) // 2] ^= 0x80

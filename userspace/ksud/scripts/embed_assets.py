@@ -87,6 +87,7 @@ def main() -> None:
                     "identifier": identifier,
                     "data": compressed,
                     "size": len(data),
+                    "sha256": hashlib.sha256(data).digest(),
                 }
             )
 
@@ -131,6 +132,7 @@ namespace ksud {
         array_name = f'asset_{asset["identifier"]}'
         output.append(f'// Asset: {asset["name"]}')
         output.append(byte_array(array_name, asset["data"]))
+        output.append(byte_array(f"{array_name}_sha256", asset["sha256"]))
         output.append("")
 
     if lkm_assets:
@@ -173,7 +175,7 @@ struct AssetEntry {
             identifier = asset["identifier"]
             output.append(
                 f'    {{"{escaped}", asset_{identifier}, sizeof(asset_{identifier}), '
-                f'{asset["size"]}, AssetCodec::Zlib, 0, 0, nullptr}},'
+                f'{asset["size"]}, AssetCodec::Zlib, 0, 0, asset_{identifier}_sha256}},'
             )
         else:
             asset = lkm_by_name[filename]
@@ -266,6 +268,52 @@ static bool file_sha256_matches(const std::string& path, const unsigned char* ex
     return ok && memcmp(digest.data(), expected, digest.size()) == 0;
 }
 
+static bool existing_asset_matches(const std::string& path, const AssetEntry& entry) {
+    if (entry.sha256 == nullptr) return false;
+    struct stat link_st{};
+    if (lstat(path.c_str(), &link_st) != 0 || !S_ISREG(link_st.st_mode) ||
+        link_st.st_uid != 0 || link_st.st_gid != 0 || link_st.st_nlink != 1 ||
+        link_st.st_size < 0 ||
+        static_cast<uint64_t>(link_st.st_size) != entry.original_size) {
+        return false;
+    }
+
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+
+    struct stat fd_st{};
+    bool ok = fstat(fd, &fd_st) == 0 && fd_st.st_dev == link_st.st_dev &&
+              fd_st.st_ino == link_st.st_ino && S_ISREG(fd_st.st_mode) &&
+              fd_st.st_uid == 0 && fd_st.st_gid == 0 && fd_st.st_nlink == 1 &&
+              fd_st.st_size >= 0 &&
+              static_cast<uint64_t>(fd_st.st_size) == entry.original_size;
+    mbedtls_sha256_context context;
+    mbedtls_sha256_init(&context);
+    ok = ok && mbedtls_sha256_starts(&context, 0) == 0;
+    std::array<unsigned char, 65536> buffer{};
+    size_t total = 0;
+    while (ok) {
+        const ssize_t count = read(fd, buffer.data(), buffer.size());
+        if (count > 0) {
+            total += static_cast<size_t>(count);
+            if (total > entry.original_size) {
+                ok = false;
+                break;
+            }
+            ok = mbedtls_sha256_update(&context, buffer.data(), static_cast<size_t>(count)) == 0;
+            continue;
+        }
+        if (count < 0 && errno == EINTR) continue;
+        ok = count == 0 && total == entry.original_size;
+        break;
+    }
+    std::array<unsigned char, 32> digest{};
+    if (ok) ok = mbedtls_sha256_finish(&context, digest.data()) == 0;
+    mbedtls_sha256_free(&context);
+    if (close(fd) != 0) ok = false;
+    return ok && memcmp(digest.data(), entry.sha256, digest.size()) == 0;
+}
+
 bool copy_asset_to_file(const std::string& name, const std::string& dest_path) {
     const AssetEntry* entry = nullptr;
     for (const auto& candidate : asset_registry) {
@@ -278,6 +326,10 @@ bool copy_asset_to_file(const std::string& name, const std::string& dest_path) {
     if (!entry) {
         LOGE("Asset not found: %s", name.c_str());
         return false;
+    }
+
+    if (existing_asset_matches(dest_path, *entry)) {
+        return true;
     }
 
     unlink(dest_path.c_str());
@@ -377,7 +429,10 @@ int ensure_binaries(bool ignore_if_exist) {
             LOGE("Failed to extract binary: %s", name.c_str());
             return 1;
         }
-        chmod(dest.c_str(), 0755);
+        struct stat bin_st{};
+        if (lstat(dest.c_str(), &bin_st) != 0 || (bin_st.st_mode & 07777) != 0755) {
+            chmod(dest.c_str(), 0755);
+        }
     }
 
     // Remove standalone su clients left by older compatibility modes.
