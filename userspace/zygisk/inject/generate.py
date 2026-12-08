@@ -36,7 +36,8 @@ def main():
                        '-fno-asynchronous-unwind-tables', '-fno-ident', '-nostdlib', '-static',
                        '-Wl,--no-undefined', '-Wl,--build-id=none', '-Wl,-T,' + str(source / 'blob.ld'),
                        '-Wl,-e,' + ('yz_native_resolve' if kind == 'resolver' else 'yz_native_start'),
-                       '-I' + str(source.parent / 'third_party/yukilinker/include'),
+                       '-I' + str(source.parent / 'third_party/yukiconnector/include'),
+                       '-I' + str(source.parent / 'third_party/yukiconnector/third_party/yukilinker/include'),
                        source / filename, '-o', elf]
             if bits == 32:
                 command.insert(2, '-marm')

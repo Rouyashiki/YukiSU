@@ -18,7 +18,7 @@
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <yukilinker.h>
+#include <yukiconnector.h>
 #if defined(__aarch64__)
 #include "kernel/feature/yukizygisk/native_blob64.h"
 #define NATIVE_RESOLVER yz_native_resolver64

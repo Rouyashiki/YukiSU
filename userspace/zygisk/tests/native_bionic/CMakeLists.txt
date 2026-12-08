@@ -7,7 +7,6 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 add_subdirectory(../../core core)
 get_filename_component(CORE ../../core/src ABSOLUTE)
 get_filename_component(ROOT ../../../.. ABSOLUTE)
-get_filename_component(SDK ../../third_party/yukilinker ABSOLUTE)
 
 add_library(integration_dependency SHARED dependency.c)
 target_link_options(integration_dependency PRIVATE -Wl,-z,max-page-size=16384)
@@ -63,7 +62,7 @@ endforeach()
 get_target_property(ordinary_sources zygisk SOURCES)
 set(driver_sources ordinary_core.cpp ordinary_hooks.cpp exit_cleanup_bionic.cpp)
 foreach(source IN LISTS ordinary_sources)
-    if(source STREQUAL "src/core.cpp" OR source STREQUAL "src/hook.cpp" OR source MATCHES "/yukilinker/")
+    if(source STREQUAL "src/core.cpp" OR source STREQUAL "src/hook.cpp")
         continue()
     endif()
     get_filename_component(absolute "${source}" ABSOLUTE BASE_DIR "${CORE}/..")
@@ -74,8 +73,7 @@ target_compile_definitions(integration_ordinary_core PRIVATE YUKIZYGISK_LOG_SOUR
 target_include_directories(integration_ordinary_core PRIVATE ${ROOT} ${CORE} ../../include)
 target_compile_options(integration_ordinary_core PRIVATE -UNDEBUG -fexceptions -fno-rtti
     -fvisibility=hidden -fno-stack-protector -fno-c++-static-destructors)
-target_link_libraries(integration_ordinary_core PRIVATE YukiPLT::yukiplt dl)
-yukilinker_add_runtime_sources(integration_ordinary_core)
+target_link_libraries(integration_ordinary_core PRIVATE YukiConnector::yukiconnector dl)
 target_link_options(integration_ordinary_core PRIVATE -Wl,-Bsymbolic-functions
     -Wl,--wrap=yz_patch_text_checked
     -Wl,--wrap=yz_log
@@ -84,7 +82,9 @@ target_link_options(integration_ordinary_core PRIVATE -Wl,-Bsymbolic-functions
     -Wl,--wrap=dl_iterate_phdr -Wl,--wrap=dl_unwind_find_exidx)
 
 add_executable(handoff_bionic handoff_bionic.cpp registers.S)
-target_include_directories(handoff_bionic PRIVATE ${ROOT} ${SDK}/include)
+target_include_directories(handoff_bionic PRIVATE
+    ${ROOT}
+    $<TARGET_PROPERTY:YukiConnector::yukiconnector,INTERFACE_INCLUDE_DIRECTORIES>)
 target_compile_options(handoff_bionic PRIVATE -UNDEBUG)
 target_link_libraries(handoff_bionic PRIVATE dl)
 

@@ -379,6 +379,7 @@ int main(int argc, char **argv) {
   {
     auto custom = fixture.image();
     custom.image.instance_token = 71;
+    ScopedCustomDynamicView custom_dynamic(custom.image);
     yukiplt::MapsCache cache;
     CHECK(cache.capture().ok());
     void *originals[2]{};

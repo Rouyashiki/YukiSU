@@ -2,7 +2,8 @@
 
 
 
-The Zygote and Native cores directly use the YukiPLT submodule's C++ API.
+The Zygote and Native cores consume YukiPLT, YukiIhook and YukiLinker through
+the pinned `YukiConnector` submodule (`YukiConnector::yukiconnector`).
 
 Each core contains a private static copy, built with matching NDK headers and
 
@@ -147,7 +148,8 @@ compatibility. Device operations require their own authorization.
 
 YukiPLT is Apache-2.0. Imported copyright notices and LICENSE remain intact.
 
-The gitlink at third_party/yukiplt and the Manager license inventory record the
-
-exact source revision. Initialize it with `git submodule update --init --recursive`
-before building. Other dependencies retain their own notices.
+The gitlinks at third_party/yukiconnector and
+third_party/yukiconnector/third_party/yukiplt and the Manager license inventory
+record the exact source revisions. Initialize them with
+`git submodule update --init --recursive` before building. Other dependencies
+retain their own notices.

@@ -5,9 +5,7 @@
 #include <unistd.h>
 
 namespace yukizygisk::linker {
-void prepare_fork() noexcept {}
-void after_fork(bool) noexcept {}
-bool mapping_changed() noexcept { return false; }
+void after_fork_child_local() noexcept {}
 Library::~Library() = default;
 Library::Library(Library &&other) noexcept : state_(other.state_) {
   other.state_ = nullptr;

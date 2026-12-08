@@ -1,7 +1,6 @@
+#include "connector_runtime.hpp"
 #include "core_bindings.hpp"
 #include "hyos_runtime.hpp"
-#include "ihook_chain.hpp"
-#include "inline_hook.hpp"
 #include "linker_runtime.hpp"
 #include "load_config.hpp"
 #include "loader_handoff.hpp"
@@ -12,7 +11,7 @@
 #include "solist.hpp"
 #include "userspace/zygisk/endpoint.hpp"
 #include "zygiskd.hpp"
-#include <yukiplt.hpp>
+#include <yukiconnector.hpp>
 
 #include "uapi/yukizygisk.h"
 #include "zygisk_next_api.h"
@@ -106,10 +105,12 @@ struct ModuleHandle {
 
 struct InlineHookRecord {
   void *target = nullptr;
-  yuki::ihook::Hook hook{};
+  const void *owner = nullptr;
+  void *handler = nullptr;
 };
 
 std::vector<ModuleHandle *> g_loaded_modules;
+std::vector<InlineHookRecord> g_native_inline_hooks;
 yz_config g_yz_config = yukizygisk::config::defaults;
 uint32_t g_runtime_generation = 0;
 uintptr_t g_loader_base = 0;
@@ -959,13 +960,27 @@ int api_inline_hook(void *target, void *addr, void **original) {
       return kFailed;
     const void *owner =
         reinterpret_cast<const void *>(image.value().image.load_bias);
+    const uintptr_t handler_canon =
+        reinterpret_cast<uintptr_t>(addr) & ~uintptr_t{1};
+    for (const auto &entry : g_native_inline_hooks) {
+      if (entry.target == target && entry.owner == owner &&
+          (reinterpret_cast<uintptr_t>(entry.handler) & ~uintptr_t{1}) ==
+              handler_canon) {
+        LOGE("inline hook: install failed target=%p handler=%p "
+             "reason=already_hooked",
+             target, addr);
+        return kFailed;
+      }
+    }
+    g_native_inline_hooks.reserve(g_native_inline_hooks.size() + 1);
     const char *reason = nullptr;
-    if (!yuki::ihook::chain_manager().hook(target, addr, original, true, {},
-                                           &reason, owner)) {
+    if (!yukizygisk::connector::chain_hook(target, addr, original, true,
+                                           &reason)) {
       LOGE("inline hook: install failed target=%p handler=%p reason=%s", target,
            addr, reason != nullptr ? reason : "unknown");
       return kFailed;
     }
+    g_native_inline_hooks.push_back({target, owner, addr});
     LOGI("inline hook: installed target=%p handler=%p original=%p", target,
          addr,
          original != nullptr ? yukiplt::load_original(original) : nullptr);
@@ -988,8 +1003,17 @@ int api_inline_unhook(void *target) {
       return kFailed;
     const void *owner =
         reinterpret_cast<const void *>(image.value().image.load_bias);
-    return yuki::ihook::chain_manager().unhook(target, owner) ? kSuccess
-                                                              : kFailed;
+    for (size_t i = g_native_inline_hooks.size(); i > 0; --i) {
+      const auto &record = g_native_inline_hooks[i - 1];
+      if (record.target != target || record.owner != owner)
+        continue;
+      if (!yukizygisk::connector::chain_unhook(target, record.handler))
+        return kFailed;
+      g_native_inline_hooks.erase(g_native_inline_hooks.begin() +
+                                  static_cast<ptrdiff_t>(i - 1));
+      return kSuccess;
+    }
+    return kFailed;
   } catch (...) {
     LOGE("inline unhook: caller discovery failed");
     return kFailed;
@@ -1696,14 +1720,11 @@ void retire_idle_native_core() {
   if (!core_runtime_closed()) {
     yukizygisk::plt_lifecycle::Operation operation(
         yukizygisk::plt_lifecycle::Access::Retire);
-    if (!operation || !g_loaded_modules.empty() || !g_native_plt.empty())
+    if (!operation || !g_loaded_modules.empty() || !g_native_plt.empty() ||
+        !g_native_inline_hooks.empty())
       return;
-    if (yuki::ihook::single_threaded_process()) {
-      yuki::ihook::chain_manager().reclaim_quiescent();
-      yuki::ihook::reclaim_quiescent_pools();
-    }
-    if (!yuki::ihook::chain_manager().idle() || !yuki::ihook::pools_idle() ||
-        !yuki::ihook::quiesce_idle() ||
+    if (!yukizygisk::connector::drain_and_check_idle(
+            yukizygisk::connector::single_threaded_process()) ||
         !yukizygisk::hyos::release_idle_storage() ||
         !yukizygisk::plt_lifecycle::shutdown())
       return;
@@ -1716,8 +1737,9 @@ void retire_idle_native_core() {
       return;
     }
     std::vector<ModuleHandle *>().swap(g_loaded_modules);
+    std::vector<InlineHookRecord>().swap(g_native_inline_hooks);
     std::vector<std::unique_ptr<NativePltBinding>>().swap(g_native_plt);
-    if (yukiplt_c_trim_idle_storage().code != YUKIPLT_C_SUCCESS)
+    if (!yukizygisk::connector::trim_idle_storage())
       return;
     yukizygisk::endpoint::release();
   }

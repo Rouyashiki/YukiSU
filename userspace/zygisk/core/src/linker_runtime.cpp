@@ -1,5 +1,6 @@
 #include "linker_runtime.hpp"
 
+#include "connector_runtime.hpp"
 #include "core_bindings.hpp"
 #include "log.hpp"
 #include "native_bionic.hpp"
@@ -101,7 +102,6 @@ pthread_mutex_t lease_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_key_t error_key{};
 bool error_key_valid = false;
 bool runtime_stopped = false;
-uint64_t event_cursor = 0;
 native_bionic::Lookup host_lookup = nullptr;
 native_bionic::LookupVersion host_lookup_version = nullptr;
 const void *host_caller = nullptr;
@@ -260,6 +260,18 @@ const yukilinker_c_host_services services{
     system_iterate,   runtime_log,
     nullptr,          nullptr,
     nullptr};
+uint32_t
+on_linker_image_event(void *,
+                      const yukilinker_c_image_observer_notice *notice) {
+  if (notice != nullptr && (notice->event == YUKILINKER_C_OBSERVER_PRE_INIT ||
+                            notice->event == YUKILINKER_C_OBSERVER_PRE_UNMAP ||
+                            notice->event == YUKILINKER_C_OBSERVER_RETIRED))
+    plt_lifecycle::invalidate_fork_cache();
+  return YUKILINKER_C_OK;
+}
+const yukilinker_c_image_observer_services host_observer{
+    sizeof(host_observer), YUKILINKER_C_IMAGE_OBSERVER_VERSION, nullptr,
+    on_linker_image_event};
 std::vector<std::weak_ptr<PrivateImage>> image_cache;
 
 void log_error(const char *operation, const char *name,
@@ -308,6 +320,7 @@ bool close_state(LibraryState *state) {
     return false;
   if (state->handle.generation) {
     auto result = yukilinker_c_close(owner, state->handle);
+    plt_lifecycle::invalidate_fork_cache();
     ZLOGI("linker close: %s backend=%u valid=%u reference=%u retention=%u "
           "unmapped=%u code=%u",
           state->origin, result.info.backend, result.handle_valid,
@@ -393,17 +406,26 @@ pin_image(const yukilinker_c_image_record &record) {
   image->lease = acquire(record.id, YUKILINKER_C_LEASE_HOST_BRIDGE);
   if (!image->lease)
     return {};
-  image->headers.resize(record.program_header_count);
-  size_t required = 0;
-  const auto result = yukilinker_c_image_program_headers(
-      owner, record.id, image->headers.data(),
-      image->headers.size() * sizeof(ElfW(Phdr)), &required);
-  if (result != YUKILINKER_C_OK ||
-      required != image->headers.size() * sizeof(ElfW(Phdr)))
-    return {};
-  image->named = {{record.load_bias, image->headers.data(),
-                   image->headers.size(), record.id.generation},
-                  record.origin};
+  yukiplt_c_image plt_img{};
+  if (connector::plt_image_from_id(record.id, &plt_img) &&
+      plt_img.program_headers != nullptr && plt_img.program_header_count != 0) {
+    image->named = {{plt_img.load_bias,
+                     static_cast<const ElfW(Phdr) *>(plt_img.program_headers),
+                     plt_img.program_header_count, plt_img.instance_token},
+                    record.origin};
+  } else {
+    image->headers.resize(record.program_header_count);
+    size_t required = 0;
+    const auto result = yukilinker_c_image_program_headers(
+        owner, record.id, image->headers.data(),
+        image->headers.size() * sizeof(ElfW(Phdr)), &required);
+    if (result != YUKILINKER_C_OK ||
+        required != image->headers.size() * sizeof(ElfW(Phdr)))
+      return {};
+    image->named = {{record.load_bias, image->headers.data(),
+                     image->headers.size(), record.id.generation},
+                    record.origin};
+  }
   image_cache.push_back(image);
   return image;
 }
@@ -497,21 +519,14 @@ bool initialize() noexcept {
     error_key_valid = true;
   }
   owner = yukilinker_c_runtime_create(&services);
+  if (owner && !connector::attach_linker(owner, &host_observer)) {
+    (void)yukilinker_c_runtime_destroy(owner);
+    owner = nullptr;
+    return false;
+  }
   return owner != nullptr;
 }
 bool ready() noexcept { return owner && !runtime_stopped; }
-
-bool mapping_changed() noexcept {
-  if (!ready())
-    return false;
-  size_t count = 0;
-  uint64_t next = event_cursor;
-  const auto result =
-      yukilinker_c_read_events(owner, event_cursor, nullptr, 0, &count, &next);
-  const bool changed = result != YUKILINKER_C_OK || next != event_cursor;
-  event_cursor = next;
-  return changed;
-}
 
 bool shutdown() noexcept {
   if (owner) {
@@ -533,6 +548,8 @@ bool shutdown() noexcept {
       state = next;
     }
     yukilinker_c_error_detail error{};
+    if (!connector::detach_linker() || !connector::shutdown())
+      return false;
     if (!runtime_stopped) {
       if (!yukilinker_c_try_shutdown(owner, &error)) {
         ZLOGE("linker shutdown: code=%u cleanup=%u", error.code,
@@ -548,6 +565,8 @@ bool shutdown() noexcept {
       return false;
     owner = nullptr;
     std::vector<std::weak_ptr<PrivateImage>>().swap(image_cache);
+  } else if (!connector::shutdown()) {
+    return false;
   }
   if (error_key_valid) {
     void *value = pthread_getspecific(error_key);
@@ -563,13 +582,10 @@ bool shutdown() noexcept {
   host_caller = nullptr;
   return true;
 }
-void prepare_fork() noexcept { yukilinker_c_prepare_fork(owner); }
-void after_fork(bool child) noexcept {
-  yukilinker_c_after_fork(owner, child);
+void after_fork_child_local() noexcept {
   // Core serializes Library mutations with fork; a provider only reads the fd.
-  if (child)
-    directory_mutex = PTHREAD_MUTEX_INITIALIZER;
-  if (child && native_window != NativeWindow::Unbound) {
+  directory_mutex = PTHREAD_MUTEX_INITIALIZER;
+  if (native_window != NativeWindow::Unbound) {
     // An interrupted bootstrap remains non-retirable in this child. Never
     // inherit a callback or a mutex owned by a vanished bootstrap thread.
     native_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -599,6 +615,7 @@ bool handoff_ready(uintptr_t base, size_t size) noexcept {
     return false;
   const uintptr_t pointers[] = {
       reinterpret_cast<uintptr_t>(&services),
+      reinterpret_cast<uintptr_t>(&host_observer),
       reinterpret_cast<uintptr_t>(system_open),
       reinterpret_cast<uintptr_t>(system_symbol),
       reinterpret_cast<uintptr_t>(system_close),
@@ -606,9 +623,11 @@ bool handoff_ready(uintptr_t base, size_t size) noexcept {
       reinterpret_cast<uintptr_t>(system_error),
       reinterpret_cast<uintptr_t>(system_iterate),
       reinterpret_cast<uintptr_t>(runtime_log),
+      reinterpret_cast<uintptr_t>(on_linker_image_event),
       reinterpret_cast<uintptr_t>(dependency),
       reinterpret_cast<uintptr_t>(yukilinker_c_open_fd),
-      reinterpret_cast<uintptr_t>(yukilinker_c_runtime_destroy)};
+      reinterpret_cast<uintptr_t>(yukilinker_c_runtime_destroy),
+      reinterpret_cast<uintptr_t>(yukiconnector_c_attach_linker)};
   for (const uintptr_t address : pointers)
     if (address < base || address - base >= size)
       return false;
@@ -659,6 +678,7 @@ bool Library::open(int fd, const char *name, int directory, bool use_private,
     options.context = state.context;
     options.file_backed = file_backed;
     state.handle = yukilinker_c_open_fd(owner, fd, &options, &error);
+    plt_lifecycle::invalidate_fork_cache();
     if (state.handle.generation) {
       state.private_backend = true;
       yukilinker_c_image_record record{};
@@ -764,7 +784,12 @@ std::vector<std::shared_ptr<PrivateImage>> private_images() {
 std::shared_ptr<PrivateImage> private_image(const void *address) {
   const auto value = reinterpret_cast<uintptr_t>(address);
   for (auto &image : private_images()) {
-    for (const auto &header : image->headers) {
+    const auto *phdrs = image->named.image.phdr_table;
+    const size_t phnum = image->named.image.phdr_count;
+    if (!phdrs)
+      continue;
+    for (size_t i = 0; i < phnum; ++i) {
+      const auto &header = phdrs[i];
       if (header.p_type != PT_LOAD ||
           header.p_vaddr > UINTPTR_MAX - image->named.image.load_bias)
         continue;

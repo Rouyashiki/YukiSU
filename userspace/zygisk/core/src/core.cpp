@@ -1,8 +1,9 @@
 #include "plt_lifecycle.hpp"
 #include "process_maps.hpp"
 #include "userspace/zygisk/endpoint.hpp"
-#include <yukiplt.hpp>
+#include <yukiconnector.hpp>
 
+#include "connector_runtime.hpp"
 #include "core_bindings.hpp"
 #include "exit_cleanup.hpp"
 #include "hook.hpp"
@@ -1495,7 +1496,7 @@ void zygisk_self_destruct(JNIEnv *env, bool /*isolated*/) {
       yukizygisk::plt_lifecycle::Operation operation(
           yukizygisk::plt_lifecycle::Access::Retire);
       if (!operation || yukizygisk::plt_lifecycle::recovery_pending() ||
-          !yukizygisk::plt_lifecycle::shutdown())
+          !zygisk_inline_hooks_idle() || !yukizygisk::plt_lifecycle::shutdown())
         return;
       operation.seal();
       g_core_retiring = true;
@@ -1511,8 +1512,7 @@ void zygisk_self_destruct(JNIEnv *env, bool /*isolated*/) {
       if (!zygisk_release_hook_storage())
         return;
       std::vector<Module>().swap(g_modules);
-      const auto trimmed = yukiplt_c_trim_idle_storage();
-      if (trimmed.code != YUKIPLT_C_SUCCESS)
+      if (!yukizygisk::connector::trim_idle_storage())
         return;
     }
     g_cur = nullptr;

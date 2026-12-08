@@ -23,11 +23,15 @@ def build_companion_test(root, build, compiler, flags, runner):
         ('int api_connect_companion(', 'const ZygiskNextRuntime *api_get_runtime()'),
         ('bool sync_early_native_reports_once()', 'void *deferred_native_sync_main(')])
     (build / 'native_companion_methods.inc').write_text(methods)
+    connector = core.parent.parent / 'third_party/yukiconnector'
     binary = build / 'native_companion_test'
-    subprocess.run([*compiler, '-std=c++17', '-O1', '-g', '-pthread', *flags,
+    subprocess.run([*compiler, '-std=c++17', '-O1', '-g', '-pthread',
+                    '-DYUKICONNECTOR_STATIC=1', '-DYUKICONNECTOR_HAS_LINKER=1', *flags,
                     '-I' + str(core), '-I' + str(build),
-                    '-I' + str(core.parent.parent / 'third_party/yukilinker/include'),
-                    '-I' + str(core.parent.parent / 'third_party/yukiplt/include'),
+                    '-I' + str(connector / 'include'),
+                    '-I' + str(connector / 'third_party/yukiihook/include'),
+                    '-I' + str(connector / 'third_party/yukilinker/include'),
+                    '-I' + str(connector / 'third_party/yukiplt/include'),
                     root / 'userspace/zygisk/tests/native_companion_test.cpp',
                     '-o', binary], check=True)
     subprocess.run([*runner, binary], check=True, timeout=15)
@@ -35,19 +39,27 @@ def build_companion_test(root, build, compiler, flags, runner):
 
 def build_archive(root, build, compiler, flags, export_lifecycle=False):
     core = root / 'userspace/zygisk/core/src'
-    vendor = root / 'userspace/zygisk/third_party/yukiplt'
+    connector = root / 'userspace/zygisk/third_party/yukiconnector'
+    vendor = connector / 'third_party/yukiplt'
     adapter = (core / 'linker_runtime.cpp').read_text()
     (build / 'plt_batch.inc').write_text(
         adapter[adapter.index('yukiplt::HookResult hook_batch('):
                 adapter.rindex('} // namespace yukizygisk::linker')])
     common = [*compiler, '-std=c++17', '-O1', '-g', '-fPIC', '-fexceptions',
-              '-pthread', '-DYUKIPLT_STATIC=1', *flags,
-              '-I' + str(core), '-I' + str(build), '-I' + str(vendor / 'include'),
-              '-I' + str(vendor.parent / 'yukilinker/include')]
-    sources = [*sorted((vendor / 'src').glob('*.cpp')), core / 'plt_lifecycle.cpp',
+              '-pthread', '-DYUKICONNECTOR_STATIC=1', '-DYUKICONNECTOR_HAS_LINKER=0',
+              '-DYUKICONNECTOR_HAS_PLT=1', '-DYUKICONNECTOR_HAS_IHOOK=0',
+              '-DYUKICONNECTOR_ENABLE_RAW_ATFORK=0', '-DYUKIPLT_STATIC=1', *flags,
+              '-I' + str(core), '-I' + str(build), '-I' + str(connector / 'include'),
+              '-I' + str(connector / 'src'), '-I' + str(vendor / 'include'),
+              '-I' + str(connector / 'third_party/yukiihook/include'),
+              '-I' + str(connector / 'third_party/yukilinker/include')]
+    connector_sources = sorted((connector / 'src').glob('*.cpp'))
+    sources = [*sorted((vendor / 'src').glob('*.cpp')), *connector_sources,
+               core / 'connector_runtime.cpp', core / 'plt_lifecycle.cpp',
                core / 'process_maps.cpp', core / 'core_bindings.cpp',
                root / 'userspace/zygisk/tests/linker_runtime_stub.cpp']
-    objects = [build / (source.stem + '.o') for source in sources]
+    objects = [build / (('yc_' if source.parent == connector / 'src' else '') + source.stem + '.o')
+               for source in sources]
     def compile_one(pair):
         source, output = pair
         definitions = ['-DYUKILINKER_BOOTSTRAP=1'] if source.name == 'core_bindings.cpp' else []
@@ -61,7 +73,7 @@ def build_archive(root, build, compiler, flags, export_lifecycle=False):
 
 def build_backend(root, build, compiler, flags):
     common, objects = build_archive(root, build, compiler, flags, export_lifecycle=True)
-    source = """#include <yukiplt.hpp>
+    source = """#include <yukiconnector.hpp>
 #include <algorithm>
 #include <memory>
 #include "plt_lifecycle.hpp"

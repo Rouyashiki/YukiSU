@@ -5,8 +5,8 @@ Licensed under the Apache License, Version 2.0.
 The complete license is included with this component.
 
 Source https://github.com/Rouyashiki/YukiLinker
-YukiSU compiles the pinned runtime sources into both Cores and packages the
-SDK bootstrap as libyloader32.so and libyloader64.so.
+YukiSU links the pinned nested YukiLinker runtime via YukiConnector into both
+Cores and packages the SDK bootstrap as libyloader32.so and libyloader64.so.
 
 The ARM64 TLSDESC assembly retains the following notice from
 src/arch/arm64/tlsdesc.S.

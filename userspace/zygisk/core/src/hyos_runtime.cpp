@@ -1,7 +1,7 @@
 #include "hyos_runtime.hpp"
 #include "linker_runtime.hpp"
 #include "plt_lifecycle.hpp"
-#include <yukiplt.hpp>
+#include <yukiconnector.hpp>
 
 #include "log.hpp"
 

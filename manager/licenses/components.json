@@ -862,17 +862,45 @@
     "versionFrom": "userspace/ksud/third_party/ndk-busybox"
   },
   {
+    "id": "yukiconnector",
+    "name": "YukiConnector",
+    "license": "Apache-2.0",
+    "source": "https://github.com/Rouyashiki/YukiConnector/tree/{revision}",
+    "versionFrom": "userspace/zygisk/third_party/yukiconnector",
+    "texts": [
+      "YukiConnector-NOTICE.txt"
+    ],
+    "evidence": "Pinned YukiConnector submodule, statically linked into libzygisk and libyukizncore under the zero-TLS stealth host-embedding configuration to unify YukiLinker, YukiPLT and YukiIhook lifecycle and image-provider bridges.",
+    "sourceTexts": [
+      "userspace/zygisk/third_party/yukiconnector/LICENSE"
+    ]
+  },
+  {
     "id": "yukiplt",
     "name": "YukiPLT",
     "license": "Apache-2.0",
     "source": "https://github.com/Rouyashiki/YukiPLT/tree/{revision}",
-    "versionFrom": "userspace/zygisk/third_party/yukiplt",
+    "versionFrom": "userspace/zygisk/third_party/yukiconnector/third_party/yukiplt",
     "texts": [
       "YukiPLT-NOTICE.txt"
     ],
-    "evidence": "Pinned YukiPLT submodule, statically linked into libzygisk and libyukizncore with private ownership and runtime state. The submodule provides the non-null JUMP_SLOT batch API used by the cores.",
+    "evidence": "Pinned nested YukiPLT submodule under YukiConnector, statically linked into libzygisk and libyukizncore with private ownership and runtime state. Provides the non-null JUMP_SLOT batch API used by the cores.",
     "sourceTexts": [
-      "userspace/zygisk/third_party/yukiplt/LICENSE"
+      "userspace/zygisk/third_party/yukiconnector/third_party/yukiplt/LICENSE"
+    ]
+  },
+  {
+    "id": "yukiihook",
+    "name": "YukiIhook",
+    "license": "Apache-2.0",
+    "source": "https://github.com/Rouyashiki/YukiIhook/tree/{revision}",
+    "versionFrom": "userspace/zygisk/third_party/yukiconnector/third_party/yukiihook",
+    "texts": [
+      "YukiIhook-NOTICE.txt"
+    ],
+    "evidence": "Pinned nested YukiIhook submodule under YukiConnector, statically linked into libzygisk and libyukizncore under the LITE stealth host-embedding profile for JNI method and native ZN inline hooking.",
+    "sourceTexts": [
+      "userspace/zygisk/third_party/yukiconnector/third_party/yukiihook/LICENSE"
     ]
   },
   {
@@ -880,13 +908,13 @@
     "name": "YukiLinker",
     "license": "Apache-2.0 AND BSD-2-Clause",
     "source": "https://github.com/Rouyashiki/YukiLinker/tree/{revision}",
-    "versionFrom": "userspace/zygisk/third_party/yukilinker",
+    "versionFrom": "userspace/zygisk/third_party/yukiconnector/third_party/yukilinker",
     "texts": [
       "YukiLinker-NOTICE.txt"
     ],
-    "evidence": "Pinned YukiLinker runtime sources are compiled into each Zygisk and native ZN Core. The SDK bootstrap is packaged independently as libyloader32.so and libyloader64.so. The ARM64 TLSDESC assembly retains the Android Open Source Project BSD-2-Clause notice.",
+    "evidence": "Pinned nested YukiLinker runtime under YukiConnector, statically linked into each Zygisk and native ZN Core. The SDK bootstrap is packaged independently as libyloader32.so and libyloader64.so. The ARM64 TLSDESC assembly retains the Android Open Source Project BSD-2-Clause notice.",
     "sourceTexts": [
-      "userspace/zygisk/third_party/yukilinker/LICENSE"
+      "userspace/zygisk/third_party/yukiconnector/third_party/yukilinker/LICENSE"
     ]
   },
   {

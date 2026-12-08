@@ -22,6 +22,7 @@ struct CoreCleanupResult {
   bool plt_quiescent = false;
 };
 CoreCleanupResult zygisk_self_unhook(JNIEnv *env);
+bool zygisk_inline_hooks_idle();
 bool zygisk_release_hook_storage();
 bool zygisk_original_output_allowed(void **output);
 bool zygisk_restore_module_hooks(JNIEnv *env, int owner);

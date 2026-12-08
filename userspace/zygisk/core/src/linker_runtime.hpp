@@ -1,8 +1,10 @@
 #pragma once
 
 #include <link.h>
+#include <yukiconnector.hpp>
+#if !YUKICONNECTOR_HAS_LINKER
 #include <yukilinker.h>
-#include <yukiplt.hpp>
+#endif
 
 #include <memory>
 #include <string>
@@ -12,10 +14,8 @@ namespace yukizygisk::linker {
 
 bool initialize() noexcept;
 bool ready() noexcept;
-bool mapping_changed() noexcept;
 bool shutdown() noexcept;
-void prepare_fork() noexcept;
-void after_fork(bool child) noexcept;
+void after_fork_child_local() noexcept;
 // End Core dependency-directory access after the pre-specialize callbacks.
 void close_dependency_directories() noexcept;
 bool handoff_ready(uintptr_t base, size_t size) noexcept;

@@ -24,7 +24,7 @@ report batch completion and elapsed time, not an observed cleared-entry count.
 PRIVATE finalizers, resident TLS/hook leases, SYSTEM fallback and normal exit
 retain their existing lifetime rules.
 
-See the SDK [lifetime contract](third_party/yukilinker/docs/lifecycle.md) and
+See the SDK [lifetime contract](third_party/yukiconnector/third_party/yukilinker/docs/lifecycle.md) and
 [the native regression fixtures](tests/native_bionic/README.md).
 
 The integrated endpoint, module policy and mount behavior remain owned by this

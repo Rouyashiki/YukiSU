@@ -1,4 +1,5 @@
 #include "plt_lifecycle.hpp"
+#include "connector_runtime.hpp"
 #include "core_bindings.hpp"
 #include "linker_runtime.hpp"
 
@@ -29,7 +30,7 @@ bool sealed = false;
 yukiplt::MapsCache cache;
 constexpr uint64_t kCacheExhausted = UINT64_MAX - 1;
 std::atomic<uint64_t> cache_window{0};
-yukiplt_c_fork_callbacks fork_callbacks{};
+yukiconnector_c_fork_callbacks fork_callbacks{};
 uint64_t subscription = 0;
 uint64_t next_subscription = 1;
 
@@ -103,7 +104,7 @@ int drain_operation(unsigned timeout_ms) noexcept {
 
 // Only fork_process selects callbacks, under Operation through completion.
 // No callback address is registered with libc or outlives the Core's entries.
-int subscribe(void *, const yukiplt_c_fork_callbacks *callbacks,
+int subscribe(void *, const yukiconnector_c_fork_callbacks *callbacks,
               uint64_t *token) noexcept {
   if (subscription != 0 || next_subscription == 0)
     return EBUSY;
@@ -259,8 +260,6 @@ void invalidate_fork_cache() noexcept { close_cache_window(); }
 
 yukiplt::Error unhook(yukiplt::HookHandle &handle, yukiplt::SlotReport *slots,
                       size_t count, yukiplt::OperationDiagnostic *diagnostic) {
-  if (linker::mapping_changed())
-    invalidate_fork_cache();
   if ((cache_window.load(std::memory_order_acquire) & 1) == 0)
     return yukiplt::unhook_diagnosed(handle, slots, count, diagnostic);
   const auto error =
@@ -272,7 +271,9 @@ yukiplt::Error unhook(yukiplt::HookHandle &handle, yukiplt::SlotReport *slots,
 
 bool shutdown() noexcept {
   if (!dispatch_allowed() || cache.has_bindings() ||
-      !yukiplt::disable_atfork().ok())
+      !connector::disable_atfork())
+    return false;
+  if (!connector::has_linker() && !connector::shutdown())
     return false;
   invalidate_fork_cache();
   cache = {};
@@ -285,33 +286,30 @@ pid_t fork_process(pid_t (*original)()) noexcept {
     errno = EBUSY;
     return -1;
   }
-  const yukiplt::ForkConfig config{
-      sizeof(config), YUKIPLT_C_FORK_HOST_DISPATCHER, 5000, nullptr, subscribe,
-      unsubscribe};
-  const auto enabled = yukiplt::enable_atfork(config);
-  if (!enabled.ok()) {
-    errno = enabled.sys_errno != 0 ? enabled.sys_errno : EBUSY;
+  const yukiconnector_c_fork_dispatcher dispatcher{
+      sizeof(dispatcher), 5000, nullptr, subscribe, unsubscribe};
+  int enable_errno = EBUSY;
+  if (!connector::enable_atfork(&dispatcher, &enable_errno) ||
+      fork_callbacks.prepare == nullptr || fork_callbacks.parent == nullptr ||
+      fork_callbacks.child == nullptr) {
+    errno = enable_errno;
     return -1;
   }
   invalidate_fork_cache();
   const auto callbacks = fork_callbacks;
   callbacks.prepare(callbacks.context);
-  yukiplt::ForkStatus status{sizeof(status)};
-  const auto observed = yukiplt::fork_status(status);
-  if (!observed.ok() || status.reason != YUKIPLT_C_FORK_REASON_NONE ||
-      !core_prepare_fork()) {
+  if (!connector::fork_ready() || !core_prepare_fork()) {
     callbacks.parent(callbacks.context);
     errno = EBUSY;
     return -1;
   }
   const auto fork_thread = static_cast<uint64_t>(gettid());
-  linker::prepare_fork();
   const pid_t result = original();
   const int saved_errno = errno;
-  linker::after_fork(result == 0);
   if (result == 0) {
     core_after_fork_child();
     callbacks.child(callbacks.context);
+    linker::after_fork_child_local();
     const uint64_t inherited = admission.load(std::memory_order_acquire);
     const auto child_thread = static_cast<uint64_t>(gettid());
     uint64_t child_state = child_thread | (inherited & kDispatchFailed);
@@ -320,8 +318,7 @@ pid_t fork_process(pid_t (*original)()) noexcept {
     admission.store(child_state, std::memory_order_release);
     operation_epoch.store(0, std::memory_order_release);
     owner_pid.store(getpid(), std::memory_order_release);
-    if (!yukiplt::fork_status(status).ok() ||
-        status.phase == YUKIPLT_C_FORK_REJECTED)
+    if (!connector::fork_ready())
       _exit(127);
     // Bionic's atfork callbacks may have changed protections in this child.
     uint64_t window = close_cache_window();

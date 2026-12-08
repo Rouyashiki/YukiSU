@@ -6,7 +6,9 @@
 #include <fcntl.h>
 #include <link.h>
 #include <stdint.h>
-#include <yukilinker.h>
+#define YUKICONNECTOR_HAS_PLT 0
+#define YUKICONNECTOR_HAS_IHOOK 0
+#include <yukiconnector.h>
 
 _Static_assert(sizeof(yukilinker_c_native_origin) == 296, "native origin ABI");
 #define CHECK_OFFSET(field, value)                                             \
