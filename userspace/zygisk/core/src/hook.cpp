@@ -440,6 +440,7 @@ void finish_app_child(JNIEnv *env, bool can_unmap, bool isolated) {
   // Retire child-only state; zygotes that inject descendants keep their hooks.
   if (!can_unmap)
     return;
+  zygisk_discard_preloaded_modules();
   zygisk_self_destruct(env, isolated);
 }
 
@@ -663,6 +664,9 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            ctx.child_zygote = &is_child_zygote;
            g_ctx = &ctx;
            ctx_fork_pre(&ctx); // real fork; child snapshots fds
+           const bool can_unmap =
+               ctx.pid == 0 && (!is_child_zygote ||
+                                yz_app_zygote_can_unmap(env, nice_name, uid));
            bool run_modules =
                ctx.pid == 0 && !is_isolated(uid) && !is_child_zygote;
            int decision = forked_decision(ctx.pid == 0, uid);
@@ -673,6 +677,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_run_app_pre(&args);
              ctx_sanitize_fds(&ctx);
            } else if (ctx.pid == 0) {
+             if (can_unmap)
+               zygisk_discard_preloaded_modules();
              close_inherited_module_fds();
            }
            if (ctx.pid == 0)
@@ -691,10 +697,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules)
              zygisk_run_app_post(env, &args);
            if (ctx.pid == 0)
-             finish_app_child(env,
-                              !is_child_zygote ||
-                                  yz_app_zygote_can_unmap(env, nice_name, uid),
-                              is_isolated(uid));
+             finish_app_child(env, can_unmap, is_isolated(uid));
            if (is_child_zygote && ctx.pid == 0)
              close_inherited_module_fds();
            g_ctx = nullptr;
@@ -732,6 +735,9 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            const bool fifo_ui =
                is_top_app == JNI_TRUE && use_fifo_ui == JNI_TRUE;
            ctx_fork_pre(&ctx, fifo_ui);
+           const bool can_unmap =
+               ctx.pid == 0 && (!is_child_zygote ||
+                                yz_app_zygote_can_unmap(env, nice_name, uid));
            bool run_modules =
                ctx.pid == 0 && !is_isolated(uid) && !is_child_zygote;
            int decision = forked_decision(ctx.pid == 0, uid);
@@ -742,6 +748,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_run_app_pre(&args);
              ctx_sanitize_fds(&ctx);
            } else if (ctx.pid == 0) {
+             if (can_unmap)
+               zygisk_discard_preloaded_modules();
              close_inherited_module_fds();
            }
            if (ctx.pid == 0)
@@ -764,10 +772,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules)
              zygisk_run_app_post(env, &args);
            if (ctx.pid == 0)
-             finish_app_child(env,
-                              !is_child_zygote ||
-                                  yz_app_zygote_can_unmap(env, nice_name, uid),
-                              is_isolated(uid));
+             finish_app_child(env, can_unmap, is_isolated(uid));
            if (is_child_zygote && ctx.pid == 0)
              close_inherited_module_fds();
            g_ctx = nullptr;
@@ -803,6 +808,9 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            ctx.child_zygote = &is_child_zygote;
            g_ctx = &ctx;
            ctx_fork_pre(&ctx); // real fork; child snapshots fds
+           const bool can_unmap =
+               ctx.pid == 0 && (!is_child_zygote ||
+                                yz_app_zygote_can_unmap(env, nice_name, uid));
            bool run_modules =
                ctx.pid == 0 && !is_isolated(uid) && !is_child_zygote;
            int decision = forked_decision(ctx.pid == 0, uid);
@@ -813,6 +821,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_run_app_pre(&args);
              ctx_sanitize_fds(&ctx);
            } else if (ctx.pid == 0) {
+             if (can_unmap)
+               zygisk_discard_preloaded_modules();
              close_inherited_module_fds(); // isolated: drop inherited leaks
            }
            if (ctx.pid == 0)
@@ -831,10 +841,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules)
              zygisk_run_app_post(env, &args);
            if (ctx.pid == 0)
-             finish_app_child(env,
-                              !is_child_zygote ||
-                                  yz_app_zygote_can_unmap(env, nice_name, uid),
-                              is_isolated(uid));
+             finish_app_child(env, can_unmap, is_isolated(uid));
            if (is_child_zygote && ctx.pid == 0)
              close_inherited_module_fds();
            g_ctx = nullptr;
@@ -873,6 +880,9 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            const bool fifo_ui =
                is_top_app == JNI_TRUE && use_fifo_ui == JNI_TRUE;
            ctx_fork_pre(&ctx, fifo_ui);
+           const bool can_unmap =
+               ctx.pid == 0 && (!is_child_zygote ||
+                                yz_app_zygote_can_unmap(env, nice_name, uid));
            bool run_modules =
                ctx.pid == 0 && !is_isolated(uid) && !is_child_zygote;
            int decision = forked_decision(ctx.pid == 0, uid);
@@ -883,6 +893,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_run_app_pre(&args);
              ctx_sanitize_fds(&ctx);
            } else if (ctx.pid == 0) {
+             if (can_unmap)
+               zygisk_discard_preloaded_modules();
              close_inherited_module_fds();
            }
            if (ctx.pid == 0)
@@ -905,10 +917,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules)
              zygisk_run_app_post(env, &args);
            if (ctx.pid == 0)
-             finish_app_child(env,
-                              !is_child_zygote ||
-                                  yz_app_zygote_can_unmap(env, nice_name, uid),
-                              is_isolated(uid));
+             finish_app_child(env, can_unmap, is_isolated(uid));
            if (is_child_zygote && ctx.pid == 0)
              close_inherited_module_fds();
            g_ctx = nullptr;
@@ -949,6 +958,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules) {
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
+           } else if (can_unmap) {
+             zygisk_discard_preloaded_modules();
            }
            prepare_app_child_mount_clean(uid);
            reinterpret_cast<void (*)(
@@ -1001,6 +1012,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules) {
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
+           } else if (can_unmap) {
+             zygisk_discard_preloaded_modules();
            }
            prepare_app_child_mount_clean(uid);
            reinterpret_cast<void (*)(
@@ -1055,6 +1068,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules) {
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
+           } else if (can_unmap) {
+             zygisk_discard_preloaded_modules();
            }
            prepare_app_child_mount_clean(uid);
            reinterpret_cast<void (*)(

@@ -10,6 +10,19 @@ Library::~Library() = default;
 Library::Library(Library &&other) noexcept : state_(other.state_) {
   other.state_ = nullptr;
 }
+Library &Library::operator=(Library &&other) noexcept {
+  if (this != &other) {
+    state_ = other.state_;
+    other.state_ = nullptr;
+  }
+  return *this;
+}
+PremapOutcome Library::premap(int, const char *, int, bool, bool, int,
+                              int (*)(int)) noexcept {
+  return PremapOutcome::Failed;
+}
+bool Library::activate() noexcept { return false; }
+bool Library::is_premapped() const noexcept { return false; }
 Execution::Execution(const Library &, bool admitted) noexcept
     : active_(admitted) {}
 Execution::~Execution() = default;

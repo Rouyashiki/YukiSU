@@ -15,9 +15,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <linux/memfd.h>
 #include <new>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <utility>
 
@@ -82,7 +85,10 @@ struct LibraryState {
   yukilinker_c_image_id image{};
   char origin[PATH_MAX]{};
   int directory = -1;
+  int lazy_module_id = -1;
+  int (*lazy_directory)(int) = nullptr;
   bool private_backend = false;
+  bool premapped = false;
   bool closing = false;
   bool detached = false;
   bool uncertain = false;
@@ -113,6 +119,7 @@ unsigned native_calls = 0;
 struct ErrorState {
   char message[512];
   bool pending;
+  bool premap_resident_only;
   int force_fd;
 };
 
@@ -144,12 +151,48 @@ void save_error(const char *message) noexcept {
 #define HOST_CALL __attribute__((noinline, disable_tail_calls))
 HOST_CALL void *system_open(void *,
                             const yukilinker_c_host_dlopen_request *request) {
+  auto *error = thread_error();
+  if (error && error->premap_resident_only) {
+    if (!request || !request->name || !*request->name ||
+        request->extension != nullptr || error->force_fd >= 0 ||
+        std::strstr(request->name, "libyloader") != nullptr) {
+      save_error("system dlext disallowed during zygote premap");
+      return nullptr;
+    }
+    if ((request->flags & RTLD_NOLOAD) == 0) {
+      save_error("non-resident system dependency deferred to child");
+      return nullptr;
+    }
+    try {
+      android_dlextinfo empty_ext{};
+      const int flags = (request->flags & ~RTLD_LAZY) | RTLD_NOW | RTLD_NOLOAD;
+      auto result = native_bionic::load(request->name, flags, empty_ext);
+      if (result.handle) {
+        dlerror();
+        const bool is_bootstrap =
+            dlsym(result.handle, "yuki_bootstrap") != nullptr;
+        dlerror();
+        if (is_bootstrap) {
+          dlclose(result.handle);
+          save_error("bootstrap loader disallowed during zygote premap");
+          return nullptr;
+        }
+      } else {
+        save_error(result.loader_error.empty()
+                       ? native_bionic::error_name(result.failure.error)
+                       : result.loader_error.c_str());
+      }
+      return result.handle;
+    } catch (...) {
+      save_error("system linker premap probe allocation failed");
+      return nullptr;
+    }
+  }
   plt_lifecycle::invalidate_fork_cache();
   try {
     android_dlextinfo extension{};
     if (request->extension)
       extension = *static_cast<const android_dlextinfo *>(request->extension);
-    auto *error = thread_error();
     if (error && request->requester.generation == 0 &&
         (extension.flags & ANDROID_DLEXT_USE_LIBRARY_FD) &&
         extension.library_fd == error->force_fd)
@@ -212,6 +255,15 @@ HOST_CALL void *system_open(void *,
 }
 HOST_CALL int system_symbol(void *, void *handle, const char *name,
                             const char *version, void **value) {
+  if (auto *state = error_key_valid ? static_cast<ErrorState *>(
+                                          pthread_getspecific(error_key))
+                                    : nullptr;
+      state && state->premap_resident_only && name != nullptr &&
+      std::strncmp(name, "yuki_bootstrap", 14) == 0) {
+    *value = nullptr;
+    save_error("bootstrap symbol disallowed during zygote premap");
+    return 0;
+  }
   dlerror();
   // Anonymous Core code has no Bionic caller identity. Global lookup uses the
   // same resident-libc namespace as system loads; concrete handles keep theirs.
@@ -287,7 +339,24 @@ int dependency(void *opaque, const char *, const char *name) {
   auto &state = *static_cast<LibraryState *>(opaque);
   if (!name || !*name)
     return -1;
+  auto *err_state = thread_error();
+  const bool resident_only = err_state && err_state->premap_resident_only;
   pthread_mutex_lock(&directory_mutex);
+  if (state.directory < 0 && !resident_only &&
+      state.lazy_directory != nullptr && state.lazy_module_id >= 0) {
+    auto *provider = state.lazy_directory;
+    const int mod_id = state.lazy_module_id;
+    state.lazy_directory = nullptr;
+    pthread_mutex_unlock(&directory_mutex);
+    const int opened = provider(mod_id);
+    pthread_mutex_lock(&directory_mutex);
+    if (opened >= 0) {
+      if (state.directory < 0 && !state.closing)
+        state.directory = opened;
+      else
+        close(opened);
+    }
+  }
   const int fd =
       state.directory >= 0
           ? openat(state.directory, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
@@ -299,6 +368,36 @@ int dependency(void *opaque, const char *, const char *name) {
     return -1;
   }
   return fd;
+}
+
+int materialize_local_memfd(int src_fd) noexcept {
+  struct stat st{};
+  if (src_fd < 0 || fstat(src_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_size <= 0)
+    return -1;
+  const size_t sz = static_cast<size_t>(st.st_size);
+  void *src = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, src_fd, 0);
+  if (src == MAP_FAILED)
+    return -1;
+  const int mfd = static_cast<int>(syscall(__NR_memfd_create, "", MFD_CLOEXEC));
+  bool ok = mfd >= 0 && ftruncate(mfd, static_cast<off_t>(sz)) == 0;
+  if (ok) {
+    void *dst = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    if (dst != MAP_FAILED) {
+      std::memcpy(dst, src, sz);
+      munmap(dst, sz);
+    } else {
+      ok = false;
+    }
+  }
+  munmap(src, sz);
+  if (!ok) {
+    if (mfd >= 0)
+      close(mfd);
+    return -1;
+  }
+  (void)lseek(mfd, 0, SEEK_SET);
+  return mfd;
 }
 
 void forget_state(LibraryState *state) {
@@ -598,9 +697,12 @@ void after_fork_child_local() noexcept {
 
 void close_dependency_directories() noexcept {
   pthread_mutex_lock(&directory_mutex);
-  for (auto *state = libraries; state; state = state->next)
+  for (auto *state = libraries; state; state = state->next) {
     if (state->directory >= 0)
       close(std::exchange(state->directory, -1));
+    state->lazy_directory = nullptr;
+    state->lazy_module_id = -1;
+  }
   pthread_mutex_unlock(&directory_mutex);
 }
 
@@ -626,6 +728,8 @@ bool handoff_ready(uintptr_t base, size_t size) noexcept {
       reinterpret_cast<uintptr_t>(on_linker_image_event),
       reinterpret_cast<uintptr_t>(dependency),
       reinterpret_cast<uintptr_t>(yukilinker_c_open_fd),
+      reinterpret_cast<uintptr_t>(yukilinker_c_premap_fd),
+      reinterpret_cast<uintptr_t>(yukilinker_c_activate),
       reinterpret_cast<uintptr_t>(yukilinker_c_runtime_destroy),
       reinterpret_cast<uintptr_t>(yukiconnector_c_attach_linker)};
   for (const uintptr_t address : pointers)
@@ -636,6 +740,16 @@ bool handoff_ready(uintptr_t base, size_t size) noexcept {
 
 Library::Library(Library &&other) noexcept
     : state_(std::exchange(other.state_, nullptr)) {}
+Library &Library::operator=(Library &&other) noexcept {
+  if (this != &other) {
+    if (state_) {
+      state_->detached = true;
+      ZLOGE("linker owner retained on move-overwrite: %s", state_->origin);
+    }
+    state_ = std::exchange(other.state_, nullptr);
+  }
+  return *this;
+}
 Library::~Library() {
   if (state_) {
     state_->detached = true;
@@ -644,8 +758,10 @@ Library::~Library() {
 }
 
 bool Library::open(int fd, const char *name, int directory, bool use_private,
-                   bool file_backed, bool force_system_load) noexcept {
-  if (state_ || !ready() || !name || strnlen(name, PATH_MAX) == PATH_MAX)
+                   bool file_backed, bool force_system_load,
+                   bool materialize_file_backed) noexcept {
+  if (state_ || fd < 0 || !ready() || !name ||
+      strnlen(name, PATH_MAX) == PATH_MAX)
     return false;
   state_ = new (std::nothrow) LibraryState();
   if (!state_)
@@ -656,6 +772,23 @@ bool Library::open(int fd, const char *name, int directory, bool use_private,
   state.next = libraries;
   libraries = &state;
   pthread_mutex_unlock(&directory_mutex);
+
+  int local_fd = -1;
+  struct LocalFdGuard {
+    int &fd;
+    explicit LocalFdGuard(int &value) : fd(value) {}
+    LocalFdGuard(const LocalFdGuard &) = delete;
+    LocalFdGuard &operator=(const LocalFdGuard &) = delete;
+    LocalFdGuard(LocalFdGuard &&) = delete;
+    LocalFdGuard &operator=(LocalFdGuard &&) = delete;
+    ~LocalFdGuard() {
+      if (fd >= 0)
+        ::close(fd);
+    }
+  } local_guard{local_fd};
+  const bool allow_materialize =
+      materialize_file_backed && native_window == NativeWindow::Unbound;
+
   yukilinker_c_open_options options{};
   options.size = sizeof(options);
   options.flags = RTLD_NOW | RTLD_LOCAL;
@@ -674,10 +807,17 @@ bool Library::open(int fd, const char *name, int directory, bool use_private,
         yukilinker_c_context_create(owner, nullptr, dependency, &state);
     if (!state.context)
       return false;
+    int priv_fd = fd;
+    if (file_backed && allow_materialize) {
+      local_fd = materialize_local_memfd(fd);
+      if (local_fd < 0)
+        return false;
+      priv_fd = local_fd;
+    }
     options.backend = YUKILINKER_C_BACKEND_PRIVATE;
     options.context = state.context;
     options.file_backed = file_backed;
-    state.handle = yukilinker_c_open_fd(owner, fd, &options, &error);
+    state.handle = yukilinker_c_open_fd(owner, priv_fd, &options, &error);
     plt_lifecycle::invalidate_fork_cache();
     if (state.handle.generation) {
       state.private_backend = true;
@@ -686,8 +826,9 @@ bool Library::open(int fd, const char *name, int directory, bool use_private,
           YUKILINKER_C_OK)
         return false;
       state.image = record.id;
-      ZLOGI("linker open: %s backend=PRIVATE generation=%llu", name,
-            static_cast<unsigned long long>(record.id.generation));
+      ZLOGI("linker open: %s backend=PRIVATE mode=direct generation=%llu fd=%s",
+            name, static_cast<unsigned long long>(record.id.generation),
+            priv_fd == fd ? "borrowed" : "local_memfd");
       return true;
     }
     log_error("private open", name, error);
@@ -700,6 +841,16 @@ bool Library::open(int fd, const char *name, int directory, bool use_private,
     ZLOGI("linker fallback: %s code=%u stage=%u", name, error.detail.code,
           error.detail.stage);
   }
+  int sys_fd = fd;
+  if (allow_materialize) {
+    if (local_fd < 0)
+      local_fd = materialize_local_memfd(fd);
+    else if (lseek(local_fd, 0, SEEK_SET) < 0)
+      return false;
+    if (local_fd < 0)
+      return false;
+    sys_fd = local_fd;
+  }
   options.backend = YUKILINKER_C_BACKEND_SYSTEM;
   options.context = nullptr;
   options.file_backed = 0;
@@ -707,8 +858,8 @@ bool Library::open(int fd, const char *name, int directory, bool use_private,
   if (!thread)
     return false;
   const int previous_force_fd = thread->force_fd;
-  thread->force_fd = force_system_load ? fd : -1;
-  state.handle = yukilinker_c_open_fd(owner, fd, &options, &error);
+  thread->force_fd = force_system_load ? sys_fd : -1;
+  state.handle = yukilinker_c_open_fd(owner, sys_fd, &options, &error);
   thread->force_fd = previous_force_fd;
   if (!state.handle.generation) {
     log_error("system open", name, error);
@@ -716,14 +867,151 @@ bool Library::open(int fd, const char *name, int directory, bool use_private,
                       error.detail.cleanup_incomplete;
     return false;
   }
-  ZLOGI("linker open: %s backend=SYSTEM", name);
+  ZLOGI("linker open: %s backend=SYSTEM mode=direct fd=%s", name,
+        sys_fd == fd ? "borrowed" : "local_memfd");
   return true;
 }
+
+PremapOutcome Library::premap(int fd, const char *name, int directory,
+                              bool file_backed, bool is_fixed_context,
+                              int lazy_module_id,
+                              int (*lazy_directory)(int)) noexcept {
+  if (state_ || fd < 0 || !ready() || !name ||
+      strnlen(name, PATH_MAX) == PATH_MAX)
+    return PremapOutcome::Failed;
+  if (file_backed && (!is_fixed_context || directory >= 0))
+    return PremapOutcome::DeferredToChild;
+  auto *thread = thread_error();
+  if (!thread)
+    return PremapOutcome::Failed;
+
+  state_ = new (std::nothrow) LibraryState();
+  if (!state_)
+    return PremapOutcome::Failed;
+  auto &state = *state_;
+  (void)snprintf(state.origin, sizeof(state.origin), "%s", name);
+  pthread_mutex_lock(&directory_mutex);
+  state.next = libraries;
+  libraries = &state;
+  if (directory >= 0)
+    state.directory = fcntl(directory, F_DUPFD_CLOEXEC, 0);
+  pthread_mutex_unlock(&directory_mutex);
+  if (directory >= 0 && state.directory < 0) {
+    forget_state(&state);
+    state_ = nullptr;
+    return PremapOutcome::Failed;
+  }
+
+  state.context =
+      yukilinker_c_context_create(owner, nullptr, dependency, &state);
+  if (!state.context) {
+    forget_state(&state);
+    state_ = nullptr;
+    return PremapOutcome::Failed;
+  }
+
+  yukilinker_c_open_options options{};
+  options.size = sizeof(options);
+  options.backend = YUKILINKER_C_BACKEND_PRIVATE;
+  options.flags = RTLD_NOW | RTLD_LOCAL;
+  options.file_backed = file_backed;
+  options.context = state.context;
+  options.origin = state.origin;
+  yukilinker_c_error error{};
+
+  const bool prev_resident_only = thread->premap_resident_only;
+  thread->premap_resident_only = true;
+  state.handle = yukilinker_c_premap_fd(owner, fd, &options, &error);
+  thread->premap_resident_only = prev_resident_only;
+  plt_lifecycle::invalidate_fork_cache();
+
+  // Never retain module directory fds in Zygote across fork.
+  pthread_mutex_lock(&directory_mutex);
+  if (state.directory >= 0)
+    ::close(std::exchange(state.directory, -1));
+  pthread_mutex_unlock(&directory_mutex);
+
+  if (state.handle.generation) {
+    yukilinker_c_image_record record{};
+    if (yukilinker_c_handle_image(owner, state.handle, &record) !=
+        YUKILINKER_C_OK) {
+      if (!close_state(&state))
+        state.uncertain = true;
+      else
+        state_ = nullptr;
+      return PremapOutcome::Failed;
+    }
+    state.private_backend = true;
+    state.premapped = true;
+    state.image = record.id;
+    state.lazy_module_id = lazy_module_id;
+    state.lazy_directory = lazy_directory;
+    ZLOGI("linker premap: %s backend=PRIVATE mode=preload generation=%llu "
+          "file_backed=%d",
+          name, static_cast<unsigned long long>(record.id.generation),
+          file_backed ? 1 : 0);
+    return PremapOutcome::Premapped;
+  }
+
+  // premap_fd never runs PRIVATE image code and ScopedPremapSystemGuard only
+  // allows RTLD_NOLOAD resident system libraries. Full rollback is confirmed by
+  // !cleanup_incomplete and context destruction.
+  if (!error.detail.cleanup_incomplete &&
+      yukilinker_c_context_destroy(owner, state.context)) {
+    state.context = nullptr;
+    forget_state(&state);
+    state_ = nullptr;
+    if (error.detail.code == YUKILINKER_C_UNSUPPORTED ||
+        error.detail.code == YUKILINKER_C_DEPENDENCY_MISSING ||
+        error.detail.code == YUKILINKER_C_SYMBOL_MISSING ||
+        error.detail.code == YUKILINKER_C_PERMISSION_DENIED ||
+        error.detail.code == YUKILINKER_C_NO_MEMORY) {
+      ZLOGI("linker premap deferred to child: %s code=%u stage=%u symbol=%s",
+            name, error.detail.code, error.detail.stage, error.detail.symbol);
+      return PremapOutcome::DeferredToChild;
+    }
+    log_error("premap", name, error);
+    return PremapOutcome::Failed;
+  }
+
+  log_error("premap uncertain", name, error);
+  state.uncertain = true;
+  return PremapOutcome::Failed;
+}
+
+bool Library::activate() noexcept {
+  if (!state_ || !state_->handle.generation || state_->closing ||
+      !state_->private_backend || !ready())
+    return false;
+  if (!state_->premapped)
+    return true;
+  yukilinker_c_error error{};
+  const uint32_t rc = yukilinker_c_activate(owner, state_->handle, &error);
+  plt_lifecycle::invalidate_fork_cache();
+  state_->premapped = false;
+  if (rc == YUKILINKER_C_OK) {
+    ZLOGI("linker activate: %s backend=PRIVATE mode=preload generation=%llu",
+          state_->origin,
+          static_cast<unsigned long long>(state_->image.generation));
+    return true;
+  }
+  log_error("activate", state_->origin, error);
+  state_->uncertain = error.execution != YUKILINKER_C_EXECUTION_NOT_STARTED ||
+                      error.detail.execution_started ||
+                      error.detail.cleanup_incomplete;
+  return false;
+}
+
 bool Library::loaded() const noexcept {
-  return state_ && state_->handle.generation && !state_->closing;
+  return state_ && state_->handle.generation && !state_->closing &&
+         !state_->premapped;
 }
 bool Library::is_private() const noexcept {
   return state_ && state_->private_backend;
+}
+bool Library::is_premapped() const noexcept {
+  return state_ && state_->handle.generation && !state_->closing &&
+         state_->premapped;
 }
 const char *Library::origin() const noexcept {
   return state_ ? state_->origin : "";
@@ -774,7 +1062,8 @@ std::vector<std::shared_ptr<PrivateImage>> private_images() {
   for (size_t i = 0; i < count; ++i) {
     yukilinker_c_image_record record{};
     if (yukilinker_c_snapshot_image(owner, snapshot->snapshot, i, &record) !=
-        YUKILINKER_C_OK)
+            YUKILINKER_C_OK ||
+        record.phase != YUKILINKER_C_IMAGE_READY)
       continue;
     if (auto image = pin_image(record))
       images.push_back(std::move(image));

@@ -7,6 +7,7 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <sched.h>
+#include <sys/wait.h>
 
 namespace {
 unsigned patch_number;
@@ -265,7 +266,409 @@ int exercise_adapter(const char *directory) {
       "PASS app/server pre-specialize revokes dependency access and ownership");
   return 0;
 }
+int make_sealed_ro_fixture(const char *path) {
+  const int src = open(path, O_RDONLY | O_CLOEXEC);
+  assert(src >= 0);
+  struct stat st{};
+  assert(fstat(src, &st) == 0 && st.st_size > 0);
+  const int mfd = static_cast<int>(
+      syscall(__NR_memfd_create, "yz-test", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+  assert(mfd >= 0 && ftruncate(mfd, st.st_size) == 0);
+  std::vector<uint8_t> bytes(static_cast<size_t>(st.st_size));
+  assert(read_all(src, bytes.data(), bytes.size()));
+  close(src);
+  assert(write(mfd, bytes.data(), bytes.size()) ==
+         static_cast<ssize_t>(bytes.size()));
+  assert(lseek(mfd, 0, SEEK_SET) == 0);
+  constexpr int kSeals =
+      F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL;
+  assert(fcntl(mfd, F_ADD_SEALS, kSeals) == 0);
+  char proc_path[64]{};
+  snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", mfd);
+  const int ro_fd = open(proc_path, O_RDONLY | O_CLOEXEC);
+  assert(ro_fd >= 0);
+  close(mfd);
+  return ro_fd;
+}
+
+uint64_t mapped_inode_at(const void *address) {
+  const uintptr_t target = reinterpret_cast<uintptr_t>(address) & ~uintptr_t{1};
+  FILE *maps = fopen("/proc/self/maps", "re");
+  assert(maps != nullptr);
+  char line[4096];
+  uint64_t found = 0;
+  while (fgets(line, sizeof(line), maps)) {
+    unsigned long long begin = 0, end = 0, inode = 0;
+    if (sscanf(line, "%llx-%llx %*4s %*x %*x:%*x %llu", &begin, &end, &inode) ==
+            3 &&
+        target >= static_cast<uintptr_t>(begin) &&
+        target < static_cast<uintptr_t>(end)) {
+      found = static_cast<uint64_t>(inode);
+      break;
+    }
+  }
+  fclose(maps);
+  return found;
+}
+
+bool send_mock_fds(int sock, const int *fds, size_t count) {
+  size_t offset = 0;
+  while (offset < count) {
+    const size_t chunk =
+        std::min<size_t>(count - offset, zygiskd::kBatchChunkMaxFds);
+    msghdr msg{};
+    char dummy = '!';
+    iovec io{&dummy, 1};
+    msg.msg_iov = &io;
+    msg.msg_iovlen = 1;
+    char cbuf[CMSG_SPACE(sizeof(int) * zygiskd::kBatchChunkMaxFds)]{};
+    const size_t payload = sizeof(int) * chunk;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = CMSG_SPACE(payload);
+    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(payload);
+    memcpy(CMSG_DATA(cmsg), fds + offset, payload);
+    ssize_t r;
+    do {
+      r = sendmsg(sock, &msg, MSG_NOSIGNAL);
+    } while (r < 0 && errno == EINTR);
+    if (r != 1)
+      return false;
+    offset += chunk;
+  }
+  return true;
+}
+
+int bind_mock_endpoint_listener() {
+  const int listener = yukizygisk::endpoint::listen();
+  assert(listener >= 0);
+  yz_endpoint_state state{};
+  state.version = YZ_ENDPOINT_VERSION;
+  state.size = sizeof(state);
+  state.abi = yukizygisk::endpoint::kAbi;
+  state.available = 1;
+  state.pid = static_cast<uint32_t>(getpid());
+  state.generation = 1;
+  state.start_boottime = 1;
+  state.name_length = sizeof(state.name);
+  sockaddr_un addr{};
+  socklen_t addr_len = sizeof(addr);
+  assert(getsockname(listener, reinterpret_cast<sockaddr *>(&addr),
+                     &addr_len) == 0);
+  memcpy(state.name, addr.sun_path + 1, sizeof(state.name));
+  const size_t page = static_cast<size_t>(getpagesize());
+  const int ep_rw =
+      static_cast<int>(syscall(__NR_memfd_create, "ep", MFD_CLOEXEC));
+  assert(ep_rw >= 0 && ftruncate(ep_rw, static_cast<off_t>(page)) == 0);
+  assert(pwrite(ep_rw, &state, sizeof(state), 0) == sizeof(state));
+  char proc_ep[64]{};
+  snprintf(proc_ep, sizeof(proc_ep), "/proc/self/fd/%d", ep_rw);
+  const int ep_ro = open(proc_ep, O_RDONLY | O_CLOEXEC);
+  assert(ep_ro >= 0);
+  close(ep_rw);
+
+  const int pkt =
+      static_cast<int>(syscall(__NR_memfd_create, "pkt", MFD_CLOEXEC));
+  assert(pkt >= 0);
+  yz_bootstrap_packet_header hdr{};
+  hdr.magic = YZ_BOOTSTRAP_PACKET_MAGIC;
+  hdr.version = YZ_BOOTSTRAP_PACKET_VERSION;
+  hdr.header_size = sizeof(hdr);
+  hdr.entry_size = sizeof(yz_early_native_packet_entry);
+  hdr.endpoint_fd = ep_ro;
+  assert(write(pkt, &hdr, sizeof(hdr)) == sizeof(hdr));
+  assert(yukizygisk::endpoint::initialize(pkt, true));
+  close(pkt);
+  return listener;
+}
+
+void exercise_premap_and_batch(const char *directory) {
+  char priv_path[4096]{};
+  char ifunc_path[4096]{};
+  snprintf(priv_path, sizeof(priv_path), "%s/libintegration_private.so",
+           directory);
+  snprintf(ifunc_path, sizeof(ifunc_path), "%s/libintegration_private_ifunc.so",
+           directory);
+  const int ro_priv = make_sealed_ro_fixture(priv_path);
+  const int ro_ifunc = make_sealed_ro_fixture(ifunc_path);
+  const int dep_dir = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  assert(ro_priv >= 0 && ro_ifunc >= 0 && dep_dir >= 0);
+
+  const auto saved_ctors = control->module_constructors;
+  const auto saved_dtors = control->module_finalizers;
+  const auto saved_entries = control->ordinary_entries;
+  const auto saved_ifunc = control->native_ifunc;
+  const auto saved_s_pre = control->server_pre;
+  const auto saved_s_post = control->server_post;
+  control->reject_registration = 0;
+
+  struct MockServerStats {
+    unsigned acquire_calls = 0;
+    uint64_t last_mask = 0;
+    uint8_t last_include_mask = 0;
+    unsigned decision_calls = 0;
+    unsigned finish_reports = 0;
+    uint8_t finish_restore_policy = 0;
+  } stats{};
+
+  const auto serve_one = [&](int listener) -> bool {
+    const int client = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    if (client < 0)
+      return false;
+    uint8_t op = 0;
+    if (!read_all(client, &op, 1)) {
+      close(client);
+      return false;
+    }
+    if (op == static_cast<uint8_t>(ZdRequest::AcquireModuleBatch)) {
+      zygiskd::AcquireModuleBatchRequest req{};
+      assert(read_all(client, &req, sizeof(req)));
+      ++stats.acquire_calls;
+      stats.last_mask = req.requested_mask;
+      stats.last_include_mask = req.include_mask_only;
+
+      zygiskd::ModuleBatchHeader hdr{};
+      const yz_config cfg = yukizygisk::config::defaults;
+      memcpy(hdr.config_bytes, &cfg, sizeof(cfg));
+      hdr.catalog_cookie = 0x13579bdf00000007ULL;
+      hdr.total_modules = 2;
+      hdr.policy_armed = 1;
+
+      zygiskd::ModuleBatchEntry entries[2]{};
+      entries[0].id = 0;
+      snprintf(entries[0].module_id, sizeof(entries[0].module_id),
+               "mod_premap");
+      entries[1].id = 1;
+      snprintf(entries[1].module_id, sizeof(entries[1].module_id), "mod_ifunc");
+
+      std::vector<int> fds;
+      for (uint32_t i = 0; i < 2; ++i) {
+        if (req.include_mask_only != 0 &&
+            ((req.requested_mask >> i) & 1ULL) == 0)
+          continue;
+        entries[i].flags =
+            zygiskd::kModuleBatchHasImageFd | zygiskd::kModuleBatchHasDepDirFd;
+        fds.push_back(i == 0 ? ro_priv : ro_ifunc);
+        fds.push_back(dep_dir);
+      }
+      assert(write_all(client, &hdr, sizeof(hdr)));
+      assert(write_all(client, entries, sizeof(entries)));
+      if (!fds.empty())
+        assert(send_mock_fds(client, fds.data(), fds.size()));
+    } else if (op == static_cast<uint8_t>(ZdRequest::QueryChildDecision)) {
+      zygiskd::QueryChildDecisionRequest req{};
+      assert(read_all(client, &req, sizeof(req)));
+      ++stats.decision_calls;
+      zygiskd::QueryChildDecisionResponse resp{};
+      const yz_config cfg = yukizygisk::config::defaults;
+      memcpy(resp.config_bytes, &cfg, sizeof(cfg));
+      resp.catalog_cookie = 0x13579bdf00000007ULL;
+      resp.total_modules = 2;
+      assert(write_all(client, &resp, sizeof(resp)));
+    } else if (op == static_cast<uint8_t>(ZdRequest::FinishModuleBatch)) {
+      zygiskd::FinishModuleBatchRequest req{};
+      assert(read_all(client, &req, sizeof(req)));
+      std::vector<zygiskd::ZygoteModuleOutcome> out(req.report_count);
+      if (req.report_count > 0)
+        assert(read_all(client, out.data(),
+                        out.size() * sizeof(zygiskd::ZygoteModuleOutcome)));
+      stats.finish_reports += req.report_count;
+      stats.finish_restore_policy = req.restore_policy;
+      const uint8_t ack = zygiskd::kFinishBatchAckHandled |
+                          zygiskd::kFinishBatchAckPolicyRestored |
+                          zygiskd::kFinishBatchAckReportsAccepted;
+      assert(write_all(client, &ack, 1));
+    }
+    close(client);
+    return true;
+  };
+
+  const int parent_listener = bind_mock_endpoint_listener();
+  pthread_t parent_server;
+  struct ServerArg {
+    int listener;
+    const decltype(serve_one) *fn;
+    unsigned requests;
+  } parent_arg{parent_listener, &serve_one, 1};
+  assert(pthread_create(
+             &parent_server, nullptr,
+             [](void *opaque) -> void * {
+               auto &arg = *static_cast<ServerArg *>(opaque);
+               for (unsigned i = 0; i < arg.requests; ++i)
+                 assert((*arg.fn)(arg.listener));
+               return nullptr;
+             },
+             &parent_arg) == 0);
+
+  g_yz_config = yukizygisk::config::defaults;
+  g_monitor_zygote_pid = static_cast<uint32_t>(getpid());
+  g_monitor_zygote_generation = 3;
+  premap_zygote_modules();
+  assert(pthread_join(parent_server, nullptr) == 0);
+  close(parent_listener);
+  yukizygisk::endpoint::release();
+
+  assert(stats.acquire_calls == 1);
+  assert(g_premap_initialized && g_premap_slots.size() == 2);
+  assert(g_premap_slots[0].kind == PremapSlotKind::Premapped &&
+         g_premap_slots[0].library.is_premapped());
+  assert(g_premap_slots[1].kind == PremapSlotKind::DeferredToChild &&
+         !g_premap_slots[1].library.retained());
+  assert(control->module_constructors == saved_ctors &&
+         control->module_finalizers == saved_dtors &&
+         control->native_ifunc == saved_ifunc &&
+         control->ordinary_entries == saved_entries);
+
+  // Role B child: discard premapped modules with zero constructor/destructor
+  // runs.
+  const pid_t discard_child = fork_fixture();
+  assert(discard_child >= 0);
+  if (discard_child == 0) {
+    zygisk_discard_preloaded_modules();
+    if (!g_premap_slots.empty() || g_premap_initialized ||
+        !yukizygisk::linker::private_images().empty() ||
+        control->module_constructors != saved_ctors ||
+        control->module_finalizers != saved_dtors)
+      _exit(21);
+    _exit(0);
+  }
+  int status = 0;
+  assert(waitpid(discard_child, &status, 0) == discard_child &&
+         WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  // Role A child: QueryChildDecision + in-place activate + incremental batch
+  // for IFUNC.
+  const pid_t activate_child = fork_fixture();
+  assert(activate_child >= 0);
+  if (activate_child == 0) {
+    const int child_listener = bind_mock_endpoint_listener();
+    pthread_t child_server;
+    ServerArg child_arg{child_listener, &serve_one, 3};
+    if (pthread_create(
+            &child_server, nullptr,
+            [](void *opaque) -> void * {
+              auto &arg = *static_cast<ServerArg *>(opaque);
+              for (unsigned i = 0; i < arg.requests; ++i)
+                assert((*arg.fn)(arg.listener));
+              return nullptr;
+            },
+            &child_arg) != 0)
+      _exit(22);
+
+    if (zygisk_inject_decision(10123) != 0)
+      _exit(23);
+    zygisk_load_modules(nullptr);
+    run_pre(false);
+    assert(pthread_join(child_server, nullptr) == 0);
+    close(child_listener);
+    yukizygisk::endpoint::release();
+
+    if (g_modules.size() != 2 || stats.decision_calls != 1 ||
+        stats.last_include_mask != 1 || stats.last_mask != 2ULL ||
+        stats.finish_reports != 2 || stats.finish_restore_policy != 1 ||
+        g_module_policy_armed)
+      _exit(24);
+    if (control->module_constructors != saved_ctors + 2 ||
+        control->ordinary_entries != saved_entries + 2 ||
+        control->native_ifunc != 1)
+      _exit(25);
+    jint uid = 1000, gid = 1000, flags = 0;
+    jlong permitted = 0, effective = 0;
+    jintArray gids = nullptr;
+    zygisk::ServerSpecializeArgs srv{uid,   gid,       gids,
+                                     flags, permitted, effective};
+    zygisk_run_server_post(nullptr, &srv);
+    if (!zygisk_app_core_unload_safe() ||
+        control->module_finalizers != saved_dtors + 2)
+      _exit(26);
+    _exit(0);
+  }
+  assert(waitpid(activate_child, &status, 0) == activate_child &&
+         WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  // Verify native ZN and fixed-context paths map the incoming fd directly
+  // without memfd_create, while Zygote non-fixed file-backed/SYSTEM paths
+  // materialize an isolated local memfd inode.
+  const pid_t materialize_child = fork_fixture();
+  assert(materialize_child >= 0);
+  if (materialize_child == 0) {
+    zygisk_discard_preloaded_modules();
+    char emutls_path[4096];
+    snprintf(emutls_path, sizeof(emutls_path), "%s/libintegration_emutls.so",
+             directory);
+    const int ro_emutls = make_sealed_ro_fixture(emutls_path);
+    struct stat emutls_st{};
+    struct stat priv_st{};
+    if (fstat(ro_emutls, &emutls_st) != 0 || emutls_st.st_ino == 0 ||
+        fstat(ro_priv, &priv_st) != 0 || priv_st.st_ino == 0)
+      _exit(30);
+
+    yukizygisk::linker::Library native_sys;
+    if (!native_sys.open(ro_emutls, emutls_path, -1, false, true, false))
+      _exit(31);
+    void *sym1 = native_sys.symbol("module_pid");
+    if (!sym1 || native_sys.is_private() ||
+        mapped_inode_at(sym1) != static_cast<uint64_t>(emutls_st.st_ino) ||
+        !native_sys.close())
+      _exit(32);
+
+    yukizygisk::linker::Library zygote_sys;
+    if (!zygote_sys.open(ro_emutls, emutls_path, -1, true, false, true, true))
+      _exit(33);
+    void *sym2 = zygote_sys.symbol("module_pid");
+    const uint64_t remat_sys_ino = sym2 ? mapped_inode_at(sym2) : 0;
+    if (!sym2 || zygote_sys.is_private() || remat_sys_ino == 0 ||
+        remat_sys_ino == static_cast<uint64_t>(emutls_st.st_ino) ||
+        !zygote_sys.close())
+      _exit(34);
+
+    yukizygisk::linker::Library fixed_priv;
+    if (!fixed_priv.open(ro_priv, priv_path, dep_dir, true, true, true, false))
+      _exit(35);
+    void *sym3 = fixed_priv.symbol("module_pid");
+    if (!sym3 || !fixed_priv.is_private() ||
+        mapped_inode_at(sym3) != static_cast<uint64_t>(priv_st.st_ino) ||
+        !fixed_priv.close())
+      _exit(36);
+
+    yukizygisk::linker::Library zygote_priv;
+    if (!zygote_priv.open(ro_priv, priv_path, dep_dir, true, true, true, true))
+      _exit(37);
+    void *sym4 = zygote_priv.symbol("module_pid");
+    const uint64_t remat_priv_ino = sym4 ? mapped_inode_at(sym4) : 0;
+    if (!sym4 || !zygote_priv.is_private() || remat_priv_ino == 0 ||
+        remat_priv_ino == static_cast<uint64_t>(priv_st.st_ino) ||
+        !zygote_priv.close())
+      _exit(38);
+
+    close(ro_emutls);
+    _exit(0);
+  }
+  assert(waitpid(materialize_child, &status, 0) == materialize_child &&
+         WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  zygisk_discard_preloaded_modules();
+  assert(g_premap_slots.empty() && !g_premap_initialized);
+  g_monitor_zygote_generation = 0;
+  g_monitor_zygote_pid = 0;
+  g_child_decision = {};
+  control->module_constructors = saved_ctors;
+  control->module_finalizers = saved_dtors;
+  control->ordinary_entries = saved_entries;
+  control->native_ifunc = saved_ifunc;
+  control->server_pre = saved_s_pre;
+  control->server_post = saved_s_post;
+  close(dep_dir);
+  close(ro_ifunc);
+  close(ro_priv);
+  puts("PASS zygote stage-1 pure premap, IFUNC deferral, incremental batch IPC "
+       "and zero-destructor child discard");
+}
+
 int exercise_ordinary(const char *directory) {
+  exercise_premap_and_batch(directory);
   char path[4096];
   snprintf(path, sizeof(path), "%s/libintegration_private.so", directory);
   const int dependencies = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);

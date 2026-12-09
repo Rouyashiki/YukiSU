@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -42,6 +43,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <utility>
 #include <vector>
 
 using zygisk::Option;
@@ -558,6 +560,8 @@ bool read_all(int fd, void *buf, size_t n) {
   auto *p = static_cast<uint8_t *>(buf);
   while (n > 0) {
     ssize_t r = read(fd, p, n);
+    if (r < 0 && errno == EINTR)
+      continue;
     if (r <= 0)
       return false;
     p += r;
@@ -569,7 +573,11 @@ bool read_all(int fd, void *buf, size_t n) {
 bool write_all(int fd, const void *buf, size_t n) {
   const auto *p = static_cast<const uint8_t *>(buf);
   while (n > 0) {
-    ssize_t w = write(fd, p, n);
+    ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+    if (w < 0 && errno == ENOTSOCK)
+      w = write(fd, p, n);
+    if (w < 0 && errno == EINTR)
+      continue;
     if (w <= 0)
       return false;
     p += w;
@@ -587,10 +595,15 @@ int recv_fd(int sock) {
   msg.msg_iovlen = 1;
   msg.msg_control = cbuf;
   msg.msg_controllen = sizeof(cbuf);
-  if (recvmsg(sock, &msg, 0) <= 0)
+  ssize_t r;
+  do {
+    r = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+  } while (r < 0 && errno == EINTR);
+  if (r <= 0 || (msg.msg_flags & MSG_CTRUNC) != 0)
     return -1;
   for (cmsghdr *c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c))
-    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+        c->cmsg_len >= CMSG_LEN(sizeof(int))) {
       int fd = -1;
       memcpy(&fd, CMSG_DATA(c), sizeof(fd));
       return fd;
@@ -598,7 +611,82 @@ int recv_fd(int sock) {
   return -1;
 }
 
-int connect_zygiskd() { return yukizygisk::endpoint::connect(); }
+bool recv_fds(int sock, int *out_fds, size_t expected) {
+  for (size_t i = 0; i < expected; ++i)
+    out_fds[i] = -1;
+  size_t offset = 0;
+  const auto fail_close = [&]() {
+    for (size_t i = 0; i < expected; ++i) {
+      if (out_fds[i] >= 0) {
+        close(out_fds[i]);
+        out_fds[i] = -1;
+      }
+    }
+    return false;
+  };
+  while (offset < expected) {
+    const size_t want =
+        std::min<size_t>(expected - offset, zygiskd::kBatchChunkMaxFds);
+    char data = 0;
+    char cbuf[CMSG_SPACE(sizeof(int) * zygiskd::kBatchChunkMaxFds)]{};
+    iovec io{&data, 1};
+    msghdr msg{};
+    msg.msg_iov = &io;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    ssize_t r;
+    do {
+      r = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+    } while (r < 0 && errno == EINTR);
+    if (r != 1)
+      return fail_close();
+
+    size_t got = 0;
+    bool bad = (msg.msg_flags & MSG_CTRUNC) != 0;
+    for (cmsghdr *c = CMSG_FIRSTHDR(&msg); c != nullptr;
+         c = CMSG_NXTHDR(&msg, c)) {
+      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+          c->cmsg_len < CMSG_LEN(0))
+        continue;
+      const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+      const auto *payload =
+          reinterpret_cast<const unsigned char *>(CMSG_DATA(c));
+      for (size_t j = 0; j < count; ++j) {
+        int fd = -1;
+        memcpy(&fd, payload + (j * sizeof(int)), sizeof(int));
+        if (fd < 0) {
+          bad = true;
+          continue;
+        }
+        if (!bad && got < want)
+          out_fds[offset + got] = fd;
+        else
+          close(fd);
+        ++got;
+      }
+    }
+    if (bad || got != want)
+      return fail_close();
+    offset += want;
+  }
+  return true;
+}
+
+int connect_zygiskd() {
+  const int fd = yukizygisk::endpoint::connect();
+  if (fd < 0)
+    return -1;
+  timeval timeout{5, 0};
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+    const int err = errno;
+    close(fd);
+    errno = err;
+    return -1;
+  }
+  return fd;
+}
 
 /* One-shot fd request to zygiskd. */
 int zd_request_fd(ZdRequest req, uint32_t arg) {
@@ -624,7 +712,7 @@ int zd_connect_companion(int id) {
   return zd_request_fd(ZdRequest::ConnectCompanion, static_cast<uint32_t>(id));
 }
 
-bool zd_get_flags(int uid, uint32_t *flags) {
+bool zd_get_flags_legacy(int uid, uint32_t *flags) {
   int sock = connect_zygiskd();
   if (sock < 0)
     return false;
@@ -640,64 +728,62 @@ bool zd_get_flags(int uid, uint32_t *flags) {
 using module_entry_fn = void (*)(api_table *, JNIEnv *);
 constexpr char kSystemModuleName[] = "libzygiskmodule.so";
 
-/* Fixed-policy images must retain their private inode label. */
-int prepare_module_image(int src_fd) {
+constexpr const char *abi_so_name() noexcept {
+#if defined(__aarch64__)
+  return "arm64-v8a";
+#elif defined(__arm__)
+  return "armeabi-v7a";
+#elif defined(__x86_64__)
+  return "x86_64";
+#elif defined(__i386__)
+  return "x86";
+#elif defined(__riscv) && __riscv_xlen == 64
+  return "riscv64";
+#else
+  return sizeof(void *) == 8 ? "arm64-v8a" : "armeabi-v7a";
+#endif
+}
+
+bool verify_sealed_ro_image(int src_fd, bool *is_fixed_context) {
+  if (is_fixed_context != nullptr)
+    *is_fixed_context = false;
   struct stat st{};
-  if (fstat(src_fd, &st) != 0 || st.st_size <= 0)
-    return -1;
+  if (src_fd < 0 || fstat(src_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_size <= 0)
+    return false;
+  const int flags = fcntl(src_fd, F_GETFL);
+  const int seals = fcntl(src_fd, F_GET_SEALS);
+  if (flags < 0 || seals < 0)
+    return false;
+  constexpr int kRequiredSeals =
+      F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL;
+  if ((flags & O_ACCMODE) != O_RDONLY ||
+      (seals & kRequiredSeals) != kRequiredSeals) {
+    errno = EPERM;
+    return false;
+  }
   const ssize_t length =
       TEMP_FAILURE_RETRY(fgetxattr(src_fd, "security.selinux", nullptr, 0));
-  if (length < 0 && errno != EOPNOTSUPP && errno != ENODATA)
-    return -1;
+  if (length < 0)
+    return errno == EOPNOTSUPP || errno == ENODATA;
   constexpr ssize_t label_length = sizeof(YZ_FIXED_FILE_CONTEXT) - 1;
   if (length == label_length || length == label_length + 1) {
     char context[sizeof(YZ_FIXED_FILE_CONTEXT)]{};
     const ssize_t actual = TEMP_FAILURE_RETRY(
         fgetxattr(src_fd, "security.selinux", context, sizeof(context)));
     if (actual < 0)
-      return -1;
+      return false;
     if (actual != length) {
       errno = EAGAIN;
-      return -1;
+      return false;
     }
     if ((length == label_length || context[label_length] == '\0') &&
-        memcmp(context, YZ_FIXED_FILE_CONTEXT, label_length) == 0) {
-      const int flags = fcntl(src_fd, F_GETFL);
-      const int seals = fcntl(src_fd, F_GET_SEALS);
-      if (flags < 0 || seals < 0)
-        return -1;
-      constexpr int required =
-          F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL;
-      if ((flags & O_ACCMODE) != O_RDONLY || (seals & required) != required) {
-        errno = EPERM;
-        return -1;
-      }
-      return fcntl(src_fd, F_DUPFD_CLOEXEC, 0);
+        memcmp(context, YZ_FIXED_FILE_CONTEXT, label_length) == 0 &&
+        is_fixed_context != nullptr) {
+      *is_fixed_context = true;
     }
   }
-  size_t sz = static_cast<size_t>(st.st_size);
-  void *src = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, src_fd, 0);
-  if (src == MAP_FAILED)
-    return -1;
-  int mfd = static_cast<int>(syscall(__NR_memfd_create, "", MFD_CLOEXEC));
-  bool ok = mfd >= 0 && ftruncate(mfd, static_cast<off_t>(sz)) == 0;
-  if (ok) {
-    void *dst = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
-    if (dst != MAP_FAILED) {
-      memcpy(dst, src, sz);
-      munmap(dst, sz);
-    } else {
-      ok = false;
-    }
-  }
-  munmap(src, sz);
-  if (!ok) {
-    if (mfd >= 0)
-      close(mfd);
-    return -1;
-  }
-  lseek(mfd, 0, SEEK_SET);
-  return mfd;
+  return true;
 }
 
 /* Runtime config from zygiskd. */
@@ -793,10 +879,13 @@ void zd_restore_load_policy() {
     return;
   uint8_t req = static_cast<uint8_t>(ZdRequest::RestoreLoadPolicy);
   uint8_t ack = 0;
-  if (write(s, &req, 1) == 1 && read_all(s, &ack, sizeof(ack)))
+  if (write_all(s, &req, 1) && read_all(s, &ack, sizeof(ack))) {
     LOGI("zygote load policy restore: ok=%u", ack ? 1U : 0U);
-  else
+    if (ack != 0)
+      g_module_policy_armed = false;
+  } else {
     LOGE("zygote load policy restore request failed");
+  }
   close(s);
 }
 
@@ -804,7 +893,6 @@ void zd_restore_module_load_policy() {
   if (!g_module_policy_armed)
     return;
   zd_restore_load_policy();
-  g_module_policy_armed = false;
 }
 
 bool arm_module_load_policy(int id) {
@@ -820,6 +908,497 @@ bool arm_module_load_policy(int id) {
   return true;
 }
 
+struct AcquiredModuleItem {
+  zygiskd::ModuleBatchEntry entry{};
+  int image_fd = -1;
+  int dep_dir_fd = -1;
+
+  AcquiredModuleItem() = default;
+  AcquiredModuleItem(const AcquiredModuleItem &) = delete;
+  AcquiredModuleItem &operator=(const AcquiredModuleItem &) = delete;
+  AcquiredModuleItem(AcquiredModuleItem &&other) noexcept
+      : entry(other.entry), image_fd(std::exchange(other.image_fd, -1)),
+        dep_dir_fd(std::exchange(other.dep_dir_fd, -1)) {}
+  AcquiredModuleItem &operator=(AcquiredModuleItem &&other) noexcept {
+    if (this != &other) {
+      close_fds();
+      entry = other.entry;
+      image_fd = std::exchange(other.image_fd, -1);
+      dep_dir_fd = std::exchange(other.dep_dir_fd, -1);
+    }
+    return *this;
+  }
+  ~AcquiredModuleItem() { close_fds(); }
+
+  void close_fds() noexcept {
+    if (image_fd >= 0)
+      close(std::exchange(image_fd, -1));
+    if (dep_dir_fd >= 0)
+      close(std::exchange(dep_dir_fd, -1));
+  }
+};
+
+struct AcquiredModuleBatch {
+  zygiskd::ModuleBatchHeader header{};
+  std::vector<AcquiredModuleItem> items;
+};
+
+bool zd_acquire_module_batch(bool premap_only, bool include_mask_only,
+                             uint64_t requested_mask, AcquiredModuleBatch *out,
+                             bool *out_connected = nullptr) {
+  if (out_connected != nullptr)
+    *out_connected = false;
+  if (out == nullptr)
+    return false;
+  out->header = {};
+  out->items.clear();
+
+  const int sock = connect_zygiskd();
+  if (sock < 0)
+    return false;
+  if (out_connected != nullptr)
+    *out_connected = true;
+  const uint8_t op = static_cast<uint8_t>(ZdRequest::AcquireModuleBatch);
+  zygiskd::AcquireModuleBatchRequest req{};
+  req.requested_mask = requested_mask;
+  req.premap_only = premap_only ? 1 : 0;
+  req.include_mask_only = include_mask_only ? 1 : 0;
+  if (!write_all(sock, &op, sizeof(op)) ||
+      !write_all(sock, &req, sizeof(req)) ||
+      !read_all(sock, &out->header, sizeof(out->header))) {
+    close(sock);
+    return false;
+  }
+  constexpr uint32_t kMaxModules = 1024;
+  if (out->header.total_modules > kMaxModules) {
+    close(sock);
+    return false;
+  }
+  const uint32_t count = out->header.total_modules;
+  std::vector<zygiskd::ModuleBatchEntry> entries(count);
+  if (count > 0 &&
+      !read_all(sock, entries.data(),
+                entries.size() * sizeof(zygiskd::ModuleBatchEntry))) {
+    close(sock);
+    return false;
+  }
+
+  size_t expected_fds = 0;
+  for (const auto &entry : entries) {
+    if (entry.flags & zygiskd::kModuleBatchHasImageFd)
+      ++expected_fds;
+    if (entry.flags & zygiskd::kModuleBatchHasDepDirFd)
+      ++expected_fds;
+  }
+  std::vector<int> fds(expected_fds, -1);
+  if (expected_fds > 0 && !recv_fds(sock, fds.data(), expected_fds)) {
+    close(sock);
+    return false;
+  }
+  close(sock);
+
+  out->items.resize(count);
+  size_t fd_cursor = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    auto &item = out->items[i];
+    item.entry = entries[i];
+    item.entry.module_id[sizeof(item.entry.module_id) - 1] = '\0';
+    if (entries[i].flags & zygiskd::kModuleBatchHasImageFd)
+      item.image_fd = fds[fd_cursor++];
+    if (entries[i].flags & zygiskd::kModuleBatchHasDepDirFd)
+      item.dep_dir_fd = fds[fd_cursor++];
+  }
+  return true;
+}
+
+uint8_t zd_finish_module_batch(
+    const std::vector<zygiskd::ZygoteModuleOutcome> &outcomes,
+    bool restore_policy, bool *out_connected = nullptr) {
+  if (out_connected != nullptr)
+    *out_connected = false;
+  const bool need_report =
+      g_monitor_zygote_generation != 0 && !outcomes.empty();
+  if (!need_report && !restore_policy)
+    return zygiskd::kFinishBatchAckHandled |
+           zygiskd::kFinishBatchAckPolicyRestored |
+           zygiskd::kFinishBatchAckReportsAccepted;
+  const int sock = connect_zygiskd();
+  if (sock < 0)
+    return 0;
+  if (out_connected != nullptr)
+    *out_connected = true;
+  const uint8_t op = static_cast<uint8_t>(ZdRequest::FinishModuleBatch);
+  zygiskd::FinishModuleBatchRequest req{};
+  req.zygote_pid = need_report ? g_monitor_zygote_pid : 0;
+  req.generation = need_report ? g_monitor_zygote_generation : 0;
+  req.report_count = need_report ? static_cast<uint32_t>(outcomes.size()) : 0;
+  req.restore_policy = restore_policy ? 1 : 0;
+  uint8_t ack = 0;
+  bool ok =
+      write_all(sock, &op, sizeof(op)) && write_all(sock, &req, sizeof(req));
+  if (ok && req.report_count > 0)
+    ok = write_all(sock, outcomes.data(),
+                   outcomes.size() * sizeof(zygiskd::ZygoteModuleOutcome));
+  if (ok)
+    ok = read_all(sock, &ack, sizeof(ack));
+  close(sock);
+  return ok ? ack : 0;
+}
+
+struct ChildDecisionSnapshot {
+  pid_t pid = 0;
+  int uid = -1;
+  bool valid = false;
+  uint32_t process_flags = 0;
+  uint64_t catalog_cookie = 0;
+  uint32_t total_modules = 0;
+  uint64_t suspended_mask_low64 = 0;
+};
+
+ChildDecisionSnapshot g_child_decision;
+std::vector<zygiskd::ZygoteModuleOutcome> g_pending_module_outcomes;
+
+bool zd_get_flags(int uid, uint32_t *out_flags) {
+  static_assert(sizeof(yz_config) ==
+                sizeof(zygiskd::QueryChildDecisionResponse::config_bytes));
+  const int sock = connect_zygiskd();
+  if (sock < 0) {
+    g_child_decision = {};
+    g_child_decision.pid = getpid();
+    g_child_decision.uid = uid;
+    if (out_flags != nullptr)
+      *out_flags = 0;
+    return false;
+  }
+  const uint8_t op = static_cast<uint8_t>(ZdRequest::QueryChildDecision);
+  zygiskd::QueryChildDecisionRequest req{static_cast<uint32_t>(uid)};
+  zygiskd::QueryChildDecisionResponse resp{};
+  const bool decision_ok = write_all(sock, &op, sizeof(op)) &&
+                           write_all(sock, &req, sizeof(req)) &&
+                           read_all(sock, &resp, sizeof(resp));
+  close(sock);
+  if (decision_ok) {
+    memcpy(&g_yz_config, resp.config_bytes, sizeof(g_yz_config));
+    g_child_decision.pid = getpid();
+    g_child_decision.uid = uid;
+    g_child_decision.valid = true;
+    g_child_decision.process_flags = resp.process_flags;
+    g_child_decision.catalog_cookie = resp.catalog_cookie;
+    g_child_decision.total_modules = resp.total_modules;
+    g_child_decision.suspended_mask_low64 = resp.suspended_mask_low64;
+    if (out_flags != nullptr)
+      *out_flags = resp.process_flags;
+    return true;
+  }
+  zd_load_config();
+  uint32_t flags = 0;
+  const bool ok = zd_get_flags_legacy(uid, &flags);
+  g_child_decision = {};
+  g_child_decision.pid = getpid();
+  g_child_decision.uid = uid;
+  g_child_decision.valid = false;
+  g_child_decision.process_flags = ok ? flags : 0;
+  if (out_flags != nullptr)
+    *out_flags = ok ? flags : 0;
+  return ok;
+}
+
+void flush_module_load_session() {
+  std::vector<zygiskd::ZygoteModuleOutcome> outcomes;
+  outcomes.swap(g_pending_module_outcomes);
+  const bool restore = g_module_policy_armed;
+  if (outcomes.empty() && !restore)
+    return;
+  bool connected = false;
+  const uint8_t ack = zd_finish_module_batch(outcomes, restore, &connected);
+  if ((ack & zygiskd::kFinishBatchAckHandled) != 0) {
+    if ((ack & zygiskd::kFinishBatchAckPolicyRestored) != 0)
+      g_module_policy_armed = false;
+    else if (restore)
+      zd_restore_module_load_policy();
+    return;
+  }
+  if (!connected)
+    return;
+  for (const auto &item : outcomes)
+    zd_report_zygote_module(item.module_id, item.state);
+  if (restore)
+    zd_restore_module_load_policy();
+}
+
+int open_lazy_zygisk_subdir(int module_id) {
+  const int dir_fd = zd_module_dir(module_id);
+  if (dir_fd < 0)
+    return -1;
+  g_module_policy_armed = true;
+  const int sub_fd =
+      openat(dir_fd, "zygisk", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  close(dir_fd);
+  return sub_fd;
+}
+
+enum class PremapSlotKind : uint8_t {
+  Premapped,
+  DeferredToChild,
+  FailedAtBoot,
+};
+
+struct PremapSlot {
+  uint32_t id = 0;
+  PremapSlotKind kind = PremapSlotKind::DeferredToChild;
+  bool has_private_deps = false;
+  char module_id[zygiskd::kNativeModuleNameMax]{};
+  yukizygisk::linker::Library library;
+};
+
+bool g_premap_initialized = false;
+uint64_t g_premap_catalog_cookie = 0;
+bool g_premap_file_backed = false;
+std::vector<PremapSlot> g_premap_slots;
+
+void format_module_origin(char *origin, size_t size, const char *module_id,
+                          uint32_t index) {
+  if (module_id != nullptr && module_id[0] != '\0')
+    (void)snprintf(origin, size, "/data/adb/modules/%s/zygisk/%s.so", module_id,
+                   abi_so_name());
+  else
+    (void)snprintf(origin, size, "libzygiskmodule-%u.so", index);
+}
+
+void premap_zygote_modules() {
+  static_assert(sizeof(yz_config) ==
+                sizeof(zygiskd::ModuleBatchHeader::config_bytes));
+  yukizygisk::plt_lifecycle::ExternalScope external;
+  if (!external) {
+    LOGE("zygote premap barrier: errno=%d", external.error());
+    return;
+  }
+  zygisk_discard_preloaded_modules();
+
+  AcquiredModuleBatch batch;
+  if (!zd_acquire_module_batch(/*premap_only=*/true,
+                               /*include_mask_only=*/false, 0, &batch))
+    return;
+  memcpy(&g_yz_config, batch.header.config_bytes, sizeof(g_yz_config));
+  if (g_yz_config.yukilinker == 0 || batch.header.catalog_cookie == 0 ||
+      batch.items.empty())
+    return;
+
+  const bool file_backed = !yukizygisk::config::anonymous(g_yz_config);
+  try {
+    g_premap_slots.reserve(batch.items.size());
+  } catch (...) {
+    LOGE("zygote premap slot allocation failed");
+    return;
+  }
+
+  size_t premapped_count = 0;
+  size_t deferred_count = 0;
+  size_t failed_count = 0;
+  for (auto &item : batch.items) {
+    PremapSlot &slot = g_premap_slots.emplace_back();
+    slot.id = item.entry.id;
+    slot.has_private_deps =
+        (item.entry.flags & zygiskd::kModuleBatchHasDepDirFd) != 0;
+    memcpy(slot.module_id, item.entry.module_id, sizeof(slot.module_id));
+    slot.module_id[sizeof(slot.module_id) - 1] = '\0';
+
+    if (item.entry.flags &
+        (zygiskd::kModuleBatchSuspended | zygiskd::kModuleBatchDeferred)) {
+      slot.kind = PremapSlotKind::DeferredToChild;
+      ++deferred_count;
+      item.close_fds();
+      continue;
+    }
+    if ((item.entry.flags & zygiskd::kModuleBatchLoadFailed) ||
+        item.image_fd < 0) {
+      slot.kind = PremapSlotKind::FailedAtBoot;
+      ++failed_count;
+      item.close_fds();
+      continue;
+    }
+
+    bool verified_fixed = false;
+    if (!verify_sealed_ro_image(item.image_fd, &verified_fixed)) {
+      slot.kind = PremapSlotKind::FailedAtBoot;
+      ++failed_count;
+      item.close_fds();
+      continue;
+    }
+
+    char origin[PATH_MAX]{};
+    format_module_origin(origin, sizeof(origin), slot.module_id, slot.id);
+    const auto outcome = slot.library.premap(
+        item.image_fd, origin, item.dep_dir_fd, file_backed, verified_fixed,
+        static_cast<int>(slot.id),
+        slot.has_private_deps ? open_lazy_zygisk_subdir : nullptr);
+    item.close_fds();
+
+    switch (outcome) {
+    case yukizygisk::linker::PremapOutcome::Premapped:
+      slot.kind = PremapSlotKind::Premapped;
+      ++premapped_count;
+      break;
+    case yukizygisk::linker::PremapOutcome::DeferredToChild:
+      slot.kind = PremapSlotKind::DeferredToChild;
+      ++deferred_count;
+      break;
+    case yukizygisk::linker::PremapOutcome::Failed:
+      slot.kind = PremapSlotKind::FailedAtBoot;
+      ++failed_count;
+      break;
+    }
+  }
+
+  g_premap_catalog_cookie = batch.header.catalog_cookie;
+  g_premap_file_backed = file_backed;
+  g_premap_initialized = g_premap_catalog_cookie != 0;
+  LOGI("zygote premap: total=%zu premapped=%zu deferred=%zu failed=%zu "
+       "cookie=%llx",
+       g_premap_slots.size(), premapped_count, deferred_count, failed_count,
+       static_cast<unsigned long long>(g_premap_catalog_cookie));
+}
+
+void record_module_outcome(uint32_t id, const char *module_id, uint8_t state) {
+  if (g_monitor_zygote_generation == 0 || module_id == nullptr ||
+      module_id[0] == '\0')
+    return;
+  zygiskd::ZygoteModuleOutcome item{};
+  item.id = id;
+  item.state = state;
+  (void)snprintf(item.module_id, sizeof(item.module_id), "%s", module_id);
+  try {
+    g_pending_module_outcomes.push_back(item);
+  } catch (...) {
+    zd_report_zygote_module(module_id, state);
+  }
+}
+
+bool register_loaded_module(Module &m, uint32_t index, const char *module_id,
+                            JNIEnv *env) {
+  module_entry_fn entry = nullptr;
+  if (yukizygisk::plt_lifecycle::dispatch_allowed())
+    entry = reinterpret_cast<module_entry_fn>(
+        m.library.symbol("zygisk_module_entry"));
+  if (entry == nullptr) {
+    LOGE("module %u entry lookup failed", index);
+    m.option |= 1u << zygisk::DLCLOSE_MODULE_LIBRARY;
+    if (m.library.close())
+      g_modules.pop_back();
+    record_module_outcome(index, module_id, YZ_RUNTIME_STATE_FAILED);
+    return true;
+  }
+  if (!m.library.is_private() && yukizygisk::config::anonymous(g_yz_config))
+    (void)yuki::solist::spoof_loaded_object_maps(
+        reinterpret_cast<uintptr_t>(entry), true);
+  m.api.impl = nullptr;
+  m.api.registerModule = RegisterModuleImpl;
+  g_loading = &m;
+  g_loading_id = static_cast<int>(index);
+  {
+    ModuleCallbackScope callback(m);
+    if (callback)
+      entry(reinterpret_cast<api_table *>(&m.api), env);
+  }
+  g_plt_callback_tid.store(0, std::memory_order_release);
+  g_cur = nullptr;
+  g_loading = nullptr;
+  if (!yukizygisk::plt_lifecycle::dispatch_allowed()) {
+    record_module_outcome(index, module_id, YZ_RUNTIME_STATE_FAILED);
+    return false;
+  }
+  if (m.version == 0) {
+    m.option |= 1u << zygisk::DLCLOSE_MODULE_LIBRARY;
+    if (m.library.close())
+      g_modules.pop_back();
+    record_module_outcome(index, module_id, YZ_RUNTIME_STATE_FAILED);
+    return true;
+  }
+  record_module_outcome(index, module_id, YZ_RUNTIME_STATE_INJECTED);
+  return true;
+}
+
+void load_modules_legacy(JNIEnv *env) {
+  zd_load_config();
+  int sock = connect_zygiskd();
+  if (sock < 0) {
+    LOGE("cannot connect zygiskd");
+    return;
+  }
+  auto req = static_cast<uint8_t>(ZdRequest::GetModuleCount);
+  uint32_t count = 0;
+  if (!write_all(sock, &req, 1) || !read_all(sock, &count, sizeof(count))) {
+    close(sock);
+    return;
+  }
+  close(sock);
+  constexpr uint32_t kMaxModules = 1024;
+  count = std::min(count, kMaxModules);
+  try {
+    g_modules.reserve(count);
+  } catch (...) {
+    return;
+  }
+  if (count > 0)
+    (void)arm_module_load_policy(0);
+
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!yukizygisk::plt_lifecycle::dispatch_allowed())
+      break;
+    if (zd_module_suspended(i))
+      continue;
+    char module_id[YZ_NATIVE_MODULE_ID_MAX]{};
+    (void)zd_get_module_info(static_cast<int>(i), module_id, sizeof(module_id));
+    int s = connect_zygiskd();
+    if (s < 0) {
+      record_module_outcome(i, module_id, YZ_RUNTIME_STATE_FAILED);
+      continue;
+    }
+    req = static_cast<uint8_t>(ZdRequest::GetModuleFd);
+    if (!write_all(s, &req, 1) || !write_all(s, &i, sizeof(i))) {
+      close(s);
+      record_module_outcome(i, module_id, YZ_RUNTIME_STATE_FAILED);
+      continue;
+    }
+    int lib_fd = recv_fd(s);
+    close(s);
+    bool verified_fixed = false;
+    if (lib_fd < 0 || !verify_sealed_ro_image(lib_fd, &verified_fixed)) {
+      if (lib_fd >= 0)
+        close(lib_fd);
+      record_module_outcome(i, module_id, YZ_RUNTIME_STATE_FAILED);
+      continue;
+    }
+    if (!verified_fixed)
+      g_module_policy_armed = true;
+    Module &m = g_modules.emplace_back();
+    m.id = static_cast<int>(i);
+    int directory = zd_module_dir(m.id);
+    int libraries = directory >= 0 ? openat(directory, "zygisk",
+                                            O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                                   : -1;
+    if (directory >= 0)
+      close(directory);
+    char origin[PATH_MAX]{};
+    format_module_origin(origin, sizeof(origin), module_id, i);
+    const bool loaded = m.library.open(
+        lib_fd, origin, libraries, g_yz_config.yukilinker != 0,
+        !yukizygisk::config::anonymous(g_yz_config), true, !verified_fixed);
+    close(lib_fd);
+    if (libraries >= 0)
+      close(libraries);
+    if (!loaded) {
+      m.option |= 1u << zygisk::DLCLOSE_MODULE_LIBRARY;
+      if (m.library.close())
+        g_modules.pop_back();
+      record_module_outcome(i, module_id, YZ_RUNTIME_STATE_FAILED);
+      continue;
+    }
+    if (!register_loaded_module(m, i, module_id, env))
+      return;
+  }
+}
+
 /* libzygisk mapping range from yukilinker. */
 uintptr_t g_self_base = 0;
 size_t g_self_size = 0;
@@ -831,143 +1410,214 @@ void load_modules_impl(JNIEnv *env) {
     return;
   }
   if (!g_modules.empty())
-    return; // already loaded in this process (called per-specialize)
-  zd_load_config();
-  int sock = connect_zygiskd();
-  if (sock < 0) {
-    LOGE("cannot connect zygiskd");
     return;
-  }
-  auto req = static_cast<uint8_t>(ZdRequest::GetModuleCount);
-  uint32_t count = 0;
-  if (write(sock, &req, 1) != 1 || !read_all(sock, &count, sizeof(count))) {
-    close(sock);
-    return;
-  }
-  close(sock);
-  LOGI("zygiskd reports %u module(s)", count);
 
-  // Reserve before publishing g_loading/g_cur pointers into this storage.
-  // The daemon count is bounded before allocating inside Zygote.
-  constexpr uint32_t kMaxModules = 1024;
-  if (count > kMaxModules) {
-    LOGE("zygiskd reported %u modules, clamping to %u", count, kMaxModules);
-    count = kMaxModules;
+  if (g_child_decision.pid != getpid())
+    (void)zd_get_flags(static_cast<int>(getuid()), nullptr);
+
+  if (g_premap_initialized) {
+    const bool file_backed_now = !yukizygisk::config::anonymous(g_yz_config);
+    const bool premap_valid =
+        g_yz_config.yukilinker != 0 &&
+        file_backed_now == g_premap_file_backed && g_child_decision.valid &&
+        g_premap_catalog_cookie != 0 &&
+        g_child_decision.catalog_cookie == g_premap_catalog_cookie &&
+        g_child_decision.total_modules == g_premap_slots.size();
+    if (!premap_valid) {
+      LOGI("premap invalidated (yukilinker=%u file_backed=%d/%d valid=%d "
+           "cookie=%llx/%llx); falling back to full batch load",
+           g_yz_config.yukilinker, file_backed_now ? 1 : 0,
+           g_premap_file_backed ? 1 : 0, g_child_decision.valid ? 1 : 0,
+           static_cast<unsigned long long>(g_child_decision.catalog_cookie),
+           static_cast<unsigned long long>(g_premap_catalog_cookie));
+      zygisk_discard_preloaded_modules();
+    } else {
+      const size_t count = g_premap_slots.size();
+      uint64_t deferred_mask = 0;
+      bool need_deferred_fetch = false;
+      bool need_full_deferred_batch = false;
+      std::vector<bool> active_slot(count, false);
+
+      for (size_t i = 0; i < count; ++i) {
+        auto &slot = g_premap_slots[i];
+        const bool suspended_now =
+            i < 64 ? ((g_child_decision.suspended_mask_low64 >> i) & 1ULL) != 0
+                   : zd_module_suspended(static_cast<uint32_t>(i));
+        if (suspended_now) {
+          if (slot.library.retained() && !slot.library.close())
+            LOGE("failed to discard suspended premapped module %u", slot.id);
+          continue;
+        }
+        active_slot[i] = true;
+        if (slot.kind == PremapSlotKind::DeferredToChild) {
+          need_deferred_fetch = true;
+          if (i < 64)
+            deferred_mask |= (uint64_t{1} << i);
+          else
+            need_full_deferred_batch = true;
+        }
+      }
+
+      AcquiredModuleBatch deferred_batch;
+      bool deferred_batch_ok = false;
+      bool fallback_to_full_batch = false;
+      if (need_deferred_fetch) {
+        deferred_batch_ok = zd_acquire_module_batch(
+            /*premap_only=*/false,
+            /*include_mask_only=*/!need_full_deferred_batch, deferred_mask,
+            &deferred_batch);
+        if (deferred_batch_ok && deferred_batch.header.policy_armed)
+          g_module_policy_armed = true;
+        if (deferred_batch_ok &&
+            (deferred_batch.header.catalog_cookie != g_premap_catalog_cookie ||
+             deferred_batch.header.total_modules != count)) {
+          LOGI("premap catalog cookie drifted before deferred fetch "
+               "(%llx -> %llx); falling back to full batch load",
+               static_cast<unsigned long long>(g_premap_catalog_cookie),
+               static_cast<unsigned long long>(
+                   deferred_batch.header.catalog_cookie));
+          zygisk_discard_preloaded_modules();
+          fallback_to_full_batch = true;
+        }
+      }
+
+      if (!fallback_to_full_batch) {
+        try {
+          g_modules.reserve(count);
+        } catch (...) {
+          LOGE("module ownership allocation failed: count=%zu", count);
+          zygisk_discard_preloaded_modules();
+          return;
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+          if (!yukizygisk::plt_lifecycle::dispatch_allowed())
+            break;
+          if (!active_slot[i])
+            continue;
+          auto &slot = g_premap_slots[i];
+          const uint32_t idx = static_cast<uint32_t>(i);
+          if (slot.kind == PremapSlotKind::FailedAtBoot) {
+            record_module_outcome(idx, slot.module_id, YZ_RUNTIME_STATE_FAILED);
+            continue;
+          }
+
+          Module &m = g_modules.emplace_back();
+          m.id = static_cast<int>(idx);
+          bool loaded = false;
+          if (slot.kind == PremapSlotKind::Premapped) {
+            m.library = std::move(slot.library);
+            loaded = m.library.activate();
+          } else if (slot.kind == PremapSlotKind::DeferredToChild &&
+                     deferred_batch_ok && i < deferred_batch.items.size()) {
+            auto &item = deferred_batch.items[i];
+            bool verified_fixed = false;
+            if ((item.entry.flags & zygiskd::kModuleBatchHasImageFd) &&
+                !(item.entry.flags & zygiskd::kModuleBatchLoadFailed) &&
+                verify_sealed_ro_image(item.image_fd, &verified_fixed)) {
+              char origin[PATH_MAX]{};
+              format_module_origin(origin, sizeof(origin), slot.module_id, idx);
+              loaded = m.library.open(item.image_fd, origin, item.dep_dir_fd,
+                                      g_yz_config.yukilinker != 0,
+                                      file_backed_now, true, !verified_fixed);
+            }
+            item.close_fds();
+          }
+
+          if (!loaded) {
+            LOGE("module %u (%s) load or activation failed", idx,
+                 slot.module_id);
+            m.option |= 1u << zygisk::DLCLOSE_MODULE_LIBRARY;
+            if (m.library.close())
+              g_modules.pop_back();
+            record_module_outcome(idx, slot.module_id, YZ_RUNTIME_STATE_FAILED);
+            continue;
+          }
+          if (!register_loaded_module(m, idx, slot.module_id, env)) {
+            zygisk_discard_preloaded_modules();
+            return;
+          }
+        }
+
+        zygisk_discard_preloaded_modules();
+        g_loading = nullptr;
+        g_plt_callback_tid.store(0, std::memory_order_release);
+        g_cur = nullptr;
+        LOGI("loaded %zu module(s) via zygote premap path", g_modules.size());
+        return;
+      }
+    }
   }
+
+  AcquiredModuleBatch batch;
+  bool batch_connected = false;
+  if (!zd_acquire_module_batch(/*premap_only=*/false,
+                               /*include_mask_only=*/false, 0, &batch,
+                               &batch_connected)) {
+    if (batch_connected)
+      load_modules_legacy(env);
+    g_loading = nullptr;
+    g_plt_callback_tid.store(0, std::memory_order_release);
+    g_cur = nullptr;
+    if (batch_connected)
+      LOGI("loaded %zu module(s) via legacy path", g_modules.size());
+    return;
+  }
+
+  memcpy(&g_yz_config, batch.header.config_bytes, sizeof(g_yz_config));
+  if (batch.header.policy_armed)
+    g_module_policy_armed = true;
+
+  const size_t count = batch.items.size();
+  LOGI("zygiskd batch reports %zu module(s)", count);
   try {
     g_modules.reserve(count);
   } catch (...) {
-    LOGE("module ownership allocation failed: count=%u", count);
+    LOGE("module ownership allocation failed: count=%zu", count);
     return;
   }
 
-  // Arm the temporary module-load policy before receiving the first module
-  // image. On policies without the memfd_file class, SCM_RIGHTS reception of
-  // zygiskd's read-only memfd requires temporary tmpfs:file access for the
-  // SCM_RIGHTS handoff plus fstat() and the read-only source mapping.
-  if (count > 0)
-    (void)arm_module_load_policy(0);
-
-  for (uint32_t i = 0; i < count; ++i) {
+  const bool file_backed = !yukizygisk::config::anonymous(g_yz_config);
+  for (size_t i = 0; i < count; ++i) {
     if (!yukizygisk::plt_lifecycle::dispatch_allowed())
       break;
-    if (zd_module_suspended(i)) {
-      LOGI("module %u injection suspended for this boot", i);
+    auto &item = batch.items[i];
+    const uint32_t idx = item.entry.id;
+    if (item.entry.flags & zygiskd::kModuleBatchSuspended) {
+      LOGI("module %u injection suspended for this boot", idx);
+      item.close_fds();
       continue;
     }
-    char module_id[YZ_NATIVE_MODULE_ID_MAX]{};
-    if (g_monitor_zygote_generation != 0)
-      (void)zd_get_module_info(static_cast<int>(i), module_id,
-                               sizeof(module_id));
-    const auto report_module = [&](uint8_t state) {
-      zd_report_zygote_module(module_id, state);
-    };
-    int s = connect_zygiskd();
-    if (s < 0) {
-      report_module(YZ_RUNTIME_STATE_FAILED);
-      continue;
-    }
-    req = static_cast<uint8_t>(ZdRequest::GetModuleFd);
-    if (write(s, &req, 1) != 1 || write(s, &i, sizeof(i)) != sizeof(i)) {
-      close(s);
-      report_module(YZ_RUNTIME_STATE_FAILED);
-      continue;
-    }
-    int lib_fd = recv_fd(s);
-    close(s);
-    if (lib_fd < 0) {
-      LOGE("no fd for module %u", i);
-      report_module(YZ_RUNTIME_STATE_FAILED);
+    bool verified_fixed = false;
+    if ((item.entry.flags & zygiskd::kModuleBatchLoadFailed) ||
+        !(item.entry.flags & zygiskd::kModuleBatchHasImageFd) ||
+        !verify_sealed_ro_image(item.image_fd, &verified_fixed)) {
+      LOGE("no valid image fd for module %u", idx);
+      item.close_fds();
+      record_module_outcome(idx, item.entry.module_id, YZ_RUNTIME_STATE_FAILED);
       continue;
     }
 
     Module &m = g_modules.emplace_back();
-    m.id = static_cast<int>(i);
-    int mfd = prepare_module_image(lib_fd);
-    close(lib_fd);
-    int directory = zd_module_dir(m.id);
-    int libraries = directory >= 0 ? openat(directory, "zygisk",
-                                            O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-                                   : -1;
-    if (directory >= 0)
-      close(directory);
-    if (!module_id[0])
-      (void)zd_get_module_info(m.id, module_id, sizeof(module_id));
+    m.id = static_cast<int>(idx);
     char origin[PATH_MAX]{};
-    if (module_id[0])
-      (void)snprintf(origin, sizeof(origin),
-                     "/data/adb/modules/%s/zygisk/%s.so", module_id,
-                     sizeof(void *) == 8 ? "arm64-v8a" : "armeabi-v7a");
-    else
-      (void)snprintf(origin, sizeof(origin), "libzygiskmodule-%u.so", i);
-    const bool loaded =
-        mfd >= 0 &&
-        m.library.open(mfd, origin, libraries, g_yz_config.yukilinker,
-                       !yukizygisk::config::anonymous(g_yz_config), true);
-    if (mfd >= 0)
-      close(mfd);
-    if (libraries >= 0)
-      close(libraries);
-    module_entry_fn entry = nullptr;
-    if (loaded && yukizygisk::plt_lifecycle::dispatch_allowed())
-      entry = reinterpret_cast<module_entry_fn>(
-          m.library.symbol("zygisk_module_entry"));
-    if (!loaded || entry == nullptr) {
-      LOGE("module %u load or entry lookup failed", i);
+    format_module_origin(origin, sizeof(origin), item.entry.module_id, idx);
+    const bool loaded = m.library.open(item.image_fd, origin, item.dep_dir_fd,
+                                       g_yz_config.yukilinker != 0, file_backed,
+                                       true, !verified_fixed);
+    item.close_fds();
+    if (!loaded) {
+      LOGE("module %u load failed", idx);
       m.option |= 1u << zygisk::DLCLOSE_MODULE_LIBRARY;
       if (m.library.close())
         g_modules.pop_back();
-      report_module(YZ_RUNTIME_STATE_FAILED);
+      record_module_outcome(idx, item.entry.module_id, YZ_RUNTIME_STATE_FAILED);
       continue;
     }
-    if (!m.library.is_private() && yukizygisk::config::anonymous(g_yz_config))
-      (void)yuki::solist::spoof_loaded_object_maps(
-          reinterpret_cast<uintptr_t>(entry), true);
-    m.api.impl = nullptr; // api callbacks resolve the module via g_cur
-    m.api.registerModule = RegisterModuleImpl;
-    g_loading = &m;
-    g_loading_id = static_cast<int>(i);
-    {
-      ModuleCallbackScope callback(m);
-      if (callback)
-        entry(reinterpret_cast<api_table *>(&m.api), env);
-    }
-    g_plt_callback_tid.store(0, std::memory_order_release);
-    g_cur = nullptr;
-    g_loading = nullptr;
-    if (!yukizygisk::plt_lifecycle::dispatch_allowed()) {
-      report_module(YZ_RUNTIME_STATE_FAILED);
+    if (!register_loaded_module(m, idx, item.entry.module_id, env))
       return;
-    }
-    if (m.version == 0) {
-      m.option |= 1u << zygisk::DLCLOSE_MODULE_LIBRARY;
-      if (m.library.close())
-        g_modules.pop_back();
-      report_module(YZ_RUNTIME_STATE_FAILED);
-      continue;
-    }
-    report_module(YZ_RUNTIME_STATE_INJECTED);
   }
+
   g_loading = nullptr;
   g_plt_callback_tid.store(0, std::memory_order_release);
   g_cur = nullptr;
@@ -1059,7 +1709,7 @@ struct PreSpecializeCleanup {
   PreSpecializeCleanup &operator=(PreSpecializeCleanup &&) = delete;
   ~PreSpecializeCleanup() {
     yukizygisk::linker::close_dependency_directories();
-    zd_restore_module_load_policy();
+    flush_module_load_session();
   }
 };
 
@@ -1232,8 +1882,11 @@ static void core_start(const char *self_path) {
   g_monitor_zygote_pid = static_cast<uint32_t>(getpid());
   g_monitor_zygote_generation = runtime_generation;
   LOGI("core start, self=%s", self_path ? self_path : "(null)");
-  if (zygisk_hook_bootstrap(self_path))
+  if (zygisk_hook_bootstrap(self_path)) {
     zd_report_zygote(runtime_generation);
+    if (g_yz_config.yukilinker != 0)
+      premap_zygote_modules();
+  }
   zd_restore_load_policy();
 }
 
@@ -1382,7 +2035,6 @@ uint32_t zygisk_snapshot_process_flags(int uid) {
 
 /* 0=inject, 1=inject+umount, 2=skip+umount. */
 int zygisk_inject_decision(int uid) {
-  zd_load_config();
   const uint32_t flags = zygisk_snapshot_process_flags(uid);
   int dec = 0;
   if (flags & zygisk::PROCESS_ON_DENYLIST) {
@@ -1459,9 +2111,40 @@ namespace {
 bool g_core_retiring = false;
 }
 
+void zygisk_discard_preloaded_modules() {
+  const bool any_retained = std::any_of(
+      g_premap_slots.begin(), g_premap_slots.end(),
+      [](const PremapSlot &slot) { return slot.library.retained(); });
+  if (!any_retained) {
+    std::vector<PremapSlot>().swap(g_premap_slots);
+    g_premap_initialized = false;
+    g_premap_catalog_cookie = 0;
+    return;
+  }
+  yukizygisk::plt_lifecycle::ExternalScope external;
+  if (!external)
+    return;
+  size_t remaining = 0;
+  for (auto &slot : g_premap_slots) {
+    if (!slot.library.retained())
+      continue;
+    if (!slot.library.close()) {
+      LOGE("failed to discard premapped module %u (%s)", slot.id,
+           slot.module_id);
+      ++remaining;
+    }
+  }
+  if (remaining == 0) {
+    std::vector<PremapSlot>().swap(g_premap_slots);
+    g_premap_initialized = false;
+    g_premap_catalog_cookie = 0;
+  }
+}
+
 void zygisk_self_destruct(JNIEnv *env, bool /*isolated*/) {
   if (!yukizygisk::plt_lifecycle::dispatch_allowed())
     return;
+  zygisk_discard_preloaded_modules();
   if (core_runtime_closed()) {
     if (gettid() != getpid() || !yz_capture_ready() ||
         !yz_capture_outside(g_self_base, g_self_size))
@@ -1539,6 +2222,9 @@ bool zygisk_app_core_unload_safe() {
                     [](const auto &group) {
                       return group->handle.valid() || group->published;
                     }))
+      retained++;
+  for (const auto &slot : g_premap_slots)
+    if (slot.library.retained())
       retained++;
   if (retained != 0)
     LOGI("core unload deferred: %zu module(s) remain resident", retained);

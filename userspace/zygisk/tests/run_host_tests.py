@@ -155,3 +155,17 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-') as temporary:
         binary = build / 'load_config_test'
         run(compiler, *flags, '-pthread', str(load_config), str(endpoint), '-o', str(binary))
         run(str(binary))
+    batch_cache = root / 'userspace/zygisk/tests/batch_cache_test.cpp'
+    if batch_cache.is_file():
+        types_begin = daemon.index('struct CachedModuleImage {')
+        types_end = daemon.index('using NativeModule =', types_begin)
+        cache_begin = daemon.index('int stage_file_to_memfd(')
+        cache_end = daemon.index('/* Receive one fd via SCM_RIGHTS. */', cache_begin)
+        (build / 'daemon_cache_slice.inc').write_text(
+            daemon[types_begin:types_end] + '\n' + daemon[cache_begin:cache_end])
+        binary = build / 'batch_cache_test'
+        run(compiler, *flags, '-pthread', '-I' + str(build), str(batch_cache),
+            str(root / 'userspace/zygisk/daemon/catalog.cpp'),
+            str(root / 'userspace/zygisk/daemon/crash_monitor.cpp'),
+            '-o', str(binary))
+        run(str(binary))

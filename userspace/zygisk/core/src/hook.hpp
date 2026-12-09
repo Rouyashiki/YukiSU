@@ -31,6 +31,7 @@ bool yz_capture_outside(uintptr_t base, size_t span);
 void yz_drop_runtime_header_pages();
 bool zygisk_specialize_fully_inline_hooked();
 void zygisk_self_destruct(JNIEnv *env, bool isolated);
+void zygisk_discard_preloaded_modules();
 bool zygisk_app_core_unload_safe();
 void zygisk_load_modules(JNIEnv *env);
 void zygisk_run_app_pre(zygisk::AppSpecializeArgs *args);
