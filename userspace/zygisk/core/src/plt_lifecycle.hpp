@@ -55,6 +55,8 @@ yukiplt::Error unhook(yukiplt::HookHandle &handle, yukiplt::SlotReport *slots,
 bool shutdown() noexcept;
 // Parent initialization and private loader work must finish before this call.
 // These managed entries rely on bionic fork to coordinate the system runtime.
+void set_underlying_fork(pid_t (*fn)()) noexcept;
+pid_t (*underlying_fork() noexcept)();
 pid_t fork_process(pid_t (*original)()) noexcept;
 
 } // namespace yukizygisk::plt_lifecycle

@@ -12,6 +12,8 @@
 extern "C" uint8_t yz_patch_text_checked(uintptr_t addr, const void *expected,
                                          const void *replacement,
                                          unsigned int len);
+extern "C" uint8_t yz_discard_text_cow(uintptr_t addr, const void *patched,
+                                       const void *saved, unsigned int len);
 #endif
 
 namespace yukizygisk::connector {
@@ -58,6 +60,19 @@ uint8_t patch_text_checked_adapter(uintptr_t addr, const void *expected,
              ? result
              : static_cast<uint8_t>(YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE);
 }
+
+uint8_t discard_cow_adapter(uintptr_t addr, const void *patched,
+                            const void *saved, size_t len,
+                            void * /*user_data*/) noexcept {
+  if (patched == nullptr || saved == nullptr || len == 0 ||
+      len > YZ_PATCH_TEXT_MAX)
+    return YUKIIHOOK_C_PATCH_RESULT_REJECTED;
+  const uint8_t result =
+      yz_discard_text_cow(addr, patched, saved, static_cast<unsigned int>(len));
+  return result <= YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE
+             ? result
+             : static_cast<uint8_t>(YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE);
+}
 #endif
 
 yukiconnector_c_runtime *ensure_runtime() noexcept {
@@ -78,7 +93,7 @@ yukiconnector_c_runtime *ensure_runtime() noexcept {
   backend.struct_size = sizeof(backend);
   backend.kind = YUKIIHOOK_C_BACKEND_KERNEL;
   backend.patch_checked = patch_text_checked_adapter;
-  backend.discard_cow = nullptr;
+  backend.discard_cow = discard_cow_adapter;
   backend.user_data = nullptr;
   backend.capabilities = YUKIIHOOK_C_BACKEND_CAP_NONE;
   backend.reserved = 0;
@@ -265,6 +280,26 @@ bool single_threaded_process() noexcept {
 bool drain_and_check_idle(bool single_threaded) noexcept {
   return yukiconnector_c_inline_drain_and_check_idle(single_threaded ? 1 : 0) !=
          0;
+}
+#endif
+
+#if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK
+void *resolve_image_dynsym(const yukiplt_c_image &image, const char *path,
+                           const char *sym_name) noexcept {
+  if (sym_name == nullptr || sym_name[0] == '\0' || !ensure_initialized())
+    return nullptr;
+  yukiihook_c_image_view view{};
+  if (yukiconnector_c_view_from_plt_image(&image, path,
+                                          YUKIIHOOK_C_IMAGE_FLAG_SYSTEM,
+                                          &view) != YUKICONNECTOR_C_OK)
+    return nullptr;
+  yukiihook_c_symbol_info info{};
+  info.struct_size = sizeof(info);
+  if (yukiconnector_c_resolve_image_symbol(&view, sym_name, nullptr,
+                                           YUKIIHOOK_C_RESOLVE_DYNSYM, &info,
+                                           nullptr) != YUKICONNECTOR_C_OK)
+    return nullptr;
+  return info.address;
 }
 #endif
 

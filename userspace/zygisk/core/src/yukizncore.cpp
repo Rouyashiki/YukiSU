@@ -9,6 +9,7 @@
 #include "native_module_binding.hpp"
 #include "plt_lifecycle.hpp"
 #include "solist.hpp"
+#include "text_cow_discard.hpp"
 #include "userspace/zygisk/endpoint.hpp"
 #include "zygiskd.hpp"
 #include <yukiconnector.hpp>
@@ -1633,6 +1634,16 @@ extern "C" uint8_t yz_patch_text_checked(uintptr_t addr, const void *expected,
   const bool received = sent && read_all(s, &result, 1);
   close(s);
   return received && result <= 2 ? result : 2;
+}
+
+extern "C" uint8_t yz_discard_text_cow(uintptr_t addr, const void *patched,
+                                       const void *saved, unsigned int len) {
+#if YUKICONNECTOR_HAS_IHOOK
+  return yukizygisk::discard_text_cow_page(addr, patched, saved, len,
+                                           yukiihook_c_userspace_discard_cow);
+#else
+  return yukizygisk::discard_text_cow_page(addr, patched, saved, len);
+#endif
 }
 
 extern "C" [[gnu::visibility("default")]] void

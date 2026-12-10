@@ -52,4 +52,9 @@ bool single_threaded_process() noexcept;
 bool drain_and_check_idle(bool single_threaded) noexcept;
 #endif
 
+#if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK
+void *resolve_image_dynsym(const yukiplt_c_image &image, const char *path,
+                           const char *sym_name) noexcept;
+#endif
+
 } // namespace yukizygisk::connector

@@ -33,6 +33,7 @@ std::atomic<uint64_t> cache_window{0};
 yukiconnector_c_fork_callbacks fork_callbacks{};
 uint64_t subscription = 0;
 uint64_t next_subscription = 1;
+std::atomic<pid_t (*)()> g_underlying_fork{nullptr};
 
 uint64_t external_thread(uint64_t state) noexcept {
   return (state & kExternalMask) >> 31;
@@ -280,6 +281,14 @@ bool shutdown() noexcept {
   return true;
 }
 
+void set_underlying_fork(pid_t (*fn)()) noexcept {
+  g_underlying_fork.store(fn, std::memory_order_release);
+}
+
+pid_t (*underlying_fork() noexcept)() {
+  return g_underlying_fork.load(std::memory_order_acquire);
+}
+
 pid_t fork_process(pid_t (*original)()) noexcept {
   Operation operation(Access::Fork);
   if (!operation || original == nullptr) {
@@ -340,5 +349,7 @@ extern "C" pid_t __real_fork();
 // The SDK's module fork bridge reaches the same dispatcher as Zygote and HyOS.
 // Refused admission returns EBUSY before entering Bionic or cloning locks.
 extern "C" __attribute__((visibility("hidden"))) pid_t __wrap_fork() {
-  return yukizygisk::plt_lifecycle::fork_process(__real_fork);
+  auto *fn = yukizygisk::plt_lifecycle::underlying_fork();
+  return yukizygisk::plt_lifecycle::fork_process(fn != nullptr ? fn
+                                                               : __real_fork);
 }
