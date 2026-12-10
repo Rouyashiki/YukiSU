@@ -16,6 +16,29 @@ void yz_close_current_fd(int fd) {
 #endif
 }
 
+bool yz_collect_uid_policy_snapshot(struct yz_uid_policy_entry *entries,
+                                    u32 capacity, u32 *out_count,
+                                    bool *out_default_umount,
+                                    u32 *out_manager_appid, bool *out_complete,
+                                    bool *out_kernel_umount,
+                                    bool *out_module_mounted) {
+  (void)entries;
+  (void)capacity;
+  if (out_count)
+    *out_count = 0;
+  if (out_default_umount)
+    *out_default_umount = false;
+  if (out_manager_appid)
+    *out_manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
+  if (out_complete)
+    *out_complete = true;
+  if (out_kernel_umount)
+    *out_kernel_umount = true;
+  if (out_module_mounted)
+    *out_module_mounted = false;
+  return true;
+}
+
 static long endpoint_ioctl(struct file *file, unsigned int command,
                            unsigned long argument) {
   if (!uid_eq(current_euid(), GLOBAL_ROOT_UID))
@@ -27,6 +50,8 @@ static long endpoint_ioctl(struct file *file, unsigned int command,
     return yz_endpoint_unregister((void __user *)argument);
   case KSU_IOCTL_YZ_GET_ENDPOINT_STATE_FD:
     return yz_endpoint_get_fd((void __user *)argument);
+  case KSU_IOCTL_YZ_PUBLISH_SNAPSHOT:
+    return yz_endpoint_publish_snapshot((void __user *)argument);
   case _IO('E', 0):
     yz_endpoint_suspend();
     return 0;

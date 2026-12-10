@@ -21,6 +21,11 @@ using Random = ssize_t (*)(void *, size_t, unsigned);
 static_assert(sizeof(yz_endpoint_state) == 80);
 static_assert(offsetof(yz_endpoint_state, generation) == 32);
 static_assert(sizeof(yz_bootstrap_packet_header) == 24);
+static_assert(sizeof(yz_uid_policy_entry) == 8);
+static_assert(offsetof(yz_child_snapshot, entries) == 72);
+static_assert(sizeof(yz_child_snapshot) == 3912);
+static_assert(YZ_CHILD_SNAPSHOT_OFFSET + sizeof(yz_child_snapshot) <= 4096);
+static_assert(sizeof(yz_child_snapshot) % sizeof(uint32_t) == 0);
 
 class Mapping {
 public:
@@ -33,6 +38,7 @@ public:
   bool map(int fd, uint32_t abi);
   void reset();
   bool read(yz_endpoint_state &state) const;
+  bool read_snapshot(yz_child_snapshot &snapshot) const;
 
 private:
   const yz_endpoint_state *page_ = nullptr;
@@ -44,6 +50,9 @@ bool read_packet(int fd, yz_bootstrap_packet_header &header);
 bool initialize(int packet_fd, bool consume_endpoint);
 void release();
 void close_packet(int packet_fd, bool close_endpoint = true);
+bool read_snapshot(yz_child_snapshot &snapshot);
+bool lookup_uid_flags(const yz_child_snapshot &snapshot, uint32_t uid,
+                      uint32_t *out_flags);
 
 socklen_t address(const yz_endpoint_state &state, sockaddr_un &out);
 int start(const Mapping &mapping, yz_endpoint_state &state,

@@ -2,6 +2,8 @@
 
 #include "userspace/zygisk/daemon/zygiskd.hpp"
 
+extern "C" void yz_log_set_child_mode(bool in_child, bool debug_child_log);
+
 extern "C" __attribute__((format(printf, 2, 3))) void
 yz_log(uint8_t level, const char *format, ...);
 

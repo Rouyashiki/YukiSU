@@ -44,6 +44,20 @@ bool ksu_uid_should_umount(uid_t uid);
 struct root_profile *ksu_get_root_profile(uid_t uid);
 void ksu_put_root_profile(struct root_profile *profile);
 
+struct ksu_uid_policy_snap_entry {
+	u32 uid;
+	u32 flags;
+};
+
+#define KSU_UID_POLICY_F_GRANTED_ROOT (1U << 0)
+#define KSU_UID_POLICY_F_SHOULD_UMOUNT (1U << 1)
+#define KSU_SNAPSHOT_MANAGER_NONE ((u32)~0U)
+
+bool ksu_export_uid_policy_snapshot(struct ksu_uid_policy_snap_entry *entries,
+				    u32 capacity, u32 *out_count,
+				    bool *out_default_umount,
+				    u32 *out_manager_appid, bool *out_complete);
+
 static inline bool is_appuid(uid_t uid)
 {
 	uid_t appid = uid % PER_USER_RANGE;

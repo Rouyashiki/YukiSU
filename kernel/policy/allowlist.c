@@ -14,9 +14,13 @@
 #include <linux/version.h>
 #include <linux/compiler_types.h>
 #include <linux/rcupdate.h>
+#include <linux/sort.h>
 
 #include "infra/task_work.h"
 #include "policy/allowlist.h"
+#ifdef CONFIG_KSU_YUKIZYGISK
+#include "feature/yukizygisk/api.h"
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 #include "feature/shell_su_adb_only.h"
 #include "policy/feature.h"
 #include "klog.h" // IWYU pragma: keep
@@ -300,9 +304,14 @@ out:
 out_unlock:
 	mutex_unlock(&allowlist_mutex);
 
-	if (result && persist) {
-		persistent_allow_list();
-		ksu_mark_running_process();
+	if (result) {
+		if (persist) {
+			persistent_allow_list();
+			ksu_mark_running_process();
+		}
+#ifdef CONFIG_KSU_YUKIZYGISK
+		yz_endpoint_refresh_policy();
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 	}
 
 	return result;
@@ -730,6 +739,9 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *),
 
 	if (modified) {
 		persistent_allow_list();
+#ifdef CONFIG_KSU_YUKIZYGISK
+		yz_endpoint_refresh_policy();
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 	}
 }
 
@@ -763,6 +775,150 @@ static const struct ksu_feature_handler default_no_new_privs_handler = {
     .set_handler = default_no_new_privs_feature_set,
 };
 
+static int ksu_uid_policy_snap_cmp(const void *lhs, const void *rhs)
+{
+	const struct ksu_uid_policy_snap_entry *a = lhs;
+	const struct ksu_uid_policy_snap_entry *b = rhs;
+
+	if (a->uid < b->uid)
+		return -1;
+	if (a->uid > b->uid)
+		return 1;
+	return 0;
+}
+
+static void ksu_collect_manager_snap_state(u32 *out_manager_appid,
+					   bool *out_complete)
+{
+#ifdef CONFIG_KSU_DISABLE_MANAGER
+	*out_manager_appid = KSU_SNAPSHOT_MANAGER_NONE;
+#else
+	u32 found = KSU_SNAPSHOT_MANAGER_NONE;
+	bool multiple = false;
+	int i;
+
+#ifdef CONFIG_KSU_SUPERKEY
+	{
+		uid_t suid = superkey_get_manager_uid();
+		if (suid != (uid_t)-1)
+			found = suid % PER_USER_RANGE;
+	}
+#endif // #ifdef CONFIG_KSU_SUPERKEY
+	for (i = 0; i < KSU_MAX_MANAGER_KEYS; i++) {
+		uid_t aid = READ_ONCE(ksu_manager_appids[i]);
+
+		if (aid == (uid_t)KSU_INVALID_UID)
+			continue;
+		if (found == KSU_SNAPSHOT_MANAGER_NONE) {
+			found = aid;
+		} else if (found != aid) {
+			multiple = true;
+			break;
+		}
+	}
+	if (multiple || ksu_has_dynamic_manager()) {
+		*out_manager_appid = KSU_SNAPSHOT_MANAGER_NONE;
+		*out_complete = false;
+		return;
+	}
+	*out_manager_appid = found;
+#endif // #ifdef CONFIG_KSU_DISABLE_MANAGER
+}
+
+bool ksu_export_uid_policy_snapshot(struct ksu_uid_policy_snap_entry *entries,
+				    u32 capacity, u32 *out_count,
+				    bool *out_default_umount,
+				    u32 *out_manager_appid, bool *out_complete)
+{
+	struct perm_data *p = NULL;
+	bool default_umount;
+	bool complete = true;
+	bool shell_seen = false;
+	u32 manager_appid = KSU_SNAPSHOT_MANAGER_NONE;
+	u32 count = 0;
+	u32 default_flags;
+	int bucket;
+
+#ifdef CONFIG_KSU_DISABLE_POLICY
+	default_umount = true;
+#else
+	default_umount = READ_ONCE(default_non_root_profile.umount_modules);
+#endif // #ifdef CONFIG_KSU_DISABLE_POLICY
+	default_flags = default_umount ? KSU_UID_POLICY_F_SHOULD_UMOUNT : 0U;
+
+	ksu_collect_manager_snap_state(&manager_appid, &complete);
+
+	rcu_read_lock();
+	hash_for_each_rcu(allow_list, bucket, p, list)
+	{
+		uid_t uid = p->profile.curr_uid;
+		bool is_mgr =
+		    ksu_is_manager_uid_valid() && ksu_is_uid_manager(uid);
+		bool granted_root =
+		    !forbid_system_uid(uid) &&
+		    (is_mgr || p->profile.allow_su ||
+		     (unlikely(allow_shell) && uid == SHELL_UID));
+		bool should_umount;
+		u32 flags;
+
+		if (uid == SHELL_UID)
+			shell_seen = true;
+#ifdef CONFIG_KSU_DISABLE_POLICY
+		should_umount = !is_mgr && !granted_root;
+#else
+		if (is_mgr || p->profile.allow_su)
+			should_umount = false;
+		else if (p->profile.nrp_config.use_default)
+			should_umount = default_umount;
+		else
+			should_umount =
+			    p->profile.nrp_config.profile.umount_modules;
+#endif // #ifdef CONFIG_KSU_DISABLE_POLICY
+		flags = (granted_root ? KSU_UID_POLICY_F_GRANTED_ROOT : 0U) |
+			(should_umount ? KSU_UID_POLICY_F_SHOULD_UMOUNT : 0U);
+		if (flags == default_flags)
+			continue;
+		if (entries && count < capacity) {
+			entries[count].uid = uid;
+			entries[count].flags = flags;
+			count++;
+		} else {
+			complete = false;
+		}
+	}
+	rcu_read_unlock();
+
+	if (unlikely(allow_shell) && !shell_seen) {
+#ifdef CONFIG_KSU_DISABLE_POLICY
+		u32 shell_flags = KSU_UID_POLICY_F_GRANTED_ROOT;
+#else
+		u32 shell_flags = KSU_UID_POLICY_F_GRANTED_ROOT | default_flags;
+#endif // #ifdef CONFIG_KSU_DISABLE_POLICY
+
+		if (entries && count < capacity) {
+			entries[count].uid = SHELL_UID;
+			entries[count].flags = shell_flags;
+			count++;
+		} else {
+			complete = false;
+		}
+	}
+
+	if (entries && count > 1)
+		sort(entries, count, sizeof(*entries), ksu_uid_policy_snap_cmp,
+		     NULL);
+
+	if (out_count)
+		*out_count = count;
+	if (out_default_umount)
+		*out_default_umount = default_umount;
+	if (out_manager_appid)
+		*out_manager_appid = manager_appid;
+	if (out_complete)
+		*out_complete = complete;
+	return complete;
+}
+
 void ksu_allowlist_init(void)
 {
 	hash_init(allow_list);
@@ -772,6 +928,9 @@ void ksu_allowlist_init(void)
 
 	if (ksu_register_feature_handler(&default_no_new_privs_handler))
 		pr_err("failed to register default_no_new_privs feature\n");
+#ifdef CONFIG_KSU_YUKIZYGISK
+	yz_endpoint_refresh_policy();
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 }
 
 void ksu_allowlist_exit(void)

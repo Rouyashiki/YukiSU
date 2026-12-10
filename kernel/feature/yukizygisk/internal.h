@@ -108,6 +108,8 @@ void yz_fd_handoff_release(struct task_struct *task);
 void yz_fd_handoff_cancel_all(void);
 void yz_mount_ns_release_task(struct task_struct *task);
 void yz_mount_ns_clear_all(void);
+int yz_mount_ns_enable(void);
+void yz_mount_ns_disable(void);
 
 struct yz_early_packet_state {
 	int packet_fd;
@@ -149,6 +151,12 @@ bool yz_match_early_native_target(const char *filename, char *label,
 const char *yz_early_loader_path(bool compat);
 const char *yz_early_native_core_path(bool compat);
 void yz_close_current_fd(int fd);
+bool yz_collect_uid_policy_snapshot(struct yz_uid_policy_entry *entries,
+				    u32 capacity, u32 *out_count,
+				    bool *out_default_umount,
+				    u32 *out_manager_appid, bool *out_complete,
+				    bool *out_kernel_umount,
+				    bool *out_module_mounted);
 void yz_cache_name(char *buf, size_t len);
 int yz_stage_fd(const char *path, const char *name,
 		struct ksu_file_load_policy *policy_state);

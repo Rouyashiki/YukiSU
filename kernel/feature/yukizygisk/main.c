@@ -1,10 +1,37 @@
+#include <linux/build_bug.h>
 #include <linux/compiler.h>
 #include <linux/mutex.h>
 
 #include "internal.h"
 #include "fixed_policy.h"
+#include "feature/kernel_umount.h"
+#include "policy/allowlist.h"
 #include "runtime/ksud.h"
+#include "runtime/ksud_boot.h"
 #include "klog.h" // IWYU pragma: keep
+
+bool yz_collect_uid_policy_snapshot(struct yz_uid_policy_entry *entries,
+				    u32 capacity, u32 *out_count,
+				    bool *out_default_umount,
+				    u32 *out_manager_appid, bool *out_complete,
+				    bool *out_kernel_umount,
+				    bool *out_module_mounted)
+{
+	BUILD_BUG_ON(sizeof(struct yz_uid_policy_entry) !=
+		     sizeof(struct ksu_uid_policy_snap_entry));
+	BUILD_BUG_ON(offsetof(struct yz_uid_policy_entry, uid) !=
+		     offsetof(struct ksu_uid_policy_snap_entry, uid));
+	BUILD_BUG_ON(offsetof(struct yz_uid_policy_entry, flags) !=
+		     offsetof(struct ksu_uid_policy_snap_entry, flags));
+
+	if (out_kernel_umount)
+		*out_kernel_umount = ksu_is_kernel_umount_enabled();
+	if (out_module_mounted)
+		*out_module_mounted = READ_ONCE(ksu_module_mounted);
+	return ksu_export_uid_policy_snapshot(
+	    (struct ksu_uid_policy_snap_entry *)entries, capacity, out_count,
+	    out_default_umount, out_manager_appid, out_complete);
+}
 
 static DEFINE_MUTEX(yz_feature_lock);
 static bool yz_early_ready;
@@ -94,9 +121,12 @@ int yz_feature_set_enabled(bool enabled)
 			goto undo_exit;
 		}
 		yz_endpoint_enable();
+		yz_mount_ns_enable();
+		yz_endpoint_refresh_policy();
 		WRITE_ONCE(yukizygisk_enabled, true);
 	} else {
 		WRITE_ONCE(yukizygisk_enabled, false);
+		yz_mount_ns_disable();
 		yz_mount_ns_clear_all();
 		smp_store_release(&yz_early_ready, false);
 		yz_endpoint_suspend();

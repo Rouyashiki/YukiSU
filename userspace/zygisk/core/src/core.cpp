@@ -1058,9 +1058,64 @@ struct ChildDecisionSnapshot {
 ChildDecisionSnapshot g_child_decision;
 std::vector<zygiskd::ZygoteModuleOutcome> g_pending_module_outcomes;
 
+bool zd_get_flags(int uid, uint32_t *out_flags);
+
+bool try_prctl_query_uid_flags(const yz_child_snapshot &snap, int uid,
+                               uint32_t *out_flags) {
+  if (out_flags == nullptr || snap.prctl_cookie == 0 || uid < 0)
+    return false;
+  const long ret = prctl(
+      YZ_PRCTL_CHILD_OPTION,
+      static_cast<unsigned long>(static_cast<uint32_t>(snap.prctl_cookie)),
+      static_cast<unsigned long>(
+          static_cast<uint32_t>(snap.prctl_cookie >> 32)),
+      static_cast<unsigned long>((YZ_PRCTL_SUBOP_QUERY_UID_FLAGS << 16) |
+                                 yukizygisk::endpoint::kAbi),
+      static_cast<unsigned long>(static_cast<uint32_t>(uid)));
+  if (ret >= 0 && (static_cast<uint32_t>(ret) & YZ_PRCTL_UID_FLAGS_TAG) != 0) {
+    *out_flags = static_cast<uint32_t>(ret) & 0x3U;
+    return true;
+  }
+  return false;
+}
+
 bool zd_get_flags(int uid, uint32_t *out_flags) {
   static_assert(sizeof(yz_config) ==
                 sizeof(zygiskd::QueryChildDecisionResponse::config_bytes));
+  yz_child_snapshot snap{};
+  if (yukizygisk::endpoint::read_snapshot(snap) &&
+      (snap.flags & YZ_SNAP_F_VALID) != 0) {
+    yz_log_set_child_mode(true, (snap.flags & YZ_SNAP_F_DEBUG_CHILD_LOG) != 0);
+    uint32_t flags = 0;
+    bool resolved = false;
+    if (uid == 0) {
+      resolved = out_flags == nullptr;
+    } else if (uid > 0) {
+      resolved = yukizygisk::endpoint::lookup_uid_flags(
+          snap, static_cast<uint32_t>(uid), &flags);
+      if (resolved && snap.manager_appid != YZ_SNAPSHOT_MANAGER_NONE) {
+        const uint32_t appid = static_cast<uint32_t>(uid) % 100000U;
+        if (appid >= 10000U && appid <= 19999U && appid == snap.manager_appid)
+          flags = (flags | YZ_UID_POLICY_F_GRANTED_ROOT) &
+                  ~YZ_UID_POLICY_F_SHOULD_UMOUNT;
+      }
+      if (!resolved)
+        resolved = try_prctl_query_uid_flags(snap, uid, &flags);
+    }
+    if (resolved) {
+      memcpy(&g_yz_config, &snap.yz_config_raw, sizeof(g_yz_config));
+      g_child_decision.pid = getpid();
+      g_child_decision.uid = uid;
+      g_child_decision.valid = true;
+      g_child_decision.process_flags = flags;
+      g_child_decision.catalog_cookie = snap.catalog_cookie;
+      g_child_decision.total_modules = snap.total_modules;
+      g_child_decision.suspended_mask_low64 = snap.suspended_mask_low64;
+      if (out_flags != nullptr)
+        *out_flags = flags;
+      return true;
+    }
+  }
   const int sock = connect_zygiskd();
   if (sock < 0) {
     g_child_decision = {};
@@ -1103,12 +1158,48 @@ bool zd_get_flags(int uid, uint32_t *out_flags) {
   return ok;
 }
 
+enum class PremapSlotKind : uint8_t {
+  Premapped,
+  DeferredToChild,
+  FailedAtBoot,
+};
+
+struct PremapSlot {
+  uint32_t id = 0;
+  PremapSlotKind kind = PremapSlotKind::DeferredToChild;
+  bool has_private_deps = false;
+  char module_id[zygiskd::kNativeModuleNameMax]{};
+  yukizygisk::linker::Library library;
+};
+
+bool g_premap_initialized = false;
+uint64_t g_premap_catalog_cookie = 0;
+bool g_premap_file_backed = false;
+std::vector<PremapSlot> g_premap_slots;
+
 void flush_module_load_session() {
   std::vector<zygiskd::ZygoteModuleOutcome> outcomes;
   outcomes.swap(g_pending_module_outcomes);
   const bool restore = g_module_policy_armed;
   if (outcomes.empty() && !restore)
     return;
+  if (!restore && g_monitor_zygote_generation != 0 &&
+      g_premap_catalog_cookie != 0) {
+    yz_child_snapshot snap{};
+    if (yukizygisk::endpoint::read_snapshot(snap) &&
+        (snap.flags & YZ_SNAP_F_VALID) != 0 &&
+        snap.catalog_cookie == g_premap_catalog_cookie &&
+        snap.reported_zygote_generation == g_monitor_zygote_generation) {
+      const bool all_reported = std::all_of(
+          outcomes.begin(), outcomes.end(),
+          [&snap](const zygiskd::ZygoteModuleOutcome &item) {
+            return item.state == YZ_RUNTIME_STATE_INJECTED && item.id < 64 &&
+                   ((snap.reported_success_mask_low64 >> item.id) & 1ULL) != 0;
+          });
+      if (all_reported)
+        return;
+    }
+  }
   bool connected = false;
   const uint8_t ack = zd_finish_module_batch(outcomes, restore, &connected);
   if ((ack & zygiskd::kFinishBatchAckHandled) != 0) {
@@ -1136,25 +1227,6 @@ int open_lazy_zygisk_subdir(int module_id) {
   close(dir_fd);
   return sub_fd;
 }
-
-enum class PremapSlotKind : uint8_t {
-  Premapped,
-  DeferredToChild,
-  FailedAtBoot,
-};
-
-struct PremapSlot {
-  uint32_t id = 0;
-  PremapSlotKind kind = PremapSlotKind::DeferredToChild;
-  bool has_private_deps = false;
-  char module_id[zygiskd::kNativeModuleNameMax]{};
-  yukizygisk::linker::Library library;
-};
-
-bool g_premap_initialized = false;
-uint64_t g_premap_catalog_cookie = 0;
-bool g_premap_file_backed = false;
-std::vector<PremapSlot> g_premap_slots;
 
 void format_module_origin(char *origin, size_t size, const char *module_id,
                           uint32_t index) {
@@ -2069,6 +2141,33 @@ bool zygisk_modules_force_denylist_unmount() {
 bool zygisk_enter_clean_mount_ns() {
   if (g_monitor_zygote_generation == 0)
     return false;
+  yz_child_snapshot snap{};
+  if (yukizygisk::endpoint::read_snapshot(snap) &&
+      (snap.flags & YZ_SNAP_F_VALID) != 0) {
+    if ((snap.flags & YZ_SNAP_F_KERNEL_UMOUNT_ENABLED) == 0 ||
+        (snap.flags & YZ_SNAP_F_MODULE_MOUNTED) == 0)
+      return false;
+    if (snap.prctl_cookie != 0 &&
+        snap.clean_mnt_ns_generation == g_monitor_zygote_generation) {
+      errno = 0;
+      const long ret = prctl(
+          YZ_PRCTL_CHILD_OPTION,
+          static_cast<unsigned long>(static_cast<uint32_t>(snap.prctl_cookie)),
+          static_cast<unsigned long>(
+              static_cast<uint32_t>(snap.prctl_cookie >> 32)),
+          static_cast<unsigned long>(
+              (YZ_PRCTL_SUBOP_INSTALL_CLEAN_MNT_NS << 16) |
+              yukizygisk::endpoint::kAbi),
+          static_cast<unsigned long>(g_monitor_zygote_generation));
+      if (ret == 0) {
+        LOGI("clean-mnt-ns: switched to clean mount namespace (gen=%u)",
+             g_monitor_zygote_generation);
+        return true;
+      }
+      if (errno == ECANCELED)
+        return false;
+    }
+  }
   int s = connect_zygiskd();
   if (s < 0) {
     LOGE("clean-mnt-ns: cannot request daemon switch: %s", strerror(errno));

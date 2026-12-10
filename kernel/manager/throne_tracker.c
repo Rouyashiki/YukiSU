@@ -15,6 +15,9 @@
 #include "manager/throne_tracker.h"
 #include "ksu.h"
 #include "util.h"
+#ifdef CONFIG_KSU_YUKIZYGISK
+#include "feature/yukizygisk/api.h"
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 
 uid_t ksu_manager_uid = KSU_INVALID_UID;
 uid_t ksu_manager_appid = KSU_INVALID_UID;
@@ -37,6 +40,9 @@ static void update_primary_manager(void)
 			break;
 		}
 	}
+#ifdef CONFIG_KSU_YUKIZYGISK
+	yz_endpoint_refresh_policy();
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 }
 
 void ksu_set_manager_appid_for_index(uid_t appid, int signature_index)
@@ -254,6 +260,9 @@ static void crown_manager(const char *apk, struct list_head *uid_data,
 				    np->appid, signature_index);
 			} else {
 				ksu_set_manager_appid(np->appid);
+#ifdef CONFIG_KSU_YUKIZYGISK
+				yz_endpoint_refresh_policy();
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 			}
 			break;
 		}

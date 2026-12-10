@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstddef>
@@ -33,6 +34,9 @@ struct ErrnoGuard {
   int value;
 };
 
+std::atomic<bool> g_in_zygote_child{false};
+std::atomic<bool> g_debug_child_log{false};
+
 int connect_zygiskd() {
   return yukizygisk::endpoint::connect(yukizygisk::endpoint::Clock::now(),
                                        true);
@@ -40,9 +44,18 @@ int connect_zygiskd() {
 
 } // namespace
 
+extern "C" void yz_log_set_child_mode(bool in_child, bool debug_child_log) {
+  g_debug_child_log.store(debug_child_log, std::memory_order_release);
+  g_in_zygote_child.store(in_child, std::memory_order_release);
+}
+
 extern "C" void yz_log(uint8_t level, const char *format, ...) {
   const ErrnoGuard errno_guard;
   if (level > static_cast<uint8_t>(zygiskd::LogLevel::Error))
+    return;
+  if (g_in_zygote_child.load(std::memory_order_acquire) &&
+      !g_debug_child_log.load(std::memory_order_acquire) &&
+      level <= static_cast<uint8_t>(zygiskd::LogLevel::Info))
     return;
 
   std::array<char, zygiskd::kLogMessageMax + 1> message{};

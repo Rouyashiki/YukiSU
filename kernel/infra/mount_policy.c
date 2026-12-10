@@ -9,6 +9,9 @@
 #include <linux/string.h>
 #include "feature/kernel_umount.h"
 #include "infra/mount_policy.h"
+#ifdef CONFIG_KSU_YUKIZYGISK
+#include "feature/yukizygisk/api.h"
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 
 static atomic64_t mount_policy_generation = ATOMIC64_INIT(2);
 static DECLARE_WAIT_QUEUE_HEAD(mount_policy_wait);
@@ -160,6 +163,9 @@ void ksu_mount_policy_changed(void)
 	smp_wmb();
 	atomic64_inc(&mount_policy_generation);
 	wake_up_all(&mount_policy_wait);
+#ifdef CONFIG_KSU_YUKIZYGISK
+	yz_endpoint_set_clean_mnt_ns_gen(0, 0);
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 }
 
 void ksu_mount_policy_poll(struct file *file, struct poll_table_struct *wait)

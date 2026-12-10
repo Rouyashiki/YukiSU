@@ -52,6 +52,9 @@ static int kernel_umount_feature_set(u64 value)
 {
 	bool enable = value != 0;
 	WRITE_ONCE(ksu_kernel_umount_enabled, enable);
+#ifdef CONFIG_KSU_YUKIZYGISK
+	yz_endpoint_refresh_policy();
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 	pr_info("kernel_umount: set to %d\n", enable);
 	return 0;
 }

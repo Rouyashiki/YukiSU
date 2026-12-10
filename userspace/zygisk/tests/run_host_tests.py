@@ -169,3 +169,130 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-') as temporary:
             str(root / 'userspace/zygisk/daemon/crash_monitor.cpp'),
             '-o', str(binary))
         run(str(binary))
+    daemon_src = (root / 'userspace/zygisk/daemon/zygiskd.cpp').read_text()
+    note_start = daemon_src.index('void note_reported_zygote_module(')
+    note_fn = daemon_src[note_start:daemon_src.index('\n}', note_start) + 2]
+    (build / 'note_reported.inc').write_text(note_fn)
+
+    child_fast_path_test = build / 'child_fast_path_test.cpp'
+    child_fast_path_test.write_text(r'''
+#include <algorithm>
+#include <cassert>
+#include <cerrno>
+#include <cstdio>
+#include <string>
+#include <vector>
+#include "uapi/yukizygisk.h"
+#include "userspace/zygisk/core/src/log.hpp"
+#include "userspace/zygisk/daemon/zygiskd.hpp"
+#include "userspace/zygisk/endpoint.hpp"
+
+static int g_log_connect_attempts = 0;
+namespace yukizygisk::endpoint {
+int connect(Deadline, bool) {
+  ++g_log_connect_attempts;
+  errno = ECONNREFUSED;
+  return -1;
+}
+} // namespace yukizygisk::endpoint
+
+struct FakeCatalog {
+  bool is_frozen = true;
+  bool frozen() const { return is_frozen; }
+};
+struct FakeModule {
+  std::string name;
+};
+static FakeCatalog g_catalog;
+static uint64_t g_fake_cookie = 0xabcULL;
+static uint64_t current_catalog_cookie() { return g_fake_cookie; }
+static std::vector<FakeModule> g_modules{{"m0"}, {"m1"}, {"m2"}};
+static uint32_t g_reported_zygote_generation = 0;
+static uint64_t g_reported_success_mask_low64 = 0;
+static uint64_t g_reported_catalog_cookie = 0;
+#include "note_reported.inc"
+
+static bool should_skip_finish_batch(
+    const std::vector<zygiskd::ZygoteModuleOutcome> &outcomes, bool restore,
+    uint32_t gen, uint64_t cookie, const yz_child_snapshot &snap) {
+  if (restore || gen == 0 || cookie == 0)
+    return false;
+  if ((snap.flags & YZ_SNAP_F_VALID) == 0 || snap.catalog_cookie != cookie ||
+      snap.reported_zygote_generation != gen)
+    return false;
+  return std::all_of(
+      outcomes.begin(), outcomes.end(),
+      [&snap](const zygiskd::ZygoteModuleOutcome &item) {
+        return item.state == YZ_RUNTIME_STATE_INJECTED && item.id < 64 &&
+               ((snap.reported_success_mask_low64 >> item.id) & 1ULL) != 0;
+      });
+}
+
+int main() {
+  errno = EINVAL;
+  yz_log_set_child_mode(false, false);
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Info), "parent info %d", 1);
+  assert(g_log_connect_attempts == 1);
+  assert(errno == EINVAL);
+
+  yz_log_set_child_mode(true, false);
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Debug), "child dbg %d", 2);
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Info), "child info %d", 3);
+  assert(g_log_connect_attempts == 1);
+  assert(errno == EINVAL);
+
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Warning), "child warn %d", 4);
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Error), "child err %d", 5);
+  assert(g_log_connect_attempts == 3);
+
+  yz_log_set_child_mode(true, true);
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Info), "child debug on %d", 6);
+  assert(g_log_connect_attempts == 4);
+
+  yz_child_snapshot snap{};
+  snap.flags = YZ_SNAP_F_VALID;
+  snap.catalog_cookie = 0xabcULL;
+  snap.reported_zygote_generation = 9;
+  snap.reported_success_mask_low64 = (1ULL << 0) | (1ULL << 2);
+  std::vector<zygiskd::ZygoteModuleOutcome> outcomes{
+      {0, YZ_RUNTIME_STATE_INJECTED, {}, "m0"},
+      {2, YZ_RUNTIME_STATE_INJECTED, {}, "m2"},
+  };
+  assert(should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+  assert(!should_skip_finish_batch(outcomes, true, 9, 0xabcULL, snap));
+  assert(!should_skip_finish_batch(outcomes, false, 8, 0xabcULL, snap));
+  assert(!should_skip_finish_batch(outcomes, false, 9, 0xdefULL, snap));
+  outcomes[1].state = YZ_RUNTIME_STATE_FAILED;
+  assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+  outcomes[1].state = YZ_RUNTIME_STATE_SAFEMODE;
+  assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+  outcomes[1] = {1, YZ_RUNTIME_STATE_INJECTED, {}, "m1"};
+  assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+  outcomes[1] = {64, YZ_RUNTIME_STATE_INJECTED, {}, "m64"};
+  assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+
+  // Daemon hot-restart while Zygote stays alive (g_reported_zygote_generation == 0).
+  g_reported_zygote_generation = 0;
+  g_reported_success_mask_low64 = 0;
+  g_reported_catalog_cookie = 0xabcULL;
+  note_reported_zygote_module(17, "m0", YZ_RUNTIME_STATE_INJECTED);
+  note_reported_zygote_module(17, "m2", YZ_RUNTIME_STATE_INJECTED);
+  assert(g_reported_zygote_generation == 17);
+  assert(g_reported_success_mask_low64 == ((1ULL << 0) | (1ULL << 2)));
+  // Subsequent Zygote restart resets old mask and adopts new generation.
+  note_reported_zygote_module(18, "m1", YZ_RUNTIME_STATE_INJECTED);
+  assert(g_reported_zygote_generation == 18);
+  assert(g_reported_success_mask_low64 == (1ULL << 1));
+
+  puts("PASS: child log suppression and batch dedup fast path");
+  return 0;
+}
+''')
+    child_fast_path_bin = build / 'child_fast_path_test'
+    run(compiler, *flags, '-I' + str(build),
+        '-I' + str(root / 'userspace/zygisk/core/src'),
+        '-DYUKIZYGISK_RUNTIME_LOG=1', '-DYUKIZYGISK_LOG_SOURCE=1',
+        str(child_fast_path_test),
+        str(root / 'userspace/zygisk/core/src/runtime_log.cpp'),
+        '-o', str(child_fast_path_bin))
+    run(str(child_fast_path_bin))

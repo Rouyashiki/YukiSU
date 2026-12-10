@@ -56,5 +56,9 @@ int yz_endpoint_install_fd(u32 abi);
 int yz_endpoint_get_fd(void __user *arg);
 int yz_endpoint_register(void __user *arg);
 int yz_endpoint_unregister(void __user *arg);
+int yz_endpoint_publish_snapshot(void __user *arg);
+void yz_endpoint_refresh_policy(void);
+void yz_endpoint_set_clean_mnt_ns_gen(u32 abi, u32 generation);
+u64 yz_endpoint_prctl_cookie(void);
 
 #endif

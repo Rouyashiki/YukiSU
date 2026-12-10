@@ -30,6 +30,7 @@
 #include "connector_runtime.hpp"
 #include "hook.hpp"
 #include "log.hpp"
+#include "userspace/zygisk/endpoint.hpp"
 
 namespace {
 
@@ -222,9 +223,20 @@ void hide_art_method_fds(void *jit) {
   closedir(dir);
 }
 
+void enter_child_log_mode() {
+  const int saved_errno = errno;
+  yz_child_snapshot snap{};
+  const bool ok = yukizygisk::endpoint::read_snapshot(snap) &&
+                  (snap.flags & YZ_SNAP_F_VALID) != 0;
+  yz_log_set_child_mode(true,
+                        ok && (snap.flags & YZ_SNAP_F_DEBUG_CHILD_LOG) != 0);
+  errno = saved_errno;
+}
+
 void new_art_post_fork_child(void *jit, bool is_system_server, bool is_zygote) {
   PltCallback callback;
   if (g_zygote_pid != 0 && getpid() != g_zygote_pid) {
+    enter_child_log_mode();
     const int saved_errno = errno;
     // Clear ART's owner before it can queue MapBootImageMethodsTask. The
     // child keeps its existing image pages; the parent's shared fd is intact.
@@ -457,8 +469,10 @@ int new_fork() {
   }
   const int result =
       yukizygisk::plt_lifecycle::fork_process(g_orig_fork.load());
-  if (result == 0)
+  if (result == 0) {
     g_plt_callbacks.store(1, std::memory_order_release);
+    enter_child_log_mode();
+  }
   return result;
 }
 
@@ -493,8 +507,10 @@ void ctx_fork_pre(ZygiskContext *ctx, bool fifo_ui = false) {
     set_fifo_ui_scheduler(SCHED_FIFO, 1);
   ctx->fork_attempted = true;
   ctx->pid = yukizygisk::plt_lifecycle::fork_process(g_orig_fork.load());
-  if (ctx->pid == 0)
+  if (ctx->pid == 0) {
     g_plt_callbacks.store(0, std::memory_order_release);
+    enter_child_log_mode();
+  }
   ctx->fork_errno = ctx->pid < 0 ? errno : 0;
   if (fifo_ui) {
     if (ctx->pid == 0) {
@@ -949,6 +965,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            ctx.child_zygote = &is_child_zygote;
            ctx.skip_fd_sanitize = true;
            g_ctx = &ctx;
+           enter_child_log_mode();
            bool run_modules = !is_isolated(uid) && !is_child_zygote;
            const bool can_unmap =
                !is_child_zygote || yz_app_zygote_can_unmap(env, nice_name, uid);
@@ -1003,6 +1020,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            ctx.child_zygote = &is_child_zygote;
            ctx.skip_fd_sanitize = true;
            g_ctx = &ctx;
+           enter_child_log_mode();
            bool run_modules = !is_isolated(uid) && !is_child_zygote;
            const bool can_unmap =
                !is_child_zygote || yz_app_zygote_can_unmap(env, nice_name, uid);
@@ -1059,6 +1077,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            ctx.child_zygote = &is_child_zygote;
            ctx.skip_fd_sanitize = true;
            g_ctx = &ctx;
+           enter_child_log_mode();
            bool run_modules = !is_isolated(uid) && !is_child_zygote;
            const bool can_unmap =
                !is_child_zygote || yz_app_zygote_can_unmap(env, nice_name, uid);

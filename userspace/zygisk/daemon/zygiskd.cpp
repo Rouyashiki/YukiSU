@@ -1565,6 +1565,78 @@ uint32_t query_flags(uint32_t uid) {
 }
 
 yz_config g_yz_config = yukizygisk::config::defaults;
+#if defined(__LP64__)
+constexpr uint8_t kRuntimeAbi = YZ_RUNTIME_ABI_64;
+#else
+constexpr uint8_t kRuntimeAbi = YZ_RUNTIME_ABI_32;
+#endif
+bool g_debug_child_log = false;
+bool g_endpoint_registered = false;
+uint32_t g_reported_zygote_generation = 0;
+uint64_t g_reported_success_mask_low64 = 0;
+uint64_t g_reported_catalog_cookie = 0;
+yz_child_snapshot_publish_cmd g_last_published_snapshot{};
+bool g_snapshot_published = false;
+
+void maybe_publish_child_snapshot(bool force = false) {
+  if (!g_endpoint_registered)
+    return;
+  yz_child_snapshot_publish_cmd cmd{};
+  cmd.abi = kRuntimeAbi;
+  cmd.flags = YZ_SNAP_PUB_F_VALID;
+  if (g_debug_child_log)
+    cmd.flags |= YZ_SNAP_PUB_F_DEBUG_CHILD_LOG;
+  memcpy(&cmd.yz_config_raw, &g_yz_config, sizeof(g_yz_config));
+  const uint64_t cookie = g_catalog.frozen() ? current_catalog_cookie() : 0;
+  if (cookie != g_reported_catalog_cookie) {
+    g_reported_catalog_cookie = cookie;
+    g_reported_success_mask_low64 = 0;
+  }
+  if (cookie != 0) {
+    cmd.catalog_cookie = cookie;
+    cmd.total_modules =
+        static_cast<uint32_t>(std::min<size_t>(g_modules.size(), 1024));
+    const size_t mask_limit = std::min<size_t>(g_modules.size(), 64);
+    for (size_t i = 0; i < mask_limit; ++i) {
+      if (g_crash_monitor.suspended(g_modules[i].name))
+        cmd.suspended_mask_low64 |= (uint64_t{1} << i);
+    }
+  }
+  cmd.reported_zygote_generation = g_reported_zygote_generation;
+  cmd.reported_success_mask_low64 = g_reported_success_mask_low64;
+  cmd.manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
+
+  if (!force && g_snapshot_published &&
+      memcmp(&cmd, &g_last_published_snapshot, sizeof(cmd)) == 0)
+    return;
+  if (ksud::ksuctl(KSU_IOCTL_YZ_PUBLISH_SNAPSHOT, &cmd) == 0) {
+    g_last_published_snapshot = cmd;
+    g_snapshot_published = true;
+  }
+}
+
+void note_reported_zygote_module(uint32_t generation, const char *module_id,
+                                 uint8_t state) {
+  if (generation == 0 || module_id == nullptr ||
+      state != YZ_RUNTIME_STATE_INJECTED)
+    return;
+  if (generation != g_reported_zygote_generation) {
+    g_reported_zygote_generation = generation;
+    g_reported_success_mask_low64 = 0;
+  }
+  const uint64_t cookie = g_catalog.frozen() ? current_catalog_cookie() : 0;
+  if (cookie != g_reported_catalog_cookie) {
+    g_reported_catalog_cookie = cookie;
+    g_reported_success_mask_low64 = 0;
+  }
+  const size_t limit = std::min<size_t>(g_modules.size(), 64);
+  for (size_t i = 0; i < limit; ++i) {
+    if (g_modules[i].name == module_id) {
+      g_reported_success_mask_low64 |= (uint64_t{1} << i);
+      break;
+    }
+  }
+}
 
 void read_yzconfig() {
   yz_config cfg = yukizygisk::config::defaults;
@@ -1587,6 +1659,7 @@ void read_yzconfig() {
     DLOGE("yzconfig: read failed: %s", strerror(errno));
   }
   g_yz_config = cfg;
+  g_debug_child_log = config_read && root.at("debug_child_log").bool_or(false);
   g_crash_monitor.set_protection_enabled(
       config_read && root.at("crash_protection").bool_or(false));
   zygiskd::logging::set_kernel_mirror(cfg.dmesg_log != 0);
@@ -1597,13 +1670,8 @@ void read_yzconfig() {
         "dmesg_log=%u",
         cfg.yukilinker, yukizygisk::config::anonymous(cfg) ? 1U : 0U,
         cfg.denylist_mode, cfg.dmesg_log);
+  maybe_publish_child_snapshot();
 }
-
-#if defined(__LP64__)
-constexpr uint8_t kRuntimeAbi = YZ_RUNTIME_ABI_64;
-#else
-constexpr uint8_t kRuntimeAbi = YZ_RUNTIME_ABI_32;
-#endif
 
 int open_exit_history(yz_exit_history_fd_cmd *command) {
   return ksud::ksuctl(KSU_IOCTL_YZ_GET_EXIT_HISTORY_FD, command);
@@ -2522,6 +2590,16 @@ void handle_client(int client) {
         getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cr, &crlen) == 0 &&
         cr.pid > 0)
       ok = report_runtime(cr.pid, YZ_RUNTIME_KIND_ZYGOTE, generation) ? 1 : 0;
+    if (ok != 0 && generation != 0) {
+      const uint64_t cookie = g_catalog.frozen() ? current_catalog_cookie() : 0;
+      if (generation != g_reported_zygote_generation ||
+          cookie != g_reported_catalog_cookie) {
+        g_reported_zygote_generation = generation;
+        g_reported_catalog_cookie = cookie;
+        g_reported_success_mask_low64 = 0;
+      }
+      maybe_publish_child_snapshot();
+    }
     write_exact(client, &ok, sizeof(ok));
     break;
   }
@@ -2538,6 +2616,11 @@ void handle_client(int client) {
                           report.module_id, report.state)
                ? 1
                : 0;
+    if (ok != 0) {
+      note_reported_zygote_module(report.generation, report.module_id,
+                                  report.state);
+      maybe_publish_child_snapshot();
+    }
     write_exact(client, &ok, sizeof(ok));
     break;
   }
@@ -2716,6 +2799,7 @@ void handle_client(int client) {
     maybe_refresh_frozen_modules();
     refresh_cached_module_epochs();
     g_crash_monitor.drain();
+    maybe_publish_child_snapshot();
 
     yz_runtime_query_cmd runtime{};
     const bool have_runtime =
@@ -2902,7 +2986,11 @@ void handle_client(int client) {
                                 YZ_RUNTIME_KIND_ZYGOTE, req.generation,
                                 item.module_id, item.state))
               reports_ok = false;
+            else
+              note_reported_zygote_module(req.generation, item.module_id,
+                                          item.state);
           }
+          maybe_publish_child_snapshot();
         } else {
           reports_ok = false;
         }
@@ -2932,6 +3020,7 @@ void handle_client(int client) {
       refresh_cached_module_epochs();
     }
     g_crash_monitor.drain();
+    maybe_publish_child_snapshot();
 
     const uint64_t cookie = g_catalog.frozen() ? current_catalog_cookie() : 0;
     zygiskd::QueryChildDecisionResponse resp{};
@@ -3241,6 +3330,7 @@ int run_daemon() {
     notify_ready(ready_fd, false);
     return 1;
   }
+  g_endpoint_registered = true;
 
   latch_native_mode();
   if (!rescan_modules(true)) {
@@ -3268,12 +3358,15 @@ int run_daemon() {
   g_crash_monitor.start(ksud::YUKIZYGISK_CURRENT_DIAGNOSTICS_DIR, kRuntimeAbi);
   g_exit_history.start(true);
   g_exit_history.drain(query_runtime_snapshot, cancel_unbound_hyos_sessions);
-  DLOGI("zygiskd up: endpoint registered, netlink proto=%d", YZ_NETLINK_PROTO);
+  maybe_publish_child_snapshot(true);
+  DLOGI("zygiskd up: endpoint registered, netlink proto=%d, modules=%s",
+        YZ_NETLINK_PROTO, kModulesDir);
   notify_ready(ready_fd, true);
 
   for (;;) {
     reap_terminating_companions();
     g_crash_monitor.tick();
+    maybe_publish_child_snapshot();
     g_exit_history.retry();
     std::vector<pollfd> poll_fds;
     std::vector<uint32_t> module_companion_indices;
@@ -3340,8 +3433,6 @@ int run_daemon() {
     if (!g_terminating_companions.empty())
       poll_timeout = poll_timeout < 0 ? 1000 : std::min(poll_timeout, 1000);
 
-    // Netlink does not guarantee a HUP when its kernel provider is removed.
-    poll_timeout = poll_timeout < 0 ? 1000 : std::min(poll_timeout, 1000);
     const int poll_result =
         poll(poll_fds.data(), poll_fds.size(), poll_timeout);
     if (poll_result < 0) {
@@ -3401,6 +3492,7 @@ int run_daemon() {
                            cancel_unbound_hyos_sessions);
     if (poll_fds[tombstone_watch_index].revents != 0)
       g_crash_monitor.drain();
+    maybe_publish_child_snapshot();
     if (poll_fds[0].revents & POLLIN) {
       int client = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
       if (client >= 0) {

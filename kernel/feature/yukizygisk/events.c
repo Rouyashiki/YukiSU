@@ -14,6 +14,7 @@
 
 static struct sock __rcu *yz_event_sock;
 static u32 yz_event_generation;
+static u32 yz_last_event_generation;
 
 static int yz_multicast(struct sk_buff *skb)
 {
@@ -108,6 +109,8 @@ int yz_events_init(void)
 	};
 	struct sock *sock;
 
+	u32 gen;
+
 	if (rcu_access_pointer(yz_event_sock))
 		return 0;
 	sock = netlink_kernel_create(&init_net, YZ_NETLINK_PROTO, &cfg);
@@ -115,7 +118,11 @@ int yz_events_init(void)
 		pr_err("yukizygisk: event netlink creation failed\n");
 		return -ENODEV;
 	}
-	yz_event_generation = get_random_u32() ?: 1;
+	do {
+		gen = get_random_u32() ?: 1;
+	} while (gen == yz_last_event_generation);
+	yz_event_generation = gen;
+	yz_last_event_generation = gen;
 	rcu_assign_pointer(yz_event_sock, sock);
 	pr_info("yukizygisk: event netlink ready proto=%d\n", YZ_NETLINK_PROTO);
 	return 0;
@@ -127,6 +134,8 @@ void yz_events_exit(void)
 
 	if (!sock)
 		return;
+	WRITE_ONCE(yz_event_generation, 0);
+	(void)yz_emit_event(0, 0, 0);
 	RCU_INIT_POINTER(yz_event_sock, NULL);
 	synchronize_rcu();
 	netlink_kernel_release(sock);

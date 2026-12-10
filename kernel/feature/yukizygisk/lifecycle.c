@@ -267,6 +267,5 @@ void ksu_yukizygisk_on_setresuid(uid_t old_uid, uid_t new_uid)
 	if (specialized) {
 		pr_info("yukizygisk: app specialized pid=%d uid=%u appid=%u\n",
 			pid, new_uid, new_uid % 100000);
-		yz_emit_specialize(pid, new_uid % 100000);
 	}
 }

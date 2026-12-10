@@ -11,6 +11,9 @@
 #include "manager/dynamic_manager.h"
 #include "manager/manager_identity.h"
 #include "uapi/supercall.h"
+#ifdef CONFIG_KSU_YUKIZYGISK
+#include "feature/yukizygisk/api.h"
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 
 #define KSU_DYNAMIC_MANAGER_HASH_BITS 6
 
@@ -265,6 +268,9 @@ void ksu_dynamic_manager_note_scanned(uid_t appid,
 	rebuild_trusted_cache_locked();
 out:
 	mutex_unlock(&dynamic_manager_lock);
+#ifdef CONFIG_KSU_YUKIZYGISK
+	yz_endpoint_refresh_policy();
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 }
 
 int ksu_dynamic_manager_set_config(
@@ -340,6 +346,9 @@ int ksu_dynamic_manager_set_config(
 		*need_rescan = true;
 
 	mutex_unlock(&dynamic_manager_lock);
+#ifdef CONFIG_KSU_YUKIZYGISK
+	yz_endpoint_refresh_policy();
+#endif // #ifdef CONFIG_KSU_YUKIZYGISK
 	return 0;
 out:
 	for (i = 0; i < count; i++)
