@@ -75,7 +75,9 @@ void native_bootstrap(const char *loader_path, int fd, int packet_fd,
   auto *data = reinterpret_cast<yz_native_stub *>(launch + YZ_NATIVE_STUB_DATA);
   data->magic = YZ_NATIVE_STUB_MAGIC;
   data->version = YZ_NATIVE_STUB_VERSION;
+  uintptr_t fake_at_entry_slot = reinterpret_cast<uintptr_t>(launch);
   data->entry = reinterpret_cast<uintptr_t>(native_test_resume);
+  data->entry_slot = reinterpret_cast<uintptr_t>(&fake_at_entry_slot);
   data->linker = getauxval(AT_BASE);
   if (fault == 1)
     data->linker = reinterpret_cast<uintptr_t>(parser);
@@ -137,6 +139,7 @@ void native_bootstrap(const char *loader_path, int fd, int packet_fd,
                        : fault == 9               ? 8
                        : fault == 7 || fault == 8 ? data->completion.error
                                                   : 0;
+  assert(fake_at_entry_slot == data->entry);
   assert(data->status == expected && resumed == 1 && !data->resolver &&
          !data->resolver_size);
   if (fault == 7 || fault == 8)

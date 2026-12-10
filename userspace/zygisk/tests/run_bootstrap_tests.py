@@ -41,7 +41,8 @@ struct yz_early_packet_state {
 ''' + patch_imm + '''
 static void prepare(void *stub, uintptr_t saved, uintptr_t dlopen_addr,
                     uintptr_t dlsym_addr, int loader_fd, int core_fd, bool yuki,
-                    const yz_early_packet_state &early_packet) {
+                    const yz_early_packet_state &early_packet,
+                    uintptr_t *at_entry_slot) {
 ''' + arrays + '''
   u32 code[ARRAY_SIZE(tmpl)];
   u8 compat_code[ARRAY_SIZE(compat_tmpl)];
@@ -51,6 +52,10 @@ static void prepare(void *stub, uintptr_t saved, uintptr_t dlopen_addr,
   u32 cleanup_count = 0, cleanup_index;
 ''' + patch + '''
   auto *bytes = static_cast<u8 *>(stub);
+  const u32 marker = 0x52414e21u;
+  const u64 slot_addr = reinterpret_cast<uintptr_t>(at_entry_slot);
+  memcpy(bytes + 0x800, &marker, sizeof(marker));
+  memcpy(bytes + 0x810, &slot_addr, sizeof(slot_addr));
 #if defined(__aarch64__)
   memcpy(bytes, code, sizeof(code));
   memcpy(bytes + 0x100, cleanup64, sizeof(cleanup64));

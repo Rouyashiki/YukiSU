@@ -34,8 +34,9 @@ CHECK_OFFSET(completion, YZ_NS_COMPLETION);
 CHECK_OFFSET(completion.error, YZ_NS_ERROR);
 CHECK_OFFSET(completion.ownership, YZ_NS_OWNERSHIP);
 CHECK_OFFSET(close_loader, YZ_NS_CLOSE);
+CHECK_OFFSET(entry_slot, YZ_NS_ENTRY_SLOT);
 #undef CHECK_OFFSET
-_Static_assert(sizeof(struct yz_native_stub) == 664, "stub size");
+_Static_assert(sizeof(struct yz_native_stub) == 672, "stub size");
 _Static_assert(YZ_NS_MESSAGE + 256 - YZ_NS_STATUS == YZ_NS_REPORT_SIZE,
                "report size");
 

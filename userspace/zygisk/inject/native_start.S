@@ -47,6 +47,11 @@ yz_native_start:
   stp q30, q31, [sp, #768]
   adr x19, yz_native_start
   add x19, x19, #YZ_NATIVE_STUB_DATA
+  ldr x16, [x19, #YZ_NS_ENTRY_SLOT]
+  cbz x16, 8f
+  ldr x17, [x19, #YZ_NS_ENTRY]
+  str x17, [x16]
+8:
   mov x0, x19
   ldr x16, [x19, #YZ_NS_RESOLVER]
   blr x16
@@ -165,6 +170,10 @@ yz_native_start:
   vpush {d16-d31}
   adr r4, yz_native_start
   add r4, r4, #YZ_NATIVE_STUB_DATA
+  ldr r0, [r4, #YZ_NS_ENTRY_SLOT]
+  cmp r0, #0
+  ldrne r1, [r4, #YZ_NS_ENTRY]
+  strne r1, [r0]
   mov r0, r4
   ldr r12, [r4, #YZ_NS_RESOLVER]
   blx r12

@@ -25,6 +25,7 @@
 #define YZ_NS_ERROR 640
 #define YZ_NS_OWNERSHIP 644
 #define YZ_NS_CLOSE 648
+#define YZ_NS_ENTRY_SLOT 664
 
 #ifndef __ASSEMBLER__
 #ifdef __KERNEL__
@@ -54,6 +55,7 @@ struct yz_native_stub {
 	} completion;
 	__aligned_u64 close_loader;
 	__aligned_u64 libc_reference;
+	__aligned_u64 entry_slot;
 };
 #endif
 #endif

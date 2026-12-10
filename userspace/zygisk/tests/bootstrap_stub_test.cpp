@@ -19,6 +19,7 @@ static int loader_fd, core_fd;
 static bool use_loader, use_tango, called;
 static yz_early_packet_state packet;
 static void *stub;
+static uintptr_t fake_at_entry_slot;
 
 static void closed(int fd) {
   assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
@@ -31,6 +32,11 @@ static void closed(int fd) {
     assert(arg1 == 0x234567 && arg2 == 0x345678 && arg3 == 0x456789);
   }
   assert(called == (failure == 0));
+  if (!use_tango) {
+    assert(fake_at_entry_slot == reinterpret_cast<uintptr_t>(resume));
+    assert(*reinterpret_cast<const uint32_t *>(static_cast<const char *>(stub) +
+                                               0x800) == 0x52414e21u);
+  }
   closed(loader_fd);
   if (use_loader)
     closed(core_fd);
@@ -71,6 +77,11 @@ static void tango_entry(uint32_t got, uint32_t original, uint32_t address,
 
 static void *open_library(const char *name, int flags, const void *extinfo,
                           uintptr_t caller) {
+  if (!use_tango) {
+    assert(fake_at_entry_slot == reinterpret_cast<uintptr_t>(resume));
+    assert(*reinterpret_cast<const uint32_t *>(static_cast<const char *>(stub) +
+                                               0x800) == 0x52414e21u);
+  }
   assert(!strcmp(name, use_tango ? "libyloader32.so" : "test-loader.so"));
   assert(flags == (sizeof(void *) == 8 ? 2 : 0));
   assert(caller == reinterpret_cast<uintptr_t>(resume));
@@ -132,6 +143,11 @@ static void run_case(unsigned count) {
   stub = mmap(nullptr, getpagesize(), PROT_READ | PROT_WRITE | PROT_EXEC,
               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   assert(stub != MAP_FAILED);
+  uintptr_t address = reinterpret_cast<uintptr_t>(stub);
+  if (sizeof(void *) == 4)
+    address |= 1;
+  fake_at_entry_slot =
+      use_tango ? reinterpret_cast<uintptr_t>(resume) : address;
   if (use_tango) {
     yz_tango_bootstrap(
         static_cast<u8 *>(stub), 0x987654, reinterpret_cast<uintptr_t>(resume),
@@ -142,13 +158,10 @@ static void run_case(unsigned count) {
     prepare(stub, reinterpret_cast<uintptr_t>(resume),
             reinterpret_cast<uintptr_t>(open_library),
             reinterpret_cast<uintptr_t>(find_entry), loader_fd, core_fd,
-            use_loader, packet);
+            use_loader, packet, &fake_at_entry_slot);
   }
   __builtin___clear_cache(static_cast<char *>(stub),
                           static_cast<char *>(stub) + getpagesize());
-  uintptr_t address = reinterpret_cast<uintptr_t>(stub);
-  if (sizeof(void *) == 4)
-    address |= 1;
   reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(
       address)(0x123456, 0x234567, 0x345678, 0x456789);
   _exit(3);
