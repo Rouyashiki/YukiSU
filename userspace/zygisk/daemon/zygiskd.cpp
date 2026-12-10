@@ -1730,9 +1730,11 @@ bool ensure_clean_mount_ns(uint32_t generation) {
   const int ns_fd =
       yukizygisk::mount_ns::build_clean_mount_ns_fd(zygote_pid, extra_targets);
   if (ns_fd < 0) {
+    const int build_errno = errno;
     DLOGE("clean mnt_ns: build failed for zygote pid=%d gen=%u: %s",
-          static_cast<int>(zygote_pid), generation, strerror(errno));
-    g_clean_ns_entries.push_back({generation, false});
+          static_cast<int>(zygote_pid), generation, strerror(build_errno));
+    if (build_errno != EAGAIN)
+      g_clean_ns_entries.push_back({generation, false});
     return false;
   }
 

@@ -1,12 +1,199 @@
 #include "userspace/zygisk/daemon/mount_ns.hpp"
 
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
+#if defined(__linux__)
+#include <csignal>
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using yukizygisk::mount_ns::collect_module_mount_targets;
 using yukizygisk::mount_ns::parse_try_umount_list;
+
+#if defined(__linux__)
+namespace {
+
+bool create_empty_file(const std::string &path) {
+  const int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  if (fd < 0)
+    return false;
+  close(fd);
+  return true;
+}
+
+bool wait_child_ok(pid_t pid) {
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR)
+      return false;
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+void run_linux_mount_propagation_tests() {
+  if (geteuid() != 0) {
+    std::puts("SKIP: live mount_ns propagation test requires root");
+    return;
+  }
+
+  // Guard 1: PID 1's root mount namespace must be rejected with EAGAIN.
+  errno = 0;
+  const int init_fd = yukizygisk::mount_ns::build_clean_mount_ns_fd(1);
+  assert(init_fd < 0 && errno == EAGAIN);
+
+  char tmpl[] = "/tmp/yz-mnt-prop-XXXXXX";
+  char *tmpdir_raw = mkdtemp(tmpl);
+  assert(tmpdir_raw != nullptr);
+  const std::string tmpdir(tmpdir_raw);
+
+  // Isolate all test mounts inside a dedicated child mount namespace so the
+  // host mount table is never modified.
+  const pid_t runner = fork();
+  assert(runner >= 0);
+  if (runner == 0) {
+    if (unshare(CLONE_NEWNS) != 0)
+      _exit(10);
+    if (mount(nullptr, "/", nullptr, MS_SLAVE | MS_REC, nullptr) != 0)
+      _exit(11);
+
+    // Simulate PID 1's MS_SHARED /data_mirror peer group.
+    if (mount("tmpfs", tmpdir.c_str(), "tmpfs", 0, nullptr) != 0)
+      _exit(12);
+    if (mount(nullptr, tmpdir.c_str(), nullptr, MS_SHARED, nullptr) != 0)
+      _exit(13);
+
+    const std::string data_de = tmpdir + "/data_de";
+    const std::string sentinel = data_de + "/sentinel";
+    const std::string ksu_mod = tmpdir + "/ksu_mod";
+    const std::string ksu_payload = ksu_mod + "/payload";
+    const std::string late_fuse = tmpdir + "/late_fuse";
+    const std::string late_ready = late_fuse + "/ready";
+
+    if (mkdir(data_de.c_str(), 0755) != 0 ||
+        mkdir(ksu_mod.c_str(), 0755) != 0 ||
+        mkdir(late_fuse.c_str(), 0755) != 0 || !create_empty_file(sentinel))
+      _exit(14);
+    if (mount("KSU", ksu_mod.c_str(), "tmpfs", 0, nullptr) != 0 ||
+        !create_empty_file(ksu_payload))
+      _exit(15);
+
+    int ready_pipe[2] = {-1, -1};
+    if (pipe2(ready_pipe, O_CLOEXEC) != 0)
+      _exit(16);
+
+    // Simulate a Zygote process in its own mount namespace that still shares
+    // a peer group on tmpdir (worst-case propagation hazard).
+    const pid_t fake_zygote = fork();
+    if (fake_zygote < 0)
+      _exit(17);
+    if (fake_zygote == 0) {
+      close(ready_pipe[0]);
+      if (unshare(CLONE_NEWNS) != 0)
+        _exit(18);
+      const uint8_t ok = 1;
+      if (write(ready_pipe[1], &ok, 1) != 1)
+        _exit(19);
+      close(ready_pipe[1]);
+      for (;;)
+        pause();
+    }
+    close(ready_pipe[1]);
+    uint8_t zready = 0;
+    if (read(ready_pipe[0], &zready, 1) != 1 || zready != 1) {
+      kill(fake_zygote, SIGKILL);
+      (void)wait_child_ok(fake_zygote);
+      _exit(20);
+    }
+    close(ready_pipe[0]);
+
+    const int clean_fd =
+        yukizygisk::mount_ns::build_clean_mount_ns_fd(fake_zygote);
+    if (clean_fd < 0) {
+      kill(fake_zygote, SIGKILL);
+      (void)wait_child_ok(fake_zygote);
+      _exit(21);
+    }
+
+    // App 1 enters clean_mnt_ns, verifies KSU mount is detached, then mimics
+    // Android SpecializeCommon() -> isolateAppData() by unsharing and mounting
+    // an empty tmpfs over data_de.
+    const pid_t app1 = fork();
+    if (app1 == 0) {
+      if (setns(clean_fd, CLONE_NEWNS) != 0)
+        _exit(30);
+      if (access(ksu_payload.c_str(), F_OK) == 0 || errno != ENOENT)
+        _exit(31);
+      if (access(sentinel.c_str(), F_OK) != 0)
+        _exit(32);
+      if (unshare(CLONE_NEWNS) != 0)
+        _exit(33);
+      if (mount("tmpfs", data_de.c_str(), "tmpfs", 0, nullptr) != 0)
+        _exit(34);
+      if (access(sentinel.c_str(), F_OK) == 0)
+        _exit(35);
+      _exit(0);
+    }
+    if (!wait_child_ok(app1)) {
+      close(clean_fd);
+      kill(fake_zygote, SIGKILL);
+      (void)wait_child_ok(fake_zygote);
+      _exit(22);
+    }
+
+    // Outer MS_SHARED namespace must NOT have been overmounted by app1.
+    if (access(sentinel.c_str(), F_OK) != 0) {
+      close(clean_fd);
+      kill(fake_zygote, SIGKILL);
+      (void)wait_child_ok(fake_zygote);
+      _exit(23);
+    }
+
+    // Downward slave propagation from host/vold into clean_mnt_ns must remain
+    // functional, while clean_mnt_ns itself still sees data_de/sentinel.
+    if (mount("tmpfs", late_fuse.c_str(), "tmpfs", 0, nullptr) != 0 ||
+        !create_empty_file(late_ready)) {
+      close(clean_fd);
+      kill(fake_zygote, SIGKILL);
+      (void)wait_child_ok(fake_zygote);
+      _exit(24);
+    }
+
+    const pid_t app2 = fork();
+    if (app2 == 0) {
+      if (setns(clean_fd, CLONE_NEWNS) != 0)
+        _exit(40);
+      if (access(sentinel.c_str(), F_OK) != 0)
+        _exit(41);
+      if (access(late_ready.c_str(), F_OK) != 0)
+        _exit(42);
+      _exit(0);
+    }
+    const bool app2_ok = wait_child_ok(app2);
+    close(clean_fd);
+    kill(fake_zygote, SIGKILL);
+    (void)wait_child_ok(fake_zygote);
+    _exit(app2_ok ? 0 : 25);
+  }
+
+  const bool ok = wait_child_ok(runner);
+  (void)rmdir(tmpdir.c_str());
+  assert(ok);
+  std::puts("PASS: clean mount_ns PID 1 guard and MS_SLAVE propagation");
+}
+
+} // namespace
+#endif
 
 int main() {
   // 1. Parse KSU_IOCTL_LIST_TRY_UMOUNT table text.
@@ -78,5 +265,8 @@ int main() {
   assert(collect_module_mount_targets(clean_only, extra).empty());
 
   std::puts("PASS: clean mount_ns mountinfo and mount_list target collection");
+#if defined(__linux__)
+  run_linux_mount_propagation_tests();
+#endif
   return 0;
 }
