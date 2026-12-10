@@ -105,8 +105,6 @@ LibraryState *libraries = nullptr;
 pthread_mutex_t directory_mutex = PTHREAD_MUTEX_INITIALIZER;
 LeaseState *pending_leases = nullptr;
 pthread_mutex_t lease_mutex = PTHREAD_MUTEX_INITIALIZER;
-pthread_key_t error_key{};
-bool error_key_valid = false;
 bool runtime_stopped = false;
 native_bionic::Lookup host_lookup = nullptr;
 native_bionic::LookupVersion host_lookup_version = nullptr;
@@ -117,30 +115,122 @@ std::atomic<NativeWindow> native_window{NativeWindow::Unbound};
 yukilinker_c_native_services native_services{};
 unsigned native_calls = 0;
 struct ErrorState {
-  char message[512];
-  bool pending;
-  bool premap_resident_only;
-  int force_fd;
+  char message[512]{};
+  bool pending = false;
+  bool premap_resident_only = false;
+  int force_fd = -1;
 };
 
-ErrorState *thread_error() noexcept {
-  if (!error_key_valid)
+struct ErrorSlot {
+  pid_t tid = 0;
+  uint64_t last_used = 0;
+  uint32_t pinned = 0;
+  ErrorState state{};
+};
+
+constexpr size_t kErrorSlotCount = 32;
+pthread_mutex_t error_mutex = PTHREAD_MUTEX_INITIALIZER;
+ErrorSlot error_slots[kErrorSlotCount]{};
+uint64_t error_clock = 0;
+bool error_table_ready = false;
+
+pid_t current_tid() noexcept { return static_cast<pid_t>(syscall(SYS_gettid)); }
+
+bool thread_alive(pid_t tid) noexcept {
+  if (tid <= 0)
+    return false;
+  if (syscall(SYS_tgkill, getpid(), tid, 0) == 0)
+    return true;
+  return errno != ESRCH;
+}
+
+ErrorSlot *find_error_slot(bool create, bool pin) noexcept {
+  const pid_t self_tid = current_tid();
+  if (self_tid <= 0 || pthread_mutex_lock(&error_mutex) != 0)
     return nullptr;
-  auto *state = static_cast<ErrorState *>(pthread_getspecific(error_key));
-  if (!state) {
-    state = static_cast<ErrorState *>(calloc(1, sizeof(ErrorState)));
-    if (state)
-      state->force_fd = -1;
-    if (state && pthread_setspecific(error_key, state) != 0) {
-      free(state);
-      state = nullptr;
+  if (!error_table_ready) {
+    pthread_mutex_unlock(&error_mutex);
+    return nullptr;
+  }
+  for (auto &slot : error_slots) {
+    if (slot.tid == self_tid) {
+      slot.last_used = ++error_clock;
+      if (pin)
+        ++slot.pinned;
+      pthread_mutex_unlock(&error_mutex);
+      return &slot;
     }
   }
-  return state;
+  if (!create) {
+    pthread_mutex_unlock(&error_mutex);
+    return nullptr;
+  }
+  ErrorSlot *victim = nullptr;
+  for (auto &slot : error_slots) {
+    if (slot.tid == 0) {
+      victim = &slot;
+      break;
+    }
+  }
+  if (!victim) {
+    for (auto &slot : error_slots) {
+      if (slot.pinned == 0 && !thread_alive(slot.tid)) {
+        victim = &slot;
+        break;
+      }
+    }
+  }
+  if (!victim) {
+    for (auto &slot : error_slots) {
+      if (slot.pinned != 0 || slot.state.pending ||
+          slot.state.premap_resident_only || slot.state.force_fd >= 0)
+        continue;
+      if (!victim || slot.last_used < victim->last_used)
+        victim = &slot;
+    }
+  }
+  if (!victim) {
+    pthread_mutex_unlock(&error_mutex);
+    return nullptr;
+  }
+  *victim = {};
+  victim->tid = self_tid;
+  victim->last_used = ++error_clock;
+  victim->pinned = pin ? 1U : 0U;
+  victim->state.force_fd = -1;
+  pthread_mutex_unlock(&error_mutex);
+  return victim;
+}
+
+void unpin_error_slot(ErrorSlot *slot) noexcept {
+  if (!slot || pthread_mutex_lock(&error_mutex) != 0)
+    return;
+  if (slot->pinned > 0)
+    --slot->pinned;
+  pthread_mutex_unlock(&error_mutex);
+}
+
+class ScopedErrorSlot {
+public:
+  ScopedErrorSlot() noexcept : slot_(find_error_slot(true, true)) {}
+  ~ScopedErrorSlot() { unpin_error_slot(slot_); }
+  ScopedErrorSlot(const ScopedErrorSlot &) = delete;
+  ScopedErrorSlot &operator=(const ScopedErrorSlot &) = delete;
+  ScopedErrorSlot(ScopedErrorSlot &&) = delete;
+  ScopedErrorSlot &operator=(ScopedErrorSlot &&) = delete;
+  ErrorState *state() noexcept { return slot_ ? &slot_->state : nullptr; }
+
+private:
+  ErrorSlot *slot_ = nullptr;
+};
+
+ErrorState *thread_error(bool create = true) noexcept {
+  ErrorSlot *slot = find_error_slot(create, false);
+  return slot ? &slot->state : nullptr;
 }
 
 void save_error(const char *message) noexcept {
-  if (auto *state = thread_error()) {
+  if (auto *state = thread_error(true)) {
     (void)snprintf(state->message, sizeof(state->message), "%s",
                    message ? message : "system linker failure");
     state->pending = true;
@@ -151,7 +241,7 @@ void save_error(const char *message) noexcept {
 #define HOST_CALL __attribute__((noinline, disable_tail_calls))
 HOST_CALL void *system_open(void *,
                             const yukilinker_c_host_dlopen_request *request) {
-  auto *error = thread_error();
+  auto *error = thread_error(false);
   if (error && error->premap_resident_only) {
     if (!request || !request->name || !*request->name ||
         request->extension != nullptr || error->force_fd >= 0 ||
@@ -255,9 +345,7 @@ HOST_CALL void *system_open(void *,
 }
 HOST_CALL int system_symbol(void *, void *handle, const char *name,
                             const char *version, void **value) {
-  if (auto *state = error_key_valid ? static_cast<ErrorState *>(
-                                          pthread_getspecific(error_key))
-                                    : nullptr;
+  if (auto *state = thread_error(false);
       state && state->premap_resident_only && name != nullptr &&
       std::strncmp(name, "yuki_bootstrap", 14) == 0) {
     *value = nullptr;
@@ -285,9 +373,7 @@ HOST_CALL int system_address(void *, const void *address, Dl_info *info) {
   return dladdr(address, info);
 }
 HOST_CALL char *system_error(void *) {
-  auto *state = error_key_valid
-                    ? static_cast<ErrorState *>(pthread_getspecific(error_key))
-                    : nullptr;
+  auto *state = thread_error(false);
   if (state && state->pending) {
     state->pending = false;
     return state->message;
@@ -339,7 +425,7 @@ int dependency(void *opaque, const char *, const char *name) {
   auto &state = *static_cast<LibraryState *>(opaque);
   if (!name || !*name)
     return -1;
-  auto *err_state = thread_error();
+  auto *err_state = thread_error(false);
   const bool resident_only = err_state && err_state->premap_resident_only;
   pthread_mutex_lock(&directory_mutex);
   if (state.directory < 0 && !resident_only &&
@@ -612,11 +698,15 @@ bool initialize() noexcept {
     ZLOGE("linker host caller allocation failed");
     return false;
   }
-  if (!error_key_valid) {
-    if (pthread_key_create(&error_key, free) != 0)
-      return false;
-    error_key_valid = true;
+  if (pthread_mutex_lock(&error_mutex) != 0)
+    return false;
+  if (!error_table_ready) {
+    for (auto &slot : error_slots)
+      slot = {};
+    error_clock = 0;
+    error_table_ready = true;
   }
+  pthread_mutex_unlock(&error_mutex);
   owner = yukilinker_c_runtime_create(&services);
   if (owner && !connector::attach_linker(owner, &host_observer)) {
     (void)yukilinker_c_runtime_destroy(owner);
@@ -667,15 +757,13 @@ bool shutdown() noexcept {
   } else if (!connector::shutdown()) {
     return false;
   }
-  if (error_key_valid) {
-    void *value = pthread_getspecific(error_key);
-    if (pthread_setspecific(error_key, nullptr) != 0)
-      return false;
-    free(value);
-    if (pthread_key_delete(error_key) != 0)
-      return false;
-    error_key_valid = false;
-  }
+  if (pthread_mutex_lock(&error_mutex) != 0)
+    return false;
+  for (auto &slot : error_slots)
+    slot = {};
+  error_clock = 0;
+  error_table_ready = false;
+  pthread_mutex_unlock(&error_mutex);
   host_lookup = nullptr;
   host_lookup_version = nullptr;
   host_caller = nullptr;
@@ -684,6 +772,10 @@ bool shutdown() noexcept {
 void after_fork_child_local() noexcept {
   // Core serializes Library mutations with fork; a provider only reads the fd.
   directory_mutex = PTHREAD_MUTEX_INITIALIZER;
+  error_mutex = PTHREAD_MUTEX_INITIALIZER;
+  for (auto &slot : error_slots)
+    slot = {};
+  error_clock = 0;
   if (native_window != NativeWindow::Unbound) {
     // An interrupted bootstrap remains non-retirable in this child. Never
     // inherit a callback or a mutex owned by a vanished bootstrap thread.
@@ -854,7 +946,8 @@ bool Library::open(int fd, const char *name, int directory, bool use_private,
   options.backend = YUKILINKER_C_BACKEND_SYSTEM;
   options.context = nullptr;
   options.file_backed = 0;
-  auto *thread = thread_error();
+  ScopedErrorSlot thread_slot;
+  auto *thread = thread_slot.state();
   if (!thread)
     return false;
   const int previous_force_fd = thread->force_fd;
@@ -881,7 +974,8 @@ PremapOutcome Library::premap(int fd, const char *name, int directory,
     return PremapOutcome::Failed;
   if (file_backed && (!is_fixed_context || directory >= 0))
     return PremapOutcome::DeferredToChild;
-  auto *thread = thread_error();
+  ScopedErrorSlot thread_slot;
+  auto *thread = thread_slot.state();
   if (!thread)
     return PremapOutcome::Failed;
 

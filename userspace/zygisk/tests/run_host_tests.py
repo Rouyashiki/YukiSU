@@ -296,3 +296,252 @@ int main() {
         str(root / 'userspace/zygisk/core/src/runtime_log.cpp'),
         '-o', str(child_fast_path_bin))
     run(str(child_fast_path_bin))
+
+    linker_src = (root / 'userspace/zygisk/core/src/linker_runtime.cpp').read_text()
+    assert 'pthread_key_create' not in linker_src and 'pthread_key_delete' not in linker_src
+    err_begin = linker_src.index('struct ErrorState {')
+    err_end = linker_src.index('\n// The wrappers and the explicit Bionic caller anchor', err_begin)
+    hook_src = (root / 'userspace/zygisk/core/src/hook.cpp').read_text()
+    drop_begin = hook_src.index('void yz_mark_runtime_header_touched() noexcept')
+    drop_end = hook_src.index('\n/* Install the early strdup and fork hooks. */', drop_begin)
+    (build / 'p1_linker_error_slice.inc').write_text(linker_src[err_begin:err_end])
+    (build / 'p1_runtime_drop_slice.inc').write_text(hook_src[drop_begin:drop_end])
+
+    p1_test = build / 'p1_runtime_hygiene_test.cpp'
+    p1_test.write_text(r'''
+#include <atomic>
+#include <cassert>
+#include <cerrno>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
+#include <link.h>
+#include <mutex>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+static std::atomic<bool> g_watch_keys{false};
+static std::atomic<int> g_host_key_create_calls{0};
+static std::atomic<int> g_host_key_delete_calls{0};
+extern "C" int __real_pthread_key_create(pthread_key_t *, void (*)(void *));
+extern "C" int __real_pthread_key_delete(pthread_key_t);
+extern "C" int __wrap_pthread_key_create(pthread_key_t *key,
+                                         void (*destroy)(void *)) {
+  if (g_watch_keys.load(std::memory_order_acquire))
+    g_host_key_create_calls.fetch_add(1, std::memory_order_acq_rel);
+  return __real_pthread_key_create(key, destroy);
+}
+extern "C" int __wrap_pthread_key_delete(pthread_key_t key) {
+  if (g_watch_keys.load(std::memory_order_acquire))
+    g_host_key_delete_calls.fetch_add(1, std::memory_order_acq_rel);
+  return __real_pthread_key_delete(key);
+}
+
+static uintptr_t g_spy_addr = 0;
+static size_t g_spy_size = 0;
+static std::atomic<int> g_spy_madvise_drops{0};
+extern "C" int __real_madvise(void *addr, size_t len, int advice);
+extern "C" int __wrap_madvise(void *addr, size_t len, int advice) {
+  if (g_spy_addr != 0 &&
+      reinterpret_cast<uintptr_t>(addr) == g_spy_addr &&
+      len == g_spy_size && advice == MADV_DONTNEED) {
+    g_spy_madvise_drops.fetch_add(1, std::memory_order_acq_rel);
+    return 0;
+  }
+  return __real_madvise(addr, len, advice);
+}
+
+namespace {
+#include "p1_linker_error_slice.inc"
+
+void test_init_error_table() {
+  assert(pthread_mutex_lock(&error_mutex) == 0);
+  for (auto &slot : error_slots)
+    slot = {};
+  error_clock = 0;
+  error_table_ready = true;
+  pthread_mutex_unlock(&error_mutex);
+}
+
+void test_shutdown_error_table() {
+  assert(pthread_mutex_lock(&error_mutex) == 0);
+  for (auto &slot : error_slots)
+    slot = {};
+  error_clock = 0;
+  error_table_ready = false;
+  pthread_mutex_unlock(&error_mutex);
+}
+
+void test_after_fork_child_local() {
+  error_mutex = PTHREAD_MUTEX_INITIALIZER;
+  for (auto &slot : error_slots)
+    slot = {};
+  error_clock = 0;
+}
+
+struct RuntimeHeaderRange {
+  uintptr_t start = 0;
+  size_t size = 0;
+};
+int find_runtime_header(dl_phdr_info *, size_t, void *) { return 0; }
+int core_system_iterate_phdr(int (*)(dl_phdr_info *, size_t, void *), void *data) {
+  auto *range = static_cast<RuntimeHeaderRange *>(data);
+  range->start = g_spy_addr;
+  range->size = g_spy_size;
+  return 1;
+}
+std::atomic<bool> g_child_runtime_header_touched{false};
+} // namespace
+
+#include "p1_runtime_drop_slice.inc"
+
+int main() {
+  g_watch_keys.store(true, std::memory_order_release);
+  test_init_error_table();
+
+  // 1. Read-only lookup does not allocate a slot until save_error/ScopedErrorSlot.
+  assert(thread_error(false) == nullptr);
+  save_error("main failure");
+  ErrorState *main_err = thread_error(false);
+  assert(main_err != nullptr && main_err->pending &&
+         strcmp(main_err->message, "main failure") == 0);
+  main_err->pending = false;
+
+  // 2. Concurrent thread isolation & dead-thread reclaim (> kErrorSlotCount).
+  for (int wave = 0; wave < 45; ++wave) {
+    std::thread worker([wave]() {
+      ScopedErrorSlot scoped;
+      assert(scoped.state() != nullptr);
+      scoped.state()->premap_resident_only = true;
+      char buf[64];
+      snprintf(buf, sizeof(buf), "worker-%d", wave);
+      save_error(buf);
+      ErrorState *mine = thread_error(false);
+      assert(mine == scoped.state() && mine->pending &&
+             mine->premap_resident_only && strcmp(mine->message, buf) == 0);
+      mine->premap_resident_only = false;
+      mine->pending = false;
+    });
+    worker.join();
+  }
+  // Allow kernel task exit RCU cleanup; verify exited-thread slots reclaim and
+  // filling all 32 slots with pinned threads prevents eviction.
+  test_shutdown_error_table();
+  test_init_error_table();
+  {
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t ready = 0;
+    bool release = false;
+    std::vector<std::thread> pinned_threads;
+    pinned_threads.reserve(kErrorSlotCount);
+    for (size_t i = 0; i < kErrorSlotCount; ++i) {
+      pinned_threads.emplace_back([&]() {
+        ScopedErrorSlot scoped;
+        assert(scoped.state() != nullptr);
+        {
+          std::unique_lock<std::mutex> lock(mu);
+          ++ready;
+          cv.notify_all();
+          cv.wait(lock, [&]() { return release; });
+        }
+      });
+    }
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [&]() { return ready == kErrorSlotCount; });
+    }
+    // 33rd concurrent thread must NOT evict any pinned slot.
+    std::thread extra([&]() {
+      ScopedErrorSlot rejected;
+      assert(rejected.state() == nullptr);
+    });
+    extra.join();
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      release = true;
+      cv.notify_all();
+    }
+    for (auto &t : pinned_threads)
+      t.join();
+  }
+  // After all 32 exited, live main thread can allocate via exited/LRU reuse.
+  for (int i = 0; i < 40; ++i) {
+    std::thread reuse([i]() {
+      ScopedErrorSlot scoped;
+      assert(scoped.state() != nullptr);
+      char msg[32];
+      snprintf(msg, sizeof(msg), "reused-%d", i);
+      save_error(msg);
+      assert(strcmp(thread_error(false)->message, msg) == 0);
+    });
+    reuse.join();
+  }
+
+  // 3. Post-fork child resets error_mutex & parent slots cleanly.
+  save_error("parent-before-fork");
+  {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      test_after_fork_child_local();
+      assert(thread_error(false) == nullptr);
+      save_error("child-only");
+      assert(strcmp(thread_error(false)->message, "child-only") == 0);
+      _exit(0);
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+  test_shutdown_error_table();
+  assert(g_host_key_create_calls.load(std::memory_order_acquire) == 0);
+  assert(g_host_key_delete_calls.load(std::memory_order_acquire) == 0);
+
+  // 4. P1b: yz_drop_runtime_header_pages gated on demand + cleared on fork.
+  g_spy_addr = 0x7000000000ULL;
+  g_spy_size = 0x10000;
+  g_child_runtime_header_touched.store(false, std::memory_order_release);
+  yz_drop_runtime_header_pages();
+  assert(g_spy_madvise_drops.load(std::memory_order_acquire) == 0);
+
+  yz_mark_runtime_header_touched();
+  yz_drop_runtime_header_pages();
+  assert(g_spy_madvise_drops.load(std::memory_order_acquire) == 1);
+  yz_drop_runtime_header_pages();
+  assert(g_spy_madvise_drops.load(std::memory_order_acquire) == 1);
+
+  yz_mark_runtime_header_touched();
+  {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      g_spy_madvise_drops.store(0, std::memory_order_release);
+      // Matches hook.cpp child fork reset before child dispatch.
+      g_child_runtime_header_touched.store(false, std::memory_order_release);
+      yz_drop_runtime_header_pages();
+      assert(g_spy_madvise_drops.load(std::memory_order_acquire) == 0);
+      yz_mark_runtime_header_touched();
+      yz_drop_runtime_header_pages();
+      assert(g_spy_madvise_drops.load(std::memory_order_acquire) == 1);
+      _exit(0);
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+
+  puts("PASS: p1_runtime_hygiene (0 host pthread_key + pinned ErrorSlot + on-demand header drop)");
+  return 0;
+}
+''')
+    p1_bin = build / 'p1_runtime_hygiene_test'
+    run(compiler, *flags, '-pthread', '-I' + str(build),
+        '-Wl,--wrap=pthread_key_create', '-Wl,--wrap=pthread_key_delete',
+        '-Wl,--wrap=madvise', str(p1_test), '-o', str(p1_bin))
+    run(str(p1_bin))

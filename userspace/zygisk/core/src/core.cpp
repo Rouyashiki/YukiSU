@@ -133,6 +133,14 @@ bool same_module_image(const yukiplt::NamedImage &left,
          left.path == right.path;
 }
 
+bool is_android_runtime_path(const std::string &path) noexcept {
+  constexpr char kRuntimeSuffix[] = "/libandroid_runtime.so";
+  constexpr size_t kSuffixLen = sizeof(kRuntimeSuffix) - 1;
+  return path.size() >= kSuffixLen &&
+         std::memcmp(path.data() + (path.size() - kSuffixLen), kRuntimeSuffix,
+                     kSuffixLen) == 0;
+}
+
 Module *plt_module() {
   return g_plt_callback_tid.load(std::memory_order_acquire) == gettid()
              ? g_cur
@@ -397,6 +405,8 @@ bool api_plt_hook_commit() noexcept {
     bool success = true;
     for (size_t i = first; i < module->plt_groups.size(); ++i) {
       auto &group = *module->plt_groups[i];
+      if (is_android_runtime_path(group.image.path))
+        yz_mark_runtime_header_touched();
       auto result = yukizygisk::linker::hook_batch(
           yukizygisk::plt_lifecycle::maps_cache(), group.image,
           group.native.data(), group.native.size(), group.slots.data(),
@@ -421,7 +431,7 @@ bool api_plt_hook_commit() noexcept {
   }
 }
 
-void recover_module_plt(Module &module) {
+void recover_module_plt(Module &module) noexcept {
   yukizygisk::plt_lifecycle::Operation operation(
       yukizygisk::plt_lifecycle::Access::Recover);
   if (!operation)
@@ -429,6 +439,8 @@ void recover_module_plt(Module &module) {
   for (auto &group : module.plt_groups) {
     if (!group->recovery)
       continue;
+    if (is_android_runtime_path(group->image.path))
+      yz_mark_runtime_header_touched();
     const auto error =
         yukizygisk::plt_lifecycle::unhook(group->handle, group->slots.data(),
                                           group->slots.size(), &group->restore);

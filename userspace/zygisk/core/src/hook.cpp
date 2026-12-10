@@ -84,6 +84,7 @@ bool g_art_quiet = false;
 std::atomic<pid_t> g_art_prepared_pid{0};
 std::atomic<pid_t> g_art_completed_pid{0};
 bool g_art_requires_callback = false;
+std::atomic<bool> g_child_runtime_header_touched{false};
 void retire_child_hooks(bool include_art, bool allow_foreign_bypass);
 
 using ForkFn = pid_t (*)();
@@ -453,6 +454,7 @@ void retire_child_hooks(bool include_art, bool allow_foreign_bypass) {
   if (g_fork_inline_hook == nullptr && threads == 1)
     g_fork_quiet = true;
   if (g_strdup_handle.valid()) {
+    yz_mark_runtime_header_touched();
     yukiplt::SlotReport slot;
     const auto error = yukizygisk::plt_lifecycle::unhook(
         g_strdup_handle, &slot, 1, &g_strdup_diagnostic);
@@ -576,6 +578,7 @@ int new_fork() {
     g_strdup_callbacks.store(0, std::memory_order_release);
     g_fork_callbacks.store(1, std::memory_order_release);
     g_art_callbacks.store(0, std::memory_order_release);
+    g_child_runtime_header_touched.store(false, std::memory_order_release);
     enter_child_log_mode();
   }
   return result;
@@ -619,6 +622,7 @@ void ctx_fork_pre(ZygiskContext *ctx, bool fifo_ui = false) {
     g_strdup_callbacks.store(0, std::memory_order_release);
     g_fork_callbacks.store(0, std::memory_order_release);
     g_art_callbacks.store(0, std::memory_order_release);
+    g_child_runtime_header_touched.store(false, std::memory_order_release);
     enter_child_log_mode();
   }
   ctx->fork_errno = ctx->pid < 0 ? errno : 0;
@@ -1592,8 +1596,15 @@ bool yz_capture_outside(uintptr_t base, size_t span) {
   return resume < base || resume - base >= span;
 }
 
+void yz_mark_runtime_header_touched() noexcept {
+  g_child_runtime_header_touched.store(true, std::memory_order_release);
+}
+
 /* Drop libandroid_runtime header pages faulted by symbol scans. */
 void yz_drop_runtime_header_pages() {
+  if (!g_child_runtime_header_touched.exchange(false,
+                                               std::memory_order_acq_rel))
+    return;
   RuntimeHeaderRange range;
   if (core_system_iterate_phdr(find_runtime_header, &range) != 0 &&
       range.size != 0)
