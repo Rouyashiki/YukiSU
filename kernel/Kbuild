@@ -38,6 +38,7 @@ kernelsu-objs += supercall/dispatch.o
 kernelsu-objs += supercall/perm.o
 kernelsu-objs += supercall/supercall.o
 kernelsu-objs += policy/feature.o
+kernelsu-objs += policy/uid_policy.o
 kernelsu-objs += feature/adb_root.o
 kernelsu-objs += feature/avc_spoof.o
 kernelsu-objs += feature/selinux_hide.o

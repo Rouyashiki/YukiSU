@@ -10,6 +10,7 @@
 #include "manager/apk_sign.h"
 #include "manager/dynamic_manager.h"
 #include "manager/manager_identity.h"
+#include "policy/uid_policy.h"
 #include "uapi/supercall.h"
 #ifdef CONFIG_KSU_YUKIZYGISK
 #include "feature/yukizygisk/api.h"
@@ -113,11 +114,14 @@ static void clear_signs_locked(void)
 	}
 }
 
-static void rebuild_trusted_cache_locked(void)
+/* Returns whether the trusted appid set changed. */
+static bool rebuild_trusted_cache_locked(void)
 {
 	struct dynamic_manager_app *app;
 	uid_t appids[KSU_DYNAMIC_MANAGER_MAX_APPS];
+	u32 old_count = trusted_dynamic_count;
 	u32 count = 0;
+	bool changed;
 	int bucket;
 	int i;
 
@@ -137,10 +141,15 @@ static void rebuild_trusted_cache_locked(void)
 		appids[count++] = app->appid;
 	}
 
+	changed = count != old_count;
+	for (i = 0; !changed && i < count; i++)
+		changed = trusted_dynamic_appids[i] != appids[i];
+
 	for (i = 0; i < count; i++)
 		WRITE_ONCE(trusted_dynamic_appids[i], appids[i]);
 
 	smp_store_release(&trusted_dynamic_count, count);
+	return changed;
 }
 
 void ksu_dynamic_manager_init(void)
@@ -240,6 +249,7 @@ void ksu_dynamic_manager_note_scanned(uid_t appid,
 {
 	struct dynamic_manager_app *app;
 	bool trusted = false;
+	bool changed = false;
 
 	if (!match || !match->hash[0])
 		return;
@@ -265,9 +275,11 @@ void ksu_dynamic_manager_note_scanned(uid_t appid,
 		pr_info("dynamic_manager: trusted scanned appid=%d "
 			"signature=%s\n",
 			appid, match->name ? match->name : "unknown");
-	rebuild_trusted_cache_locked();
+	changed = rebuild_trusted_cache_locked();
 out:
 	mutex_unlock(&dynamic_manager_lock);
+	if (changed)
+		ksu_uid_policy_publish();
 #ifdef CONFIG_KSU_YUKIZYGISK
 	yz_endpoint_refresh_policy();
 #endif // #ifdef CONFIG_KSU_YUKIZYGISK
@@ -280,6 +292,7 @@ int ksu_dynamic_manager_set_config(
 	u32 i;
 	struct dynamic_manager_sign *pending[KSU_DYNAMIC_MANAGER_MAX_SIGNS] = {
 	    0};
+	bool changed;
 	int ret = -EINVAL;
 
 	if (need_rescan)
@@ -339,13 +352,15 @@ int ksu_dynamic_manager_set_config(
 			}
 		}
 	}
-	rebuild_trusted_cache_locked();
+	changed = rebuild_trusted_cache_locked();
 
 	/* Cached candidates do not include newly trusted signatures. */
 	if (count && need_rescan)
 		*need_rescan = true;
 
 	mutex_unlock(&dynamic_manager_lock);
+	if (changed)
+		ksu_uid_policy_publish();
 #ifdef CONFIG_KSU_YUKIZYGISK
 	yz_endpoint_refresh_policy();
 #endif // #ifdef CONFIG_KSU_YUKIZYGISK

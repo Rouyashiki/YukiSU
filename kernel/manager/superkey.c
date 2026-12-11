@@ -2,6 +2,7 @@
 #include "manager/superkey.h"
 #include "klog.h"
 #include "manager/manager_identity.h"
+#include "policy/uid_policy.h"
 #ifdef CONFIG_KSU_YUKIZYGISK
 #include "feature/yukizygisk/api.h"
 #endif // #ifdef CONFIG_KSU_YUKIZYGISK
@@ -235,6 +236,9 @@ void superkey_on_auth_success(uid_t uid)
 	ksu_set_manager_uid(uid);
 	superkey_set_manager_uid(uid);
 	atomic_set(&superkey_fail_count, 0);
+	/* Authentication is rare; always publish so racing authentications
+	 * cannot hide a change. */
+	ksu_uid_policy_publish();
 #ifdef CONFIG_KSU_YUKIZYGISK
 	yz_endpoint_refresh_policy();
 #endif // #ifdef CONFIG_KSU_YUKIZYGISK

@@ -32,6 +32,7 @@
 #include <linux/vmalloc.h>
 
 #include "policy/allowlist.h"
+#include "policy/uid_policy.h"
 #include "arch.h"
 #include "policy/feature.h"
 #include "feature/selinux_hide.h"
@@ -1807,6 +1808,14 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
      .name = "CHECK_FASTBOOTD",
      .handler = do_check_fastbootd,
      .perm_check = only_root},
+    {.cmd = KSU_IOCTL_GET_UID_POLICY_SNAPSHOT,
+     .name = "GET_UID_POLICY_SNAPSHOT",
+     .handler = ksu_uid_policy_get_snapshot,
+     .perm_check = manager_or_root},
+    {.cmd = KSU_IOCTL_GET_UID_POLICY_EVENT_FD,
+     .name = "GET_UID_POLICY_EVENT_FD",
+     .handler = ksu_uid_policy_get_event_fd,
+     .perm_check = manager_or_root},
     {.cmd = KSU_IOCTL_GET_ALLOW_LIST,
      .name = "GET_ALLOW_LIST",
      .handler = do_get_allow_list,

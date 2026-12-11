@@ -39,6 +39,10 @@ static_assert(sizeof(ksu_get_info_legacy_cmd) == 12);
 static_assert(sizeof(ksu_dynamic_manager_sign) == 72);
 static_assert(sizeof(ksu_dynamic_manager_entry) == 336);
 static_assert(sizeof(ksu_dynamic_manager_config_cmd) == 16);
+static_assert(sizeof(ksu_uid_policy) == 8);
+static_assert(sizeof(ksu_get_uid_policy_snapshot_cmd) == 32);
+static_assert(sizeof(ksu_get_uid_policy_event_fd_cmd) == 16);
+static_assert(sizeof(ksu_uid_policy_event) == 8);
 
 static_assert(sizeof(ksu_uts_template) == 400, "ksu_uts_template ABI drift");
 static_assert(sizeof(ksu_uts_view_config) == 816, "ksu_uts_view_config ABI drift");
@@ -108,6 +112,10 @@ int get_uts_view_status(ksu_uts_view_status* status);
 int get_wrapped_fd(int fd);
 int get_sulog_fd();
 int get_su_prompt_fd();
+// Fills at most entry_count entries; ENOSPC still reports cmd->count.
+int get_uid_policy_snapshot(ksu_get_uid_policy_snapshot_cmd* cmd, ksu_uid_policy* entries,
+                            uint32_t entry_count);
+int get_uid_policy_event_fd(uint64_t generation);
 
 // Mark management
 uint32_t mark_get(int32_t pid);

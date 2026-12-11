@@ -8,6 +8,7 @@
 #include <linux/version.h>
 
 #include "policy/allowlist.h"
+#include "policy/uid_policy.h"
 #include "klog.h" // IWYU pragma: keep
 #include "manager/apk_sign.h"
 #include "manager/dynamic_manager.h"
@@ -27,19 +28,42 @@ uid_t ksu_manager_appids[KSU_MAX_MANAGER_KEYS] = {
 static uid_t locked_manager_appids[KSU_MAX_MANAGER_KEYS] = {
     [0 ... KSU_MAX_MANAGER_KEYS - 1] = KSU_INVALID_UID};
 
+static uid_t published_manager_appids[KSU_MAX_MANAGER_KEYS] = {
+    [0 ... KSU_MAX_MANAGER_KEYS - 1] = KSU_INVALID_UID};
+
+/* Manager appids are UID policy inputs; publish only actual changes. */
+static void publish_manager_appids(void)
+{
+	bool changed = false;
+	int i;
+
+	for (i = 0; i < KSU_MAX_MANAGER_KEYS; i++) {
+		if (published_manager_appids[i] != ksu_manager_appids[i]) {
+			published_manager_appids[i] = ksu_manager_appids[i];
+			changed = true;
+		}
+	}
+	if (changed)
+		ksu_uid_policy_publish();
+}
+
 static void update_primary_manager(void)
 {
+	uid_t appid = KSU_INVALID_UID;
 	int i;
-	ksu_manager_appid = KSU_INVALID_UID;
-	ksu_manager_uid = KSU_INVALID_UID;
+
 	for (i = 0; i < KSU_MAX_MANAGER_KEYS; i++) {
 		if (ksu_manager_appids[i] != KSU_INVALID_UID) {
-			ksu_manager_appid = ksu_manager_appids[i];
-			/* full uid: assume user 0 if not in process context */
-			ksu_manager_uid = ksu_manager_appids[i];
+			appid = ksu_manager_appids[i];
 			break;
 		}
 	}
+	/* Store only the final value; lockless readers must not see a
+	 * transient invalid manager. */
+	WRITE_ONCE(ksu_manager_appid, appid);
+	/* full uid: assume user 0 if not in process context */
+	WRITE_ONCE(ksu_manager_uid, appid);
+	publish_manager_appids();
 #ifdef CONFIG_KSU_YUKIZYGISK
 	yz_endpoint_refresh_policy();
 #endif // #ifdef CONFIG_KSU_YUKIZYGISK
@@ -260,6 +284,7 @@ static void crown_manager(const char *apk, struct list_head *uid_data,
 				    np->appid, signature_index);
 			} else {
 				ksu_set_manager_appid(np->appid);
+				publish_manager_appids();
 #ifdef CONFIG_KSU_YUKIZYGISK
 				yz_endpoint_refresh_policy();
 #endif // #ifdef CONFIG_KSU_YUKIZYGISK

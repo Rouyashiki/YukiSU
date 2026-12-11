@@ -27,6 +27,7 @@ bool is_ksu_fd(std::string_view target) {
            target.find("[ksu_fdwrapper]") != std::string_view::npos ||
            target.find("[ksu_sulog]") != std::string_view::npos ||
            target.find("[ksu_su_prompt]") != std::string_view::npos ||
+           target.find("[ksu_uid_policy]") != std::string_view::npos ||
            target.find("[yukizygisk_exit]") != std::string_view::npos;
 }
 

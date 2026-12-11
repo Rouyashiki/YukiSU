@@ -126,4 +126,8 @@ bool get_allow_list(struct ksu_get_allow_list_cmd *);
 // API.
 int get_superuser_count(void);
 
+int get_uid_policy_snapshot(struct ksu_get_uid_policy_snapshot_cmd *cmd);
+
+int get_uid_policy_event_fd(uint64_t generation);
+
 #endif // #ifndef KERNELSU_KSU_H

@@ -68,7 +68,8 @@ struct ksu_become_daemon_cmd {
 // 4: bundled LKM provenance and UAPI-based version matching.
 // 5: service stage start/skip result.
 // 6: preinit runner and kernel symbol lookup.
-#define KERNEL_SU_UAPI_VERSION 6
+// 7: UID policy snapshots and change notifications.
+#define KERNEL_SU_UAPI_VERSION 7
 
 #define KSU_GET_INFO_FLAG_LKM (1U << 0)
 #define KSU_GET_INFO_FLAG_MANAGER (1U << 1)
@@ -207,6 +208,49 @@ struct ksu_get_wrapper_fd_cmd {
 
 struct ksu_get_sulog_fd_cmd {
   __u32 flags;
+};
+
+/* UID grants do not include checks that depend on a particular process. */
+struct ksu_uid_policy {
+  __u32 uid;
+  __u8 allow_su;       /* Effective UID grant */
+  __u8 umount_modules; /* Effective module unmount policy */
+  __u16 reserved;
+};
+
+/*
+ * Returns all recorded UIDs except the default profile at UID 9999.
+ * Entries and metadata describe one generation. Entry order is not defined.
+ * Generations belong to the current kernel module instance, not persistent
+ * storage. On ENOSPC, count and metadata are returned without copying any
+ * entries.
+ */
+struct ksu_get_uid_policy_snapshot_cmd {
+  __aligned_u64 entries;       /* Input: pointer to ksu_uid_policy array */
+  __aligned_u64 generation;    /* Output: snapshot generation */
+  __u32 capacity;              /* Input: array capacity in entries */
+  __u32 count;                 /* Output: required entry count */
+  __u32 manager_appid;         /* Output: 0xffffffff if no manager */
+  __u8 default_umount_modules; /* Output: default for ordinary unrecorded UIDs
+                                */
+  __u8 reserved[3];            /* Input: must be 0; output: 0 */
+};
+
+/*
+ * Returns a CLOEXEC fd. poll reports POLLIN when generation has changed.
+ * read returns one ksu_uid_policy_event and only then advances this fd's
+ * generation. Read the event before fetching a new snapshot. Changes may be
+ * combined. Independent fds have independent cursors; dup shares a cursor.
+ */
+struct ksu_get_uid_policy_event_fd_cmd {
+  __aligned_u64 generation; /* Input: last snapshot generation, or 0 for an
+                               initial event */
+  __u32 flags;              /* Input: must be 0 */
+  __u32 reserved;           /* Input: must be 0 */
+};
+
+struct ksu_uid_policy_event {
+  __aligned_u64 generation;
 };
 
 struct ksu_manage_mark_cmd {
@@ -383,6 +427,10 @@ struct ksu_su_prompt_key {
 #define KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT _IO('K', 21)
 #define KSU_IOCTL_GET_UAPI_VERSION _IOR('K', 22, __u32)
 #define KSU_IOCTL_CHECK_FASTBOOTD _IOC(_IOC_READ, 'K', 23, 0)
+#define KSU_IOCTL_GET_UID_POLICY_SNAPSHOT                                      \
+  _IOWR('K', 24, struct ksu_get_uid_policy_snapshot_cmd)
+#define KSU_IOCTL_GET_UID_POLICY_EVENT_FD                                      \
+  _IOW('K', 25, struct ksu_get_uid_policy_event_fd_cmd)
 #define KSU_IOCTL_GET_FULL_VERSION _IOC(_IOC_READ, 'K', 100, 0)
 #define KSU_IOCTL_HOOK_TYPE _IOC(_IOC_READ, 'K', 101, 0)
 #define KSU_IOCTL_LIST_TRY_UMOUNT _IOC(_IOC_READ | _IOC_WRITE, 'K', 200, 0)

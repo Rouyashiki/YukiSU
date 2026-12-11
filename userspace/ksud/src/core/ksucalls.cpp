@@ -518,6 +518,20 @@ int get_su_prompt_fd() {
     return ksuctl(KSU_IOCTL_GET_SU_PROMPT_FD, &cmd);
 }
 
+int get_uid_policy_snapshot(ksu_get_uid_policy_snapshot_cmd* cmd, ksu_uid_policy* entries,
+                            uint32_t entry_count) {
+    cmd->entries = reinterpret_cast<uintptr_t>(entries);
+    cmd->capacity = entry_count;
+    std::memset(cmd->reserved, 0, sizeof(cmd->reserved));
+    return ksuctl(KSU_IOCTL_GET_UID_POLICY_SNAPSHOT, cmd);
+}
+
+int get_uid_policy_event_fd(uint64_t generation) {
+    ksu_get_uid_policy_event_fd_cmd cmd = {};
+    cmd.generation = generation;
+    return ksuctl(KSU_IOCTL_GET_UID_POLICY_EVENT_FD, &cmd);
+}
+
 uint32_t mark_get(int32_t pid) {
     ManageMarkCmd cmd = {KSU_MARK_GET, pid, 0};
     ksuctl(KSU_IOCTL_MANAGE_MARK, &cmd);
