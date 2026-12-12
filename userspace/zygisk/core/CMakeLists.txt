@@ -49,13 +49,15 @@ set(YUKICONNECTOR_WITH_IHOOK ON CACHE STRING "" FORCE)
 set(YUKICONNECTOR_BUILD_LINKER_BOOTSTRAP ON CACHE BOOL "" FORCE)
 set(YUKICONNECTOR_LTO ON CACHE BOOL "" FORCE)
 set(YUKICONNECTOR_STEALTH_EMBED ON CACHE BOOL "" FORCE)
+set(YUKICONNECTOR_IHOOK_SYMBOL_RESOLVER ON CACHE STRING "" FORCE)
+set(YUKICONNECTOR_IHOOK_DEBUGDATA_XZ ON CACHE STRING "" FORCE)
 set(YUKICONNECTOR_SYSTEM_PHDR_ITERATOR "core_system_iterate_phdr" CACHE STRING "" FORCE)
 if(NOT DEFINED ANDROID_ABI)
     set(ANDROID_ABI "${CMAKE_ANDROID_ARCH_ABI}")
 endif()
 add_subdirectory(../third_party/yukiconnector ${CMAKE_BINARY_DIR}/yukiconnector EXCLUDE_FROM_ALL)
 set_source_files_properties(src/core.cpp src/hook.cpp src/hyos_runtime.cpp
-    src/yukizncore.cpp src/process_maps.cpp src/linker_runtime.cpp
+    src/process_maps.cpp src/linker_runtime.cpp
     src/native_bionic.cpp src/exit_cleanup.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
@@ -135,9 +137,6 @@ add_library(yukizncore SHARED
     src/self_unmap.S
     src/solist.cpp
     ${CXX_SLIM_SOURCE}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../ksud/third_party/ndk-busybox/archival/libarchive/unxz/xz_dec_lzma2.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../ksud/third_party/ndk-busybox/archival/libarchive/unxz/xz_dec_stream.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../ksud/third_party/ndk-busybox/archival/libarchive/unxz/xz_dec_bcj.c
 )
 set_target_properties(yukizncore PROPERTIES
     PREFIX "lib"
@@ -146,7 +145,6 @@ target_include_directories(yukizncore PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
     ${CMAKE_CURRENT_SOURCE_DIR}/../daemon
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../ksud/third_party/ndk-busybox/archival/libarchive/unxz
     ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 target_compile_options(yukizncore PRIVATE
     "$<$<NOT:$<CONFIG:Debug>>:-Oz>"
@@ -157,11 +155,7 @@ target_compile_options(yukizncore PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-c++-static-destructors>)
 target_compile_definitions(yukizncore PRIVATE
-    YUKIZYGISK_LOG_SOURCE=2
-    XZ_DEC_DYNALLOC=1
-    XZ_DEC_ANY_CHECK=1
-    XZ_INTERNAL_CRC32=1
-    NOINLINE=noinline_for_stack)
+    YUKIZYGISK_LOG_SOURCE=2)
 target_link_libraries(yukizncore PRIVATE dl YukiConnector::yukiconnector)
 add_dependencies(yukizncore yukilinker_bootstrap)
 target_link_options(yukizncore PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/yukizncore.map" -Wl,--wrap=dl_iterate_phdr -Wl,--wrap=dl_unwind_find_exidx -Wl,--gc-sections -Wl,--strip-all
@@ -172,7 +166,6 @@ target_link_options(yukizncore PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/yuk
                     "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Oz>"
                     "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-flto=full>"
                     "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--icf=safe>")
-# The C sources on this target are vendored BusyBox/XZ; check our C++ only.
 yukisu_enable_clang_tidy(yukizncore CXX)
 
 # Publish a stripped SDK bootstrap beside both Core artifacts.

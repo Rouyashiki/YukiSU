@@ -387,6 +387,41 @@ int main(int argc, char **argv) {
                                            YUKIIHOOK_C_RESOLVE_DYNSYM,
                                            &sym_info) == YUKIIHOOK_C_SUCCESS);
     CHECK(sym_info.address == reinterpret_cast<void *>(call));
+
+    CHECK(yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER) == 1);
+    CHECK(yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_GNU_DEBUGDATA) == 1);
+    CHECK(yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_HOOK) == 0);
+
+    size_t owned_before = 0U;
+    CHECK(yukiihook_c_enumerate_owned_mappings(nullptr, 0U, &owned_before) ==
+          YUKIIHOOK_C_SUCCESS);
+    struct EnumState {
+      void *want;
+      bool found;
+      size_t count;
+    } est{reinterpret_cast<void *>(call), false, 0U};
+    CHECK(yukiihook_c_enumerate_image_symbols(
+              &ctx.view,
+              YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_SYMTAB |
+                  YUKIIHOOK_C_RESOLVE_DEBUGDATA | YUKIIHOOK_C_RESOLVE_NO_CACHE,
+              [](const yukiihook_c_symbol_info *info, const char *name,
+                 const char *, void *raw) -> int {
+                auto *s = static_cast<EnumState *>(raw);
+                if (info == nullptr || name == nullptr || s == nullptr)
+                  return 1;
+                ++s->count;
+                if (std::strcmp(name, "fixture_call") == 0) {
+                  CHECK(info->address == s->want);
+                  s->found = true;
+                }
+                return 0;
+              },
+              &est) == YUKIIHOOK_C_SUCCESS);
+    CHECK(est.found && est.count >= 1U);
+    size_t owned_after = 99U;
+    CHECK(yukiihook_c_enumerate_owned_mappings(nullptr, 0U, &owned_after) ==
+              YUKIIHOOK_C_SUCCESS &&
+          owned_after == owned_before);
   }
 
   CHECK(dlclose(library) == 0);

@@ -281,6 +281,17 @@ bool drain_and_check_idle(bool single_threaded) noexcept {
   return yukiconnector_c_inline_drain_and_check_idle(single_threaded ? 1 : 0) !=
          0;
 }
+
+bool enumerate_image_symbols(const yukiihook_c_image_view &view,
+                             uint32_t resolve_flags,
+                             yukiihook_c_symbol_visit_fn visitor,
+                             void *user_data) noexcept {
+  if (visitor == nullptr || !ensure_initialized())
+    return false;
+  return yukiconnector_c_enumerate_image_symbols(&view, resolve_flags, visitor,
+                                                 user_data,
+                                                 nullptr) == YUKICONNECTOR_C_OK;
+}
 #endif
 
 #if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK

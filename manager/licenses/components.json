@@ -898,7 +898,7 @@
     "texts": [
       "YukiIhook-NOTICE.txt"
     ],
-    "evidence": "Pinned nested YukiIhook submodule under YukiConnector, statically linked into libzygisk and libyukizncore under the LITE stealth host-embedding profile for JNI method and native ZN inline hooking.",
+    "evidence": "Pinned nested YukiIhook submodule under YukiConnector, statically linked into libzygisk and libyukizncore under the LITE stealth host-embedding profile for JNI method and native ZN inline hooking, plus read-only ELF symbol resolution and .gnu_debugdata XZ decompression in libyukizncore.",
     "sourceTexts": [
       "userspace/zygisk/third_party/yukiconnector/third_party/yukiihook/LICENSE"
     ]
@@ -993,14 +993,14 @@
   },
   {
     "id": "xz-embedded",
-    "name": "XZ Embedded (BusyBox / YukiZygisk)",
+    "name": "XZ Embedded (BusyBox)",
     "license": "Public domain",
     "source": "https://github.com/Rouyashiki/ndk-busybox/tree/df3cd7f218eb63aa4bf58aaa45d3ae770928d298/archival/libarchive/unxz",
     "texts": [
       "xz-embedded.txt"
     ],
     "version": "BusyBox df3cd7f218eb",
-    "evidence": "Public-domain decoder sources used by standalone BusyBox and yukizncore; ksud resource decoding uses liblzma."
+    "evidence": "Public-domain decoder sources used by standalone BusyBox; ksud resource decoding uses liblzma."
   },
   {
     "id": "selinux",

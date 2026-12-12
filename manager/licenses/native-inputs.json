@@ -145,6 +145,7 @@
     "userspace/zygisk/third_party/yukiconnector/cmake/YukiConnectorConfig.cmake.in",
     "userspace/zygisk/third_party/yukiconnector/cmake/YukiConnectorConfigVersion.cmake.in",
     "userspace/zygisk/third_party/yukiconnector/cmake/YukiConnectorDeps.cmake",
+    "userspace/zygisk/third_party/yukiconnector/cmake/YukiConnectorIhook.cmake",
     "userspace/zygisk/third_party/yukiconnector/cmake/YukiConnectorSources.cmake",
     "userspace/zygisk/third_party/yukiconnector/docs/api.md",
     "userspace/zygisk/third_party/yukiconnector/docs/building.md",
