@@ -373,7 +373,7 @@ HOST_CALL char *system_error(void *) {
 HOST_CALL int system_iterate(void *,
                              int (*callback)(dl_phdr_info *, size_t, void *),
                              void *data) {
-  return core_system_iterate_phdr(callback, data);
+  return core_linker_iterate_phdr(callback, data);
 }
 #undef HOST_CALL
 void runtime_log(void *, uint32_t, const char *message, size_t length) {

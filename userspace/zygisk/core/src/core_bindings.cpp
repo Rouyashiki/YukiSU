@@ -1,4 +1,5 @@
 #include "core_bindings.hpp"
+#include "core_phdr.hpp"
 #include "loader_handoff.hpp"
 
 #include <atomic>
@@ -490,6 +491,15 @@ core_system_iterate_phdr(int (*callback)(dl_phdr_info *, size_t, void *),
                          void *data) {
   return __real_dl_iterate_phdr(callback, data);
 }
+
+int core_linker_iterate_phdr(int (*callback)(dl_phdr_info *, size_t, void *),
+                             void *data) {
+  dl_phdr_info info{};
+  if (!own_headers(info))
+    return __real_dl_iterate_phdr(callback, data);
+  return yukizygisk::detail::iterate_with_core(info, __real_dl_iterate_phdr,
+                                               callback, data);
+}
 extern "C" __attribute__((visibility("hidden"))) int
 __wrap_dl_iterate_phdr(int (*callback)(dl_phdr_info *, size_t, void *),
                        void *data) {
@@ -499,6 +509,8 @@ __wrap_dl_iterate_phdr(int (*callback)(dl_phdr_info *, size_t, void *),
 #if defined(__arm__)
 extern "C" __attribute__((visibility("hidden")))
 _Unwind_Ptr __wrap_dl_unwind_find_exidx(_Unwind_Ptr pc, int *count) {
+  if (count == nullptr)
+    return 0;
   *count = 0;
   dl_phdr_info info{};
   if (!own_headers(info))

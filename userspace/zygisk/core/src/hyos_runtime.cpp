@@ -1,6 +1,7 @@
 #include "hyos_runtime.hpp"
 #include "checked_storage.hpp"
 #include "linker_runtime.hpp"
+#include "module_exceptions.hpp"
 #include "plt_lifecycle.hpp"
 #include <yukiconnector.hpp>
 
@@ -76,6 +77,7 @@ ReportCallbackFn g_report_callback = nullptr;
 void (*g_recover_plt)() = nullptr;
 const NativeModuleBinding *g_registering_binding = nullptr;
 const linker::Library *g_registering_library = nullptr;
+size_t g_registration_start = 0;
 int g_child_control_session = -1;
 std::atomic_flag g_child_control_lock = ATOMIC_FLAG_INIT;
 std::atomic_flag g_fork_lock = ATOMIC_FLAG_INIT;
@@ -166,11 +168,18 @@ void dispatch_specialized(const char *se_info, const char *package_name) {
     linker::Execution execution(*entry.library);
     if (!execution)
       continue;
-    entry.module.onAppSpecialized(&args);
+    const bool completed = module_exceptions::on_app_specialized(
+        entry.module.onAppSpecialized, &args);
+    if (!completed)
+      ZLOGE("HyperOS onAppSpecialized threw: module=%u; callback not reported",
+            entry.binding != nullptr ? entry.binding->load().index
+                                     : UINT32_MAX);
     if (!plt_lifecycle::dispatch_allowed())
       return;
     if (g_recover_plt != nullptr)
       g_recover_plt();
+    if (!completed)
+      continue;
     if (g_report_callback != nullptr && entry.binding != nullptr) {
       const auto binding = entry.binding->load();
       if (binding.index != UINT32_MAX)
@@ -218,7 +227,8 @@ int replacement_setcontext(uid_t uid, bool is_system_server,
 }
 
 int register_module(const void *module_pointer) {
-  if (!g_registration_open || module_pointer == nullptr)
+  if (!g_registration_open || g_registering_binding == nullptr ||
+      g_registering_library == nullptr || module_pointer == nullptr)
     return ZN_FAILED;
   const auto *module =
       static_cast<const ZygiskNextHyosModule *>(module_pointer);
@@ -420,11 +430,17 @@ void begin_module_registration(const NativeModuleBinding *binding,
                                const linker::Library *library) {
   g_registering_binding = binding;
   g_registering_library = library;
+  g_registration_start = g_modules.size();
 }
 
-void end_module_registration() {
+void end_module_registration(bool completed) {
+  if (!completed) {
+    while (g_modules.size() > g_registration_start)
+      g_modules.pop_back();
+  }
   g_registering_binding = nullptr;
   g_registering_library = nullptr;
+  g_registration_start = g_modules.size();
 }
 
 } // namespace yukizygisk::hyos

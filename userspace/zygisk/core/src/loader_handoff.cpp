@@ -1,6 +1,7 @@
 #include "loader_handoff.hpp"
 
 #include "checked_storage.hpp"
+#include "module_exceptions.hpp"
 
 #include <dlfcn.h>
 #include <elf.h>
@@ -462,7 +463,39 @@ bool g_dependencies_transferred = false;
 bool g_retirement_ready = false;
 void *g_system_core_handle = nullptr;
 void *g_system_loader_handle = nullptr;
+void *g_exception_loader_handle = nullptr;
+yukizygisk::module_exceptions::ExternalBridge g_exception_bridge = nullptr;
 void core_identity_anchor() {}
+
+bool retain_exception_bridge(void *loader) {
+  if (g_exception_loader_handle != nullptr)
+    return false;
+  const auto bridge =
+      reinterpret_cast<yukizygisk::module_exceptions::ExternalBridge>(
+          dlsym(loader, "yuki_bootstrap_call_module_v1"));
+  const void *bootstrap = dlsym(loader, "yuki_bootstrap");
+  const auto retain = reinterpret_cast<void *(*)() noexcept>(
+      dlsym(loader, "yuki_bootstrap_retain_module_bridge_v1"));
+  Dl_info source{}, owner{}, retainer{};
+  if (bridge == nullptr || bootstrap == nullptr || retain == nullptr ||
+      dladdr(reinterpret_cast<const void *>(bridge), &source) == 0 ||
+      dladdr(bootstrap, &owner) == 0 || source.dli_fbase != owner.dli_fbase ||
+      dladdr(reinterpret_cast<const void *>(retain), &retainer) == 0 ||
+      retainer.dli_fbase != owner.dli_fbase)
+    return false;
+  void *retained = retain();
+  if (retained == nullptr)
+    return false;
+  if (dlsym(retained, "yuki_bootstrap_call_module_v1") !=
+      reinterpret_cast<void *>(bridge)) {
+    dlclose(retained);
+    return false;
+  }
+  g_exception_loader_handle = retained;
+  g_exception_bridge = bridge;
+  yukizygisk::module_exceptions::set_external_bridge(bridge);
+  return true;
+}
 } // namespace
 
 bool yukizygisk::handoff::retirement_ready() { return g_retirement_ready; }
@@ -534,6 +567,8 @@ bool yukizygisk::handoff::adopt_anonymous_loader(uintptr_t base, size_t span,
       (reinterpret_cast<uintptr_t>(bootstrap) >= base &&
        reinterpret_cast<uintptr_t>(bootstrap) - base < span))
     return false;
+  if (!retain_exception_bridge(loader))
+    return false;
   g_anonymous_base = base;
   g_anonymous_span = span;
   g_system_loader_handle = loader;
@@ -547,6 +582,19 @@ bool yukizygisk::handoff::anonymous_image_matches(uintptr_t base, size_t span) {
 bool yukizygisk::handoff::release_dependencies() {
   if (!g_dependencies_transferred)
     return false;
+  if (g_exception_loader_handle != nullptr) {
+    module_exceptions::set_external_bridge(nullptr);
+    // NDK libc++abi keeps per-thread emutls destructors after a catch. Their
+    // owner must remain mapped until process exit, including on other threads.
+    if (!module_exceptions::external_exception_caught()) {
+      if (dlclose(g_exception_loader_handle) != 0) {
+        module_exceptions::set_external_bridge(g_exception_bridge);
+        return false;
+      }
+      g_exception_loader_handle = nullptr;
+      g_exception_bridge = nullptr;
+    }
+  }
   for (size_t i = g_dependency_count; i != 0; --i) {
     void *&handle = g_bootstrap_dependencies[i - 1];
     if (handle != nullptr) {

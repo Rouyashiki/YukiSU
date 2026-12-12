@@ -59,9 +59,8 @@ endif()
 add_subdirectory(../third_party/yukiconnector ${CMAKE_BINARY_DIR}/yukiconnector EXCLUDE_FROM_ALL)
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
-# Resolves libc++abi's __cxa_demangle reference locally so the real demangler and
-# its unwinder never link in. -fno-exceptions below does not cover this: libc++'s
-# prebuilt archive still reaches the demangler via operator new's bad_alloc path.
+# Resolve libc++abi's diagnostic demangler without linking its name parser.
+# Prebuilt libc++ can reach it through operator new's bad_alloc path.
 set(CXX_SLIM_SOURCE ${REPO_ROOT}/userspace/common/cxx_slim.cpp)
 
 add_library(zygisk SHARED
@@ -166,7 +165,20 @@ target_link_options(yukizncore PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/yuk
                     "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--icf=safe>")
 yukisu_enable_clang_tidy(yukizncore CXX)
 
+# Keep exception metadata and direct external calls outside business-code LTO.
+add_library(module_exceptions OBJECT src/module_exceptions.cpp)
+set_target_properties(module_exceptions PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    INTERPROCEDURAL_OPTIMIZATION FALSE)
+target_compile_options(module_exceptions PRIVATE
+    "$<$<NOT:$<CONFIG:Debug>>:-Oz>"
+    -fexceptions -fno-rtti -fno-lto -fvisibility=hidden
+    -ffunction-sections -fdata-sections -fno-stack-protector
+    -fno-c++-static-destructors)
+yukisu_enable_clang_tidy(module_exceptions CXX)
+
 foreach(core_target IN ITEMS zygisk yukizncore)
+    target_sources(${core_target} PRIVATE $<TARGET_OBJECTS:module_exceptions>)
     target_compile_options(${core_target} PRIVATE
         "$<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_SOURCE_DIR}/src/no_exceptions.hpp>")
 endforeach()

@@ -5,6 +5,7 @@
 #include "load_config.hpp"
 #include "loader_handoff.hpp"
 #include "log.hpp"
+#include "module_exceptions.hpp"
 #include "native_bionic.hpp"
 #include "native_module_binding.hpp"
 #include "plt_lifecycle.hpp"
@@ -1249,16 +1250,25 @@ bool load_native_module_from_fd(const zygiskd::NativeModuleInfo &info,
       yukizygisk::hyos::registered_module_count();
   yukizygisk::hyos::begin_module_registration(&handle->binding,
                                               &handle->library);
+  bool callback_completed = false;
   {
     yukizygisk::linker::Execution execution(handle->library);
     if (!execution) {
-      yukizygisk::hyos::end_module_registration();
+      yukizygisk::hyos::end_module_registration(false);
       return false;
     }
-    mod->onModuleLoaded(handle, &g_api);
+    callback_completed = yukizygisk::module_exceptions::on_module_loaded(
+        mod->onModuleLoaded, handle, &g_api);
   }
+  yukizygisk::hyos::end_module_registration(callback_completed);
   recover_native_plt();
-  yukizygisk::hyos::end_module_registration();
+  if (!callback_completed) {
+    // Hooks and other side effects may still refer to this library and handle.
+    LOGE("native module onModuleLoaded threw: id=%s idx=%u; retained, HyperOS "
+         "registrations discarded, success not reported",
+         module_id.c_str(), idx);
+    return false;
+  }
   if (!yukizygisk::plt_lifecycle::dispatch_allowed())
     return false;
   handle->hyos_registered =

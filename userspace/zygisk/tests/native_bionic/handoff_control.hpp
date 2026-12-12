@@ -4,6 +4,7 @@
 
 struct IntegrationControl {
   unsigned adapter_only;
+  unsigned exception_only;
   unsigned module_constructors;
   unsigned module_finalizers;
   unsigned native_entries;
@@ -17,6 +18,9 @@ struct IntegrationControl {
   unsigned thread_destructors;
   unsigned native_policy;
   unsigned native_ifunc;
+  unsigned exception_phase;
+  unsigned exception_cleanups;
+  unsigned exception_objects;
   int (*exercise_exit_lifecycle)(const char *);
   uintptr_t base;
   uintptr_t caller_bridge;

@@ -111,16 +111,50 @@ extern "C" bool fixture_retire_plt() {
                     '-o', build / 'libyz_plt_backend.so'], check=True)
 
 
+def build_callback_objects(root, build, compiler, flags):
+    objects = []
+    for source in (
+            root / 'userspace/zygisk/core/src/module_exceptions.cpp',
+            root / 'userspace/zygisk/tests/zn_callback_throwing_fixture.cpp'):
+        output = build / (source.stem + '.o')
+        subprocess.run([*compiler, '-std=c++17', '-O1', '-g', *flags,
+                        '-fexceptions', '-fno-rtti', '-fno-lto',
+                        '-c', source, '-o', output], check=True)
+        objects.append(output)
+    return objects
+
+
 def build_symbol_table_test(root, build, compiler, flags, runner):
     connector = root / 'userspace/zygisk/third_party/yukiconnector'
     test = build / 'zn_symbol_table_test'
+    objects = build_callback_objects(root, build, compiler, flags)
     subprocess.run([*compiler, '-std=c++17', '-O1', '-g', *flags, '-fno-exceptions',
                     '-fno-rtti', '-UNDEBUG', '-DYUKICONNECTOR_HAS_LINKER=0',
                     '-DYUKICONNECTOR_HAS_PLT=0', '-DYUKICONNECTOR_HAS_IHOOK=1',
                     '-I' + str(root), '-I' + str(connector / 'include'),
                     '-I' + str(connector / 'third_party/yukiihook/include'),
                     root / 'userspace/zygisk/tests/zn_symbol_table_test.cpp',
-                    '-o', test], check=True)
+                    *objects, '-o', test], check=True)
+    subprocess.run([*runner, test], check=True, timeout=15)
+
+
+def build_hyos_callback_test(root, build, compiler, flags, runner):
+    connector = root / 'userspace/zygisk/third_party/yukiconnector'
+    test = build / 'hyos_callback_test'
+    objects = build_callback_objects(root, build, compiler, flags)
+    subprocess.run([*compiler, '-std=c++17', '-O1', '-g', *flags,
+                    '-fno-exceptions', '-fno-rtti', '-ffunction-sections',
+                    '-fdata-sections', '-Wl,--gc-sections', '-UNDEBUG',
+                    '-DYUKIZYGISK_REQUIRE_NO_EXCEPTIONS=1',
+                    '-DYUKICONNECTOR_HAS_LINKER=0', '-DYUKICONNECTOR_HAS_PLT=1',
+                    '-DYUKICONNECTOR_HAS_IHOOK=0', '-DYUKIPLT_STATIC=1',
+                    '-DYUKIPLT_EMBEDDED=1', '-I' + str(root),
+                    '-I' + str(root / 'userspace/zygisk/include'),
+                    '-I' + str(connector / 'include'),
+                    '-I' + str(connector / 'third_party/yukiplt/include'),
+                    '-I' + str(connector / 'third_party/yukilinker/include'),
+                    root / 'userspace/zygisk/tests/hyos_callback_test.cpp',
+                    *objects, '-o', test], check=True)
     subprocess.run([*runner, test], check=True, timeout=15)
 
 
@@ -173,6 +207,12 @@ def build_storage_tests(root, build, compiler, flags, runner):
     core = root / 'userspace/zygisk/core/src'
     storage_flags = ['-std=c++17', '-O1', '-g', *flags, '-fno-exceptions',
                      '-fno-rtti', '-UNDEBUG', '-fno-builtin-malloc', '-Wl,--wrap=malloc']
+    phdr_test = build / 'core_phdr_test'
+    subprocess.run([*compiler, '-std=c++17', '-O1', '-g', *flags,
+                    '-fno-exceptions', '-fno-rtti', '-UNDEBUG',
+                    root / 'userspace/zygisk/tests/core_phdr_test.cpp',
+                    '-o', phdr_test], check=True)
+    subprocess.run([*runner, phdr_test], check=True, timeout=15)
     storage_test = build / 'checked_storage_test'
     subprocess.run([*compiler, *storage_flags, '-I' + str(root), '-pthread',
                     '-fno-builtin-posix_memalign', '-Wl,--wrap=posix_memalign',
@@ -198,6 +238,7 @@ def build_storage_tests(root, build, compiler, flags, runner):
     build_request_storage_test(root, build, compiler, flags, runner)
     build_plt_results_test(root, build, compiler, flags, runner)
     build_symbol_table_test(root, build, compiler, flags, runner)
+    build_hyos_callback_test(root, build, compiler, flags, runner)
     maps_test = build / 'process_maps_test'
     subprocess.run([*compiler, *storage_flags,
                     '-I' + str(core), root / 'userspace/zygisk/tests/process_maps_test.cpp',
@@ -213,7 +254,7 @@ def build_tests(root, build, compiler, flags, runner):
     tests = Path(__file__).parent
     module = (core / 'core.cpp').read_text()
     declarations = module[module.index('struct ModulePltRequest {'):module.index('struct Module {')]
-    methods = module[module.index('bool same_module_image('):module.index('bool api_exempt_fd(')]
+    methods = module[module.index('bool same_module_image('):module.index('void quarantine_module(')]
     (build / 'module_plt_types.inc').write_text(declarations)
     (build / 'module_plt_methods.inc').write_text(methods)
     common, objects = build_archive(root, build, compiler, flags)

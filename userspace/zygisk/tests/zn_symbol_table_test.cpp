@@ -10,6 +10,9 @@
 #include <string_view>
 #include <utility>
 
+extern "C" bool zn_throw_symbol_bad_alloc(const char *, void *, size_t, void *);
+extern "C" bool zn_throw_symbol_foreign(const char *, void *, size_t, void *);
+
 namespace {
 using yukizygisk::CheckedString;
 using yukizygisk::zn::api_for_each_symbols;
@@ -110,11 +113,33 @@ void test_table() {
   check(api_symbol_lookup(table.get(), name.data(), false, nullptr) ==
         &values[kLongRow]);
   Walk stop{2};
+  errno = EDOM;
   api_for_each_symbols(table.get(), verify_row, &stop);
-  check(stop.count == stop.limit);
+  check(stop.count == stop.limit && errno == EDOM);
   Walk all{kRows};
   api_for_each_symbols(table.get(), verify_row, &all);
-  check(all.count == kRows);
+  check(all.count == kRows && errno == EDOM);
+  const auto *symbols = table->symbols.get();
+  const auto *names = table->names.get();
+  const auto before_walk = allocations.calls;
+  for (auto callback : {zn_throw_symbol_bad_alloc, zn_throw_symbol_foreign}) {
+    int calls = 0;
+    errno = 0;
+    api_for_each_symbols(table.get(), callback, &calls);
+    check(errno == ECANCELED && calls == 2);
+    check(table->symbol_count == kRows && table->symbols.get() == symbols &&
+          table->names.get() == names && allocations.calls == before_walk);
+    errno = 0;
+    Walk retry{kRows};
+    api_for_each_symbols(table.get(), verify_row, &retry);
+    check(retry.count == kRows && errno == 0);
+  }
+  const auto stop_with_errno = [](const char *, void *, size_t, void *) {
+    errno = EBUSY;
+    return false;
+  };
+  api_for_each_symbols(table.get(), stop_with_errno, nullptr);
+  check(errno == EBUSY);
   api_free_symbol_resolver(table.release());
 
   // Replay each observed allocation, including growth of both arrays.

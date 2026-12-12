@@ -33,8 +33,8 @@ Both ARM64 and ARM32 compile against API31. `--abi 32` or `--abi 64` selects
 one ABI. The runtime needs `system/bin/linker{,64}` and matching
 `apex/com.android.runtime/lib{,64}/bionic/{libc,libdl,libm}.so`. Record the runtime
 source, API level and SHA-256 values with the results. The runner uses each
-executable's PT_INTERP so Bionic receives a valid AT_BASE. ARM32 execution uses
-`unshare -Urpf --mount-proc` to isolate fork tests and keep guest PIDs bounded.
+executable's PT_INTERP so Bionic receives a valid AT_BASE. Both ABIs use `unshare -Urpf --mount-proc` so the mock endpoint has root peer
+credentials, fork tests are isolated, and guest PIDs remain bounded.
 
 Retirement tests keep an unrelated host thread alive across Core shutdown and
 use real `/proc/self/task` enumeration. SDK shutdown must drain participating
@@ -59,20 +59,31 @@ cover duplicate early entries, missing entry symbols, invalid versions and
 null callbacks. Ordinary fixtures drive app/server callbacks and requested
 unload through the production module lifecycle.
 
-The emulated-TLS fixture exercises a pre-execution compatibility refusal and
-one SYSTEM retry. Retained and failed-close states keep their ownership records.
+The emulated-TLS fixture advertises an unsupported CFI slowpath to exercise a
+pre-execution compatibility refusal and one SYSTEM retry independently of the
+SDK's emulated-TLS support. Retained and failed-close states keep their ownership records.
 Production module fallbacks must be collected separately during device tests.
+
+Exception fixtures use separately compiled exception-enabled SYSTEM modules.
+They exercise the real anonymous Core's module entry and all four specialization
+callbacks, destructor cleanup, callback quarantine, requested-unload retention,
+and continuation into a healthy module. Native ZN also throws from onModuleLoaded.
+The registered loader's exception bridge remains resident while callbacks can
+run. Its extra reference is released at Core retirement when no external exception
+was caught; after a catch it remains pinned for static libc++abi thread cleanup.
+The parent no-catch process still checks complete Core and loader retirement.
+Use `--mode 12` or `--mode 13` to isolate the native or ordinary exception cases.
 
 Native ZN now takes the generated ARM64/ARM32 AT_ENTRY path. Its fixtures open
 the real loader through a verified libc caller and load native modules through
 the loader's temporary SYSTEM service. The `registers.S` probe verifies the
 caller-saved registers, SP, flags, representative SIMD registers and ARM32
 Thumb continuation. The actual resolver mapping must disappear before Core
-entry; fd cleanup, completion ownership and loader disappearance are checked.
+entry; fd cleanup, completion ownership and eventual loader retirement are checked.
 
 An isolated domain named `renamed_domain` publishes conflicting versioned symbol
 values, and a real call site in that domain invokes the generated stub. Native
-modules still observe the libc policy's value, including after loader removal.
+modules still observe the libc policy's value, including after the original bootstrap reference is released.
 The process and module identifiers are changed in this case. Refusal fixtures
 cover invalid descriptor/ELF, missing Bionic entries, duplicate libc candidates,
 pre-existing loader, Bionic open failure, invalid Core and absent Core native

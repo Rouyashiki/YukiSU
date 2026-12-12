@@ -30,6 +30,7 @@ void unlock_child_control_session();
 void invalidate_child_control_session();
 void begin_module_registration(const NativeModuleBinding *binding,
                                const linker::Library *library);
-void end_module_registration();
+// Failed initialization discards registrations from the current module.
+void end_module_registration(bool completed = true);
 
 } // namespace yukizygisk::hyos

@@ -674,6 +674,73 @@ void exercise_premap_and_batch(const char *directory) {
        "and zero-destructor child discard");
 }
 
+void exercise_system_exceptions(const char *directory) {
+  for (unsigned phase = 0; phase != 5; ++phase) {
+    const pid_t child = fork_fixture();
+    assert(child >= 0);
+    if (child == 0) {
+      assert(yukizygisk::module_exceptions::external_bridge_bound());
+      control->exception_phase = phase;
+      assert(g_modules.empty() && g_modules.try_reserve_extra(2));
+      char path[4096];
+      snprintf(path, sizeof(path), "%s/libintegration_exception.so", directory);
+      const auto load = [&](int id) {
+        auto &module = g_modules.emplace_reserved();
+        module.id = id;
+        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        assert(fd >= 0 &&
+               module.library.open(fd, path, -1, false, true, false));
+        close(fd);
+        assert(!module.library.is_private());
+        assert(register_loaded_module(module, id, "exception", nullptr));
+      };
+      const auto callbacks = [&] {
+        jint uid = 10000, gid = uid, flags = 0, mount = 0;
+        jintArray gids = nullptr;
+        jobjectArray limits = nullptr;
+        jstring text = nullptr;
+        jlong permitted = 0, effective = 0;
+        zygisk::AppSpecializeArgs app{uid,   gid,  gids, flags, limits,
+                                      mount, text, text, text,  text};
+        zygisk::ServerSpecializeArgs server{uid,   gid,       gids,
+                                            flags, permitted, effective};
+        zygisk_run_app_pre(&app);
+        zygisk_run_app_post(nullptr, &app);
+        zygisk_run_server_pre(&server);
+        zygisk_run_server_post(nullptr, &server);
+      };
+      load(0);
+      callbacks();
+      assert(g_modules[0].callback_failed && g_modules[0].abi == nullptr &&
+             g_modules[0].library.retained());
+      assert(control->exception_cleanups == 1 &&
+             control->exception_objects == 1);
+      assert(!g_cur && !g_loading && g_plt_callback_tid.load() == 0 &&
+             yukizygisk::plt_lifecycle::dispatch_allowed());
+      assert(!zygisk_app_core_unload_safe());
+      const unsigned app_pre = control->app_pre, app_post = control->app_post;
+      const unsigned server_pre = control->server_pre,
+                     server_post = control->server_post;
+      control->exception_phase = 99;
+      load(1);
+      callbacks();
+      assert(control->app_pre == app_pre + 1 &&
+             control->app_post == app_post + 1 &&
+             control->server_pre == server_pre + 1 &&
+             control->server_post == server_post + 1);
+      assert(
+          g_modules[0].library.retained() && control->module_finalizers == 0 &&
+          control->exception_cleanups == 1 && control->exception_objects == 1);
+      assert(yukizygisk::module_exceptions::external_exception_caught());
+      _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && status == 0);
+  }
+  puts("PASS anonymous ordinary Core SYSTEM entry and four callbacks: cleanup, "
+       "quarantine, next module");
+}
+
 int exercise_ordinary(const char *directory) {
   exercise_premap_and_batch(directory);
   char path[4096];
@@ -747,8 +814,12 @@ int exercise_ordinary(const char *directory) {
 int exercise(const char *directory) {
   control->base = g_self_base;
   control->span = g_self_size;
-  const int result = control->adapter_only ? exercise_adapter(directory)
-                                           : exercise_ordinary(directory);
+  int result = 0;
+  if (control->exception_only)
+    exercise_system_exceptions(directory);
+  else
+    result = control->adapter_only ? exercise_adapter(directory)
+                                   : exercise_ordinary(directory);
   fixture_exempt_fds();
   fixture_quiesce_unused_hooks();
   g_yz_jni_targets[0] = reinterpret_cast<void *>(retire_fixture);

@@ -3,6 +3,7 @@
 #include "uapi/yukizygisk.h"
 #include <android/dlext.h>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,6 +54,17 @@ bool mapping_present(int fd) {
   assert(fclose(maps) == 0 && complete);
   return present;
 }
+int loader_memfd(const char *path) {
+  const int source = open(path, O_RDONLY | O_CLOEXEC);
+  const int backing = memfd_create("libyloader-fixture", MFD_CLOEXEC);
+  assert(source >= 0 && backing >= 0);
+  char buffer[4096];
+  ssize_t bytes;
+  while ((bytes = read(source, buffer, sizeof(buffer))) > 0)
+    assert(write(backing, buffer, static_cast<size_t>(bytes)) == bytes);
+  assert(bytes == 0 && close(source) == 0);
+  return backing;
+}
 void native_bootstrap(const char *loader_path, int fd, int packet_fd,
                       unsigned fault = 0,
                       void (*invoke)(void (*)(void *), void *) = nullptr) {
@@ -95,7 +107,7 @@ void native_bootstrap(const char *loader_path, int fd, int packet_fd,
   data->report_fd = memfd_create("bootstrap-result", MFD_CLOEXEC);
   const int report = dup(data->report_fd);
   assert(report >= 0);
-  data->loader_fd = open(loader_path, O_RDONLY | O_CLOEXEC);
+  data->loader_fd = loader_memfd(loader_path);
   if (fault == 6) {
     assert(close(data->loader_fd) == 0);
     data->loader_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -278,11 +290,13 @@ int packet(const char *module = nullptr, unsigned count = 1,
 }
 void run(const char *directory, const char *core_name, bool native,
          const char *module_name, unsigned count = 1, bool rejected = false,
-         bool tango = false, bool foreign = false, bool adapter = false) {
+         bool tango = false, bool foreign = false, bool adapter = false,
+         bool exception_only = false) {
   const bool module = module_name != nullptr;
   IntegrationControl control{};
   control.native_policy = native;
   control.adapter_only = adapter;
+  control.exception_only = exception_only;
   char pointer[32], path[4096], loader_path[4096], module_path[4096];
   void *android = dlopen("libdl_android.so", RTLD_NOW | RTLD_LOCAL);
   assert(android);
@@ -300,7 +314,17 @@ void run(const char *directory, const char *core_name, bool native,
   assert(setenv("YUKISU_INTEGRATION_CONTROL", pointer, 1) == 0);
   snprintf(loader_path, sizeof(loader_path), "%s/core/libyloader%zu.so",
            directory, sizeof(void *) * 8);
-  void *loader = native ? nullptr : dlopen(loader_path, RTLD_NOW | RTLD_LOCAL);
+  void *loader = nullptr;
+  if (!native) {
+    const int backing = loader_memfd(loader_path);
+    android_dlextinfo extension{};
+    extension.flags = ANDROID_DLEXT_USE_LIBRARY_FD | ANDROID_DLEXT_FORCE_LOAD;
+    extension.library_fd = backing;
+    loader = android_dlopen_ext(sizeof(void *) == 8 ? "libyloader64.so"
+                                                    : "libyloader32.so",
+                                RTLD_NOW | RTLD_LOCAL, &extension);
+    assert(close(backing) == 0);
+  }
   if (!native && !loader)
     fprintf(stderr, "loader: %s\n", dlerror());
   assert(native || loader);
@@ -359,7 +383,8 @@ void run(const char *directory, const char *core_name, bool native,
     bootstrap(fd, packet_fd + 1);
   fprintf(stderr, "bootstrap core=%s errno=%d\n", core_name, errno);
   assert(fcntl(fd, F_GETFD) < 0 && fcntl(packet_fd, F_GETFD) < 0);
-  assert(dl_iterate_phdr(loader_visit, nullptr) == 0);
+  assert(dl_iterate_phdr(loader_visit, nullptr) ==
+         (native && (!module || rejected) ? 0 : 1));
   assert(anonymous_core_count(inspection_fd) ==
          (native && (!module || rejected) ? 0U : 1U));
   close(inspection_fd);
@@ -381,13 +406,16 @@ void run(const char *directory, const char *core_name, bool native,
     const uintptr_t bridge =
         control.caller_bridge & ~(getpagesize() - uintptr_t{1});
     unsigned char residency;
-    assert(bridge && mincore(reinterpret_cast<void *>(bridge), getpagesize(),
-                             &residency) == 0);
+    if (!exception_only)
+      assert(bridge && mincore(reinterpret_cast<void *>(bridge), getpagesize(),
+                               &residency) == 0);
     assert(control.retire(nullptr) == 0);
     assert(mincore(reinterpret_cast<void *>(base), getpagesize(), &residency) ==
            -1);
-    assert(mincore(reinterpret_cast<void *>(bridge), getpagesize(),
-                   &residency) == -1);
+    if (!exception_only)
+      assert(mincore(reinterpret_cast<void *>(bridge), getpagesize(),
+                     &residency) == -1);
+    assert(dl_iterate_phdr(loader_visit, nullptr) == 0);
     puts("PASS Core and caller-bridge unmapping with an unrelated host thread");
   }
   unrelated.finish();
@@ -396,6 +424,13 @@ void run(const char *directory, const char *core_name, bool native,
            control.native_entries == 0);
   if (module && !rejected) {
     assert(control.module_constructors == 1 && control.native_entries == 1);
+    if (strcmp(module_name, "exception") == 0) {
+      assert(control.exception_cleanups == 1 &&
+             control.exception_objects == 1 && control.module_finalizers == 0);
+      puts("PASS anonymous native Core catches SYSTEM module exception and "
+           "retains published state");
+      return;
+    }
     assert(control.module_probe && control.module_probe());
     if (native) {
       unsigned active = 1;
@@ -433,8 +468,11 @@ void run(const char *directory, const char *core_name, bool native,
 } // namespace
 int main(int argc, char **argv) {
   assert(argc == 2 || argc == 3);
-  const int modes = 12;
+  const char *selected = getenv("YUKIZYGISK_INTEGRATION_MODE");
+  const int modes = 14;
   for (int mode = 0; mode < modes; ++mode) {
+    if (selected && mode != atoi(selected))
+      continue;
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
@@ -442,21 +480,23 @@ int main(int argc, char **argv) {
       if (mode == 9 && sizeof(void *) != 4)
         _exit(0);
       char core[128];
-      if (mode == 0 || mode == 4 || mode == 9)
+      if (mode == 0 || mode == 4 || mode == 9 || mode == 13)
         strcpy(core, "libintegration_ordinary_core.so");
       else
         snprintf(core, sizeof(core), "lib%s%zu.so",
                  mode == 1 ? "zygisk" : "yukizncore", sizeof(void *) * 8);
-      const char *module_name = mode == 11 ? "private_ifunc"
+      const char *module_name = mode == 12   ? "exception"
+                                : mode == 11 ? "private_ifunc"
                                 : mode == 3 || mode == 8 || mode == 10
                                     ? "private"
                                 : mode == 5 ? "missing"
                                 : mode == 6 ? "invalid"
                                 : mode == 7 ? "null_entry"
                                             : nullptr;
-      run(argv[1], core, mode != 0 && mode != 1 && mode != 4 && mode != 9,
+      run(argv[1], core,
+          mode != 0 && mode != 1 && mode != 4 && mode != 9 && mode != 13,
           module_name, mode == 8 ? 2 : 1, mode >= 5 && mode <= 7, mode == 9,
-          mode == 10, mode == 0);
+          mode == 10, mode == 0, mode == 13);
       fflush(stdout);
       _exit(0);
     }
@@ -466,7 +506,8 @@ int main(int argc, char **argv) {
       fprintf(stderr, "mode=%d status=%d\n", mode, status);
     assert(status == 0);
   }
-  for (unsigned fault = 1; fault <= (argc == 3 ? 9U : 8U); ++fault) {
+  for (unsigned fault = 1; !selected && fault <= (argc == 3 ? 9U : 8U);
+       ++fault) {
     const pid_t child = fork();
     assert(child >= 0);
     if (!child) {

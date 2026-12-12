@@ -1,6 +1,7 @@
 #pragma once
 
 #include "checked_storage.hpp"
+#include "module_exceptions.hpp"
 #include <yukiconnector.h>
 
 #include <algorithm>
@@ -192,8 +193,14 @@ inline void api_for_each_symbols(ZnSymbolResolver *resolver,
     return;
   for (size_t i = 0; i < resolver->symbol_count; ++i) {
     const ResolvedSymbol &sym = resolver->symbols[i];
-    if (!callback(resolver->names.get() + sym.name_offset, sym.addr, sym.size,
-                  data))
+    bool keep_going = false;
+    if (!module_exceptions::visit_symbol(
+            callback, resolver->names.get() + sym.name_offset, sym.addr,
+            sym.size, data, &keep_going)) {
+      errno = ECANCELED;
+      break;
+    }
+    if (!keep_going)
       break;
   }
 }

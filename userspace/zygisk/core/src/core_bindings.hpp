@@ -15,6 +15,7 @@ void core_after_fork_child() noexcept;
 int core_drain_current_thread_tsd() noexcept;
 extern "C" int core_system_iterate_phdr(int (*)(dl_phdr_info *, size_t, void *),
                                         void *);
+int core_linker_iterate_phdr(int (*)(dl_phdr_info *, size_t, void *), void *);
 
 using CoreUnmapFunction = int (*)(void *, size_t);
 // Validate the Core/SDK finalizer sequence and retain the image through

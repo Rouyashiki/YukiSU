@@ -14,6 +14,10 @@
 #include <unistd.h>
 
 extern "C" {
+#if FORCE_SYSTEM_FALLBACK
+// A CFI marker forces pre-execution refusal even when emutls is supported.
+void __cfi_slowpath(uint64_t, void *) {}
+#endif
 static IntegrationControl *control;
 static __thread int value = 41;
 #if NATIVE_IFUNC

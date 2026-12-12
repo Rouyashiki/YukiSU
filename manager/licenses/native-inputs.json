@@ -311,6 +311,7 @@
     "userspace/zygisk/third_party/yukiconnector/third_party/yukilinker/src/no_exceptions.hpp",
     "userspace/zygisk/third_party/yukiconnector/third_party/yukilinker/src/registry/registry.cpp",
     "userspace/zygisk/third_party/yukiconnector/third_party/yukilinker/src/relocation/relocation_engine.cpp",
+    "userspace/zygisk/third_party/yukiconnector/third_party/yukilinker/src/runtime/module_exception_bridge.cpp",
     "userspace/zygisk/third_party/yukiconnector/third_party/yukilinker/src/runtime/runtime.cpp",
     "userspace/zygisk/third_party/yukiconnector/third_party/yukilinker/src/runtime/runtime_state.cpp",
     "userspace/zygisk/third_party/yukiconnector/third_party/yukilinker/src/tls/private_pthread_keys.cpp",

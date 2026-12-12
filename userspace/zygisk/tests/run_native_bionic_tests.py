@@ -15,6 +15,8 @@ def main():
     parser.add_argument('--build-dir', required=True, type=Path)
     parser.add_argument('--cmake', default='cmake')
     parser.add_argument('--ninja', default='ninja')
+    parser.add_argument('--linker-source', type=Path)
+    parser.add_argument('--mode', type=int, choices=range(14))
     parser.add_argument('--abi', choices=('32', '64', 'all'), default='all')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--ndk', type=Path)
@@ -29,19 +31,26 @@ def main():
             continue
         directory = out / abi
         if args.ndk:
+            overrides = (['-DYUKICONNECTOR_LINKER_SOURCE_DIR=' + str(args.linker_source.resolve())]
+                         if args.linker_source else [])
             run([args.cmake, '-S', source, '-B', directory, '-G', 'Ninja',
                  '-DCMAKE_MAKE_PROGRAM=' + args.ninja,
                  '-DCMAKE_TOOLCHAIN_FILE=' + str(args.ndk.resolve() / 'build/cmake/android.toolchain.cmake'),
                  '-DANDROID_ABI=' + abi, '-DANDROID_PLATFORM=android-31',
                  '-DANDROID_STL=c++_static', '-DCMAKE_BUILD_TYPE=Release',
-                 '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON', '-DYUKISU_ENABLE_CLANG_TIDY=OFF'])
+                 '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON', *overrides])
             run([args.cmake, '--build', directory, '--parallel', '4'])
         else:
             runtime = args.android_sysroot.resolve() / 'apex/com.android.runtime'
-            libraries = str(directory) + ':' + str(runtime / lib / 'bionic')
-            prefix = ['unshare', '-Urpf', '--mount-proc'] if bits == '32' else []
+            runtime_lib = runtime / lib / 'bionic'
+            if not runtime_lib.is_dir():
+                runtime_lib = args.android_sysroot.resolve() / lib
+            libraries = str(directory) + ':' + str(runtime_lib)
+            prefix = ['unshare', '-Urpf', '--mount-proc']
+            selected = (['-E', 'YUKIZYGISK_INTEGRATION_MODE=' + str(args.mode)]
+                        if args.mode is not None else [])
             run([*prefix, emulator, '-L', args.android_sysroot.resolve(),
-                 '-E', 'LD_LIBRARY_PATH=' + libraries,
+                 '-E', 'LD_LIBRARY_PATH=' + libraries, *selected,
                  directory / 'handoff_bionic', directory])
             run([*prefix, emulator, '-L', args.android_sysroot.resolve(),
                  directory / 'native_empty'])

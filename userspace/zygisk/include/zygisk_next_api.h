@@ -37,6 +37,8 @@ struct ZygiskNextAPI {
   void *(*getBaseAddress)(struct ZnSymbolResolver *resolver);
   void *(*symbolLookup)(struct ZnSymbolResolver *resolver, const char *name,
                         bool prefix, size_t *size);
+  // false stops normally. A caught C++ exception stops with errno=ECANCELED.
+  // Otherwise errno is unchanged by the host; callbacks may still modify it.
   void (*forEachSymbols)(struct ZnSymbolResolver *resolver,
                          bool (*callback)(const char *name, void *addr,
                                           size_t size, void *data),
@@ -68,6 +70,7 @@ struct ZygiskNextHyosModule {
 struct ZygiskNextRuntime {
   enum ZygiskNextRuntimeType type;
   int api_version;
+  // Register during onModuleLoaded; failed initialization discards the entry.
   int (*registerModule)(const void *module);
 };
 
