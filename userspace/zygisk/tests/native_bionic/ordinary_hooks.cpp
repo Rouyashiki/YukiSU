@@ -14,6 +14,7 @@
 #include <cassert>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <vector>
 
 namespace {
@@ -56,10 +57,15 @@ int fixture_dependency_directory(const char *path) {
 }
 
 void fixture_sanitize_fds(bool app) {
+  JNINativeInterface jni{};
+  jni.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_FALSE; };
+  JNIEnv env{&jni};
   jintArray ignored = nullptr;
+  fd_context.env = &env;
   fd_context.pid = 0;
   fd_context.fds_to_ignore = app ? &ignored : nullptr;
-  ctx_sanitize_fds(&fd_context);
+  assert(ctx_sanitize_fds(&fd_context));
+  fd_context.env = nullptr;
   fd_context.fds_to_ignore = nullptr;
 }
 
@@ -133,6 +139,93 @@ std::vector<jint> &array_values(jarray array) {
   return initial_fds.values;
 }
 
+enum class ArrayFault {
+  None,
+  Pending,
+  Length,
+  Overflow,
+  Allocate,
+  ReadFirst,
+  ReadLater,
+  WriteFirst,
+  WriteLater,
+  Append,
+};
+ArrayFault array_fault;
+bool array_exception;
+unsigned array_reads, array_writes, array_allocations, array_deletions;
+
+void reset_array_fault(ArrayFault fault) {
+  array_fault = fault;
+  array_exception = fault == ArrayFault::Pending;
+  array_reads = array_writes = array_allocations = array_deletions = 0;
+}
+
+JNINativeInterface fd_jni() {
+  JNINativeInterface jni{};
+  jni.ExceptionCheck = [](JNIEnv *) -> jboolean {
+    return array_exception ? JNI_TRUE : JNI_FALSE;
+  };
+  jni.GetArrayLength = [](JNIEnv *, jarray array) -> jsize {
+    assert(!array_exception);
+    if (array_fault == ArrayFault::Length) {
+      array_exception = true;
+      return 0;
+    }
+    if (array_fault == ArrayFault::Overflow)
+      return INT_MAX;
+    return static_cast<jsize>(array_values(array).size());
+  };
+  jni.GetIntArrayElements = [](JNIEnv *, jintArray, jboolean *) -> jint * {
+    assert(false && "fd cleanup must not pin or allocate an array copy");
+    return nullptr;
+  };
+  jni.GetIntArrayRegion = [](JNIEnv *, jintArray array, jsize start,
+                             jsize count, jint *values) {
+    assert(!array_exception);
+    ++array_reads;
+    if ((array_fault == ArrayFault::ReadFirst && array_reads == 1) ||
+        (array_fault == ArrayFault::ReadLater && array_reads == 2)) {
+      array_exception = true;
+      return;
+    }
+    auto &source = array_values(array);
+    assert(start >= 0 && count > 0 && count <= 64 &&
+           static_cast<size_t>(start + count) <= source.size());
+    std::copy_n(source.begin() + start, count, values);
+  };
+  jni.NewIntArray = [](JNIEnv *, jsize size) -> jintArray {
+    assert(!array_exception);
+    ++array_allocations;
+    if (array_fault == ArrayFault::Allocate) {
+      array_exception = true;
+      return nullptr;
+    }
+    merged_fds.values.assign(static_cast<size_t>(size), -1);
+    return &merged_fds.handle;
+  };
+  jni.SetIntArrayRegion = [](JNIEnv *, jintArray array, jsize start,
+                             jsize count, const jint *values) {
+    assert(!array_exception);
+    ++array_writes;
+    if ((array_fault == ArrayFault::WriteFirst && array_writes == 1) ||
+        (array_fault == ArrayFault::WriteLater && array_writes == 2) ||
+        (array_fault == ArrayFault::Append && array_writes == 4)) {
+      array_exception = true;
+      return;
+    }
+    auto &dest = array_values(array);
+    assert(start >= 0 && count >= 0 &&
+           static_cast<size_t>(start + count) <= dest.size());
+    std::copy(values, values + count, dest.begin() + start);
+  };
+  jni.DeleteLocalRef = [](JNIEnv *, jobject array) {
+    assert(array == &merged_fds.handle);
+    ++array_deletions;
+  };
+  return jni;
+}
+
 void exercise_fork_fd_sweep() {
   // Preserve the driver's real descriptors; only fds opened below are new.
   fixture_snapshot_fds();
@@ -140,30 +233,10 @@ void exercise_fork_fd_sweep() {
   const int exempted_fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
   const int dropped_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
   assert(ignored_fd >= 0 && exempted_fd >= 0 && dropped_fd >= 0);
-
-  // Supply just the JNI array operations used by the production fd sweep.
-  JNINativeInterface jni{};
-  jni.GetArrayLength = [](JNIEnv *, jarray array) -> jsize {
-    return static_cast<jsize>(array_values(array).size());
-  };
-  jni.GetIntArrayElements = [](JNIEnv *, jintArray array,
-                               jboolean *) -> jint * {
-    return array_values(array).data();
-  };
-  jni.ReleaseIntArrayElements = [](JNIEnv *, jintArray, jint *, jint) {};
-  jni.NewIntArray = [](JNIEnv *, jsize size) -> jintArray {
-    merged_fds.values.assign(static_cast<size_t>(size), 0);
-    return &merged_fds.handle;
-  };
-  jni.SetIntArrayRegion = [](JNIEnv *, jintArray array, jsize start,
-                             jsize count, const jint *values) {
-    auto &dest = array_values(array);
-    assert(start >= 0 && count >= 0 &&
-           static_cast<size_t>(start + count) <= dest.size());
-    std::copy(values, values + count, dest.begin() + start);
-  };
+  JNINativeInterface jni = fd_jni();
   JNIEnv env{&jni};
-  initial_fds.values.push_back(ignored_fd);
+  initial_fds.values.assign(130, -1);
+  initial_fds.values[64] = ignored_fd;
   jintArray ignored = &initial_fds.handle;
   ZygiskContext ctx;
   ctx.env = &env;
@@ -175,10 +248,52 @@ void exercise_fork_fd_sweep() {
   ctx.fds_to_ignore = &ignored;
   assert(!zygisk_exempt_fd(-1));
   assert(zygisk_exempt_fd(exempted_fd));
-  ctx_sanitize_fds(&ctx);
+  for (const auto fault :
+       {ArrayFault::Pending, ArrayFault::Length, ArrayFault::Overflow,
+        ArrayFault::Allocate, ArrayFault::ReadFirst, ArrayFault::ReadLater,
+        ArrayFault::WriteFirst, ArrayFault::WriteLater, ArrayFault::Append}) {
+    reset_array_fault(fault);
+    assert(ctx.allowed_fds.try_copy(fd_context.allowed_fds));
+    assert(!ctx_sanitize_fds(&ctx));
+    assert(ignored == &initial_fds.handle);
+    assert(initial_fds.values.size() == 130 &&
+           initial_fds.values[64] == ignored_fd);
+    assert(array_exception == (fault != ArrayFault::Overflow));
+    const bool allocated =
+        fault == ArrayFault::ReadFirst || fault == ArrayFault::ReadLater ||
+        fault == ArrayFault::WriteFirst || fault == ArrayFault::WriteLater ||
+        fault == ArrayFault::Append;
+    assert(array_deletions == (allocated ? 1U : 0U));
+    assert(fcntl(ignored_fd, F_GETFD) >= 0 &&
+           fcntl(exempted_fd, F_GETFD) >= 0 && fcntl(dropped_fd, F_GETFD) >= 0);
+    // A failure occurs after the real fork. The guard must never return to
+    // the native specialization caller, and the parent must remain usable.
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+      reset_array_fault(fault);
+      ctx_sanitize_fds_or_exit(&ctx);
+      _exit(99);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 127);
+  }
+  reset_array_fault(ArrayFault::Pending);
+  ctx.pid = 123;
+  ctx_sanitize_fds_or_exit(&ctx);
+  assert(array_allocations == 0 && array_reads == 0 && array_writes == 0);
+  ctx.pid = 0;
+  reset_array_fault(ArrayFault::None);
+  ctx_sanitize_fds_or_exit(&ctx);
   g_ctx = nullptr;
   assert(ignored == &merged_fds.handle);
-  assert((merged_fds.values == std::vector<jint>{ignored_fd, exempted_fd}));
+  assert(merged_fds.values.size() == 131 &&
+         std::equal(initial_fds.values.begin(), initial_fds.values.end(),
+                    merged_fds.values.begin()) &&
+         merged_fds.values.back() == exempted_fd);
+  assert(array_reads == 3 && array_writes == 4 && array_allocations == 1 &&
+         array_deletions == 0);
   assert(fcntl(ignored_fd, F_GETFD) >= 0);
   char byte = 1;
   assert(read(exempted_fd, &byte, 1) == 1 && byte == 0);
@@ -186,6 +301,212 @@ void exercise_fork_fd_sweep() {
   assert(close(ignored_fd) == 0 && close(exempted_fd) == 0);
   std::vector<jint>().swap(initial_fds.values);
   std::vector<jint>().swap(merged_fds.values);
+}
+
+template <typename... Args> void unexpected_specialize(Args...) { _exit(99); }
+
+template <typename... Args>
+void invoke_usap_wrapper(ZygoteMethodIndex idx, Args... args) {
+  auto *wrapper = g_zygote_methods[idx].fnPtr;
+  g_zygote_methods[idx].fnPtr =
+      reinterpret_cast<void *>(unexpected_specialize<Args...>);
+  reinterpret_cast<void (*)(Args...)>(wrapper)(args...);
+}
+
+void exercise_usap_and_jni_exception_guards() {
+  for (ZygoteMethodIndex idx :
+       {kSpecializeLegacy, kSpecializeSysprop, kSpecializeCgroup}) {
+    for (bool null_env : {true, false}) {
+      const pid_t child = fork();
+      assert(child >= 0);
+      if (child == 0) {
+        JNINativeInterface jni{};
+        jni.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_TRUE; };
+        JNIEnv env_obj{&jni};
+        JNIEnv *env = null_env ? nullptr : &env_obj;
+        jint uid = 10000, gid = uid, flags = 0, mount = 0;
+        jintArray gids = nullptr;
+        jobjectArray limits = nullptr, data = nullptr;
+        jstring text = nullptr;
+        jboolean no = JNI_FALSE;
+        callback_stage = 0;
+        payload_fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+        assert(payload_fd >= 0);
+        if (idx == kSpecializeLegacy) {
+          invoke_usap_wrapper(idx, env, static_cast<jclass>(nullptr), uid, gid,
+                              gids, flags, limits, mount, text, text, no, text,
+                              text, no, data, data, no, no);
+        } else if (idx == kSpecializeSysprop) {
+          invoke_usap_wrapper(idx, env, static_cast<jclass>(nullptr), uid, gid,
+                              gids, flags, limits, mount, text, text, no, text,
+                              text, no, data, data, no, no, no);
+        } else {
+          invoke_usap_wrapper(idx, env, static_cast<jclass>(nullptr), uid, uid,
+                              gid, gids, flags, limits, mount, text, text, no,
+                              text, text, no, data, data, no, no, no);
+        }
+        _exit(98);
+      }
+      int status = 0;
+      assert(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+             WEXITSTATUS(status) == 127);
+    }
+  }
+
+  static bool pending = true;
+  static bool thrown = false;
+  static bool cleared = false;
+  static bool find_called = false;
+  static unsigned local_deleted = 0;
+  static unsigned global_deleted = 0;
+  static _jthrowable fake_exc_obj{};
+  static _jclass fake_cls_obj{};
+  static void *fake_art_entry = nullptr;
+  static void *const orig_entry = reinterpret_cast<void *>(0x1111);
+  static void *const repl_entry = reinterpret_cast<void *>(0x2222);
+
+  JNINativeInterface jni{};
+  jni.ExceptionCheck = [](JNIEnv *) -> jboolean {
+    return pending ? JNI_TRUE : JNI_FALSE;
+  };
+  jni.ExceptionOccurred = [](JNIEnv *) -> jthrowable {
+    return pending ? &fake_exc_obj : nullptr;
+  };
+  jni.ExceptionClear = [](JNIEnv *) {
+    pending = false;
+    cleared = true;
+  };
+  jni.Throw = [](JNIEnv *, jthrowable t) -> jint {
+    assert(t == &fake_exc_obj);
+    pending = true;
+    thrown = true;
+    return 0;
+  };
+  jni.DeleteLocalRef = [](JNIEnv *, jobject obj) {
+    assert(obj == &fake_exc_obj || obj == &fake_cls_obj);
+    ++local_deleted;
+  };
+  jni.DeleteGlobalRef = [](JNIEnv *, jobject obj) {
+    assert(obj == &fake_cls_obj);
+    ++global_deleted;
+  };
+  jni.FindClass = [](JNIEnv *, const char *) -> jclass {
+    find_called = true;
+    return &fake_cls_obj;
+  };
+  jni.RegisterNatives = [](JNIEnv *, jclass cls, const JNINativeMethod *m,
+                           jint n) -> jint {
+    assert(!pending && cls == &fake_cls_obj && n == 1);
+    fake_art_entry = m[0].fnPtr;
+    return JNI_OK;
+  };
+  JNIEnv env{&jni};
+
+  JNINativeMethod method{const_cast<char *>("m"), const_cast<char *>("()V"),
+                         reinterpret_cast<void *>(0x3333)};
+  hook_jni_methods(&env, "cls", &method, 0, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES,
+                   1);
+  assert(method.fnPtr != nullptr && !find_called && !cleared);
+  hook_jni_methods(&env, "cls", &method, 1, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES,
+                   1);
+  assert(method.fnPtr == nullptr && !find_called && !cleared);
+  method.fnPtr = reinterpret_cast<void *>(0x3333);
+  hook_jni_methods(nullptr, "cls", &method, 1, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES,
+                   1);
+  assert(method.fnPtr == nullptr);
+  method.fnPtr = reinterpret_cast<void *>(0x3333);
+  hook_jni_methods(&env, nullptr, &method, 1, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES,
+                   1);
+  assert(method.fnPtr == nullptr);
+  pending = false;
+  find_called = false;
+  JNINativeInterface fail_jni = jni;
+  fail_jni.FindClass = [](JNIEnv *, const char *) -> jclass {
+    find_called = true;
+    return nullptr;
+  };
+  JNIEnv fail_env{&fail_jni};
+  method.fnPtr = reinterpret_cast<void *>(0x3333);
+  hook_jni_methods(&fail_env, "cls", &method, 1,
+                   YUKIIHOOK_C_UNHOOK_RESTORE_BYTES, 1);
+  assert(find_called && method.fnPtr == nullptr);
+
+  static bool lookup_called = false;
+  JNINativeInterface null_field_jni = jni;
+  null_field_jni.GetStaticMethodID = [](JNIEnv *, jclass, const char *,
+                                        const char *) -> jmethodID {
+    lookup_called = true;
+    return nullptr;
+  };
+  null_field_jni.GetMethodID = [](JNIEnv *, jclass, const char *,
+                                  const char *) -> jmethodID {
+    lookup_called = true;
+    return nullptr;
+  };
+  JNIEnv null_field_env{&null_field_jni};
+  JNINativeMethod null_name_method{nullptr, const_cast<char *>("()V"),
+                                   reinterpret_cast<void *>(0x3333)};
+  JNINativeMethod null_sig_method{const_cast<char *>("m"), nullptr,
+                                  reinterpret_cast<void *>(0x3333)};
+  hook_jni_methods(&null_field_env, "cls", &null_name_method, 1,
+                   YUKIIHOOK_C_UNHOOK_RESTORE_BYTES, 1);
+  hook_jni_methods(&null_field_env, "cls", &null_sig_method, 1,
+                   YUKIIHOOK_C_UNHOOK_RESTORE_BYTES, 1);
+  assert(!lookup_called && null_name_method.fnPtr == nullptr &&
+         null_sig_method.fnPtr == nullptr);
+
+  const size_t saved_data_off = yuki::art::g_data_off;
+  yuki::art::g_data_off = 0;
+  fake_art_entry = repl_entry;
+  assert(g_jni_hooks.try_reserve_extra(1));
+  JniHookRecord rec{};
+  rec.owner = 9;
+  rec.method = &fake_art_entry;
+  rec.clazz = &fake_cls_obj;
+  rec.original = orig_entry;
+  rec.replacement = repl_entry;
+  assert(rec.name.try_assign("m") && rec.signature.try_assign("()V"));
+  g_jni_hooks.emplace_reserved(std::move(rec));
+  pending = true;
+  thrown = false;
+  cleared = false;
+  local_deleted = 0;
+  global_deleted = 0;
+  assert(restore_jni_hooks(&env, 9));
+  assert(cleared && thrown && pending && local_deleted == 1 &&
+         global_deleted == 1 && fake_art_entry == orig_entry &&
+         g_jni_hooks.empty());
+
+  static bool register_called = false;
+  JNINativeInterface unrec_jni = jni;
+  unrec_jni.ExceptionOccurred = [](JNIEnv *) -> jthrowable { return nullptr; };
+  unrec_jni.RegisterNatives = [](JNIEnv *, jclass, const JNINativeMethod *,
+                                 jint) -> jint {
+    register_called = true;
+    return JNI_OK;
+  };
+  JNIEnv unrec_env{&unrec_jni};
+  fake_art_entry = repl_entry;
+  assert(g_jni_hooks.try_reserve_extra(1));
+  JniHookRecord rec2{};
+  rec2.owner = 9;
+  rec2.method = &fake_art_entry;
+  rec2.clazz = &fake_cls_obj;
+  rec2.original = orig_entry;
+  rec2.replacement = repl_entry;
+  assert(rec2.name.try_assign("m") && rec2.signature.try_assign("()V"));
+  g_jni_hooks.emplace_reserved(std::move(rec2));
+  pending = true;
+  cleared = false;
+  register_called = false;
+  local_deleted = 0;
+  global_deleted = 0;
+  assert(!restore_jni_hooks(&unrec_env, 9));
+  assert(!cleared && !register_called && pending && local_deleted == 0 &&
+         global_deleted == 0 && fake_art_entry == repl_entry &&
+         g_jni_hooks.size() == 1);
+  yuki::art::g_data_off = saved_data_off;
+  g_jni_hooks.clear();
 }
 } // namespace
 
@@ -207,7 +528,10 @@ void fd_test_self_destruct(JNIEnv *, bool isolated) {
 }
 
 void fixture_exempt_fds() {
-  JNIEnv *env = nullptr;
+  JNINativeInterface ok_jni{};
+  ok_jni.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_FALSE; };
+  JNIEnv env_obj{&ok_jni};
+  JNIEnv *env = &env_obj;
   jclass clazz = nullptr;
   jint uid = 10000, gid = uid, flags = 0, mount = 0;
   jintArray gids = nullptr;
@@ -224,6 +548,8 @@ void fixture_exempt_fds() {
                       limits, mount, text, text, no, text, text, no, data, data,
                       no, no, no);
   exercise_fork_fd_sweep();
+  exercise_usap_and_jni_exception_guards();
   puts("PASS exemptFd: three specialize signatures, callback lifetime, module "
-       "fork dispatch, invalid requests and fork fd preservation/cleanup");
+       "fork dispatch, JNI failures, child isolation and fd "
+       "preservation/cleanup");
 }

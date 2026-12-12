@@ -677,40 +677,64 @@ int close_inherited_module_fds() {
 }
 
 /* Apply exemptFd and close non-native fds in the child. */
-void ctx_sanitize_fds(ZygiskContext *ctx) {
+bool ctx_sanitize_fds(ZygiskContext *ctx) {
   if (ctx->pid != 0)
-    return;
+    return true;
   JNIEnv *env = ctx->env;
+  if (env == nullptr || env->ExceptionCheck())
+    return false;
 
   if (ctx->fds_to_ignore != nullptr) {
     jintArray old = *ctx->fds_to_ignore;
     const jsize old_len = old != nullptr ? env->GetArrayLength(old) : 0;
+    if (old != nullptr && env->ExceptionCheck())
+      return false;
     if (old_len < 0 ||
         ctx->exempted_fds.size() > static_cast<size_t>(INT_MAX - old_len)) {
       ZLOGE("JNI descriptor array is too large");
-      return;
+      return false;
     }
-    jint *values = old_len ? env->GetIntArrayElements(old, nullptr) : nullptr;
-    if (old_len && !values)
-      return;
-    for (jsize i = 0; i < old_len; ++i)
-      mark_allowed(ctx, values[i]);
+    jintArray merged = nullptr;
     if (!ctx->exempted_fds.empty()) {
-      jintArray arr = env->NewIntArray(
+      merged = env->NewIntArray(
           static_cast<jsize>(old_len + ctx->exempted_fds.size()));
-      if (arr != nullptr) {
-        if (values)
-          env->SetIntArrayRegion(arr, 0, old_len, values);
-        env->SetIntArrayRegion(arr, old_len,
-                               static_cast<jsize>(ctx->exempted_fds.size()),
-                               ctx->exempted_fds.data());
-        for (int fd : ctx->exempted_fds)
-          mark_allowed(ctx, fd);
-        *ctx->fds_to_ignore = arr;
+      if (merged == nullptr || env->ExceptionCheck()) {
+        if (merged != nullptr)
+          env->DeleteLocalRef(merged);
+        return false;
       }
     }
-    if (values)
-      env->ReleaseIntArrayElements(old, values, JNI_ABORT);
+    const auto failed = [&]() {
+      if (merged != nullptr)
+        env->DeleteLocalRef(merged);
+      return false;
+    };
+    constexpr jsize kChunkSize = 64;
+    jint values[kChunkSize];
+    for (jsize offset = 0; offset < old_len;) {
+      const jsize count = std::min(kChunkSize, old_len - offset);
+      env->GetIntArrayRegion(old, offset, count, values);
+      if (env->ExceptionCheck())
+        return failed();
+      if (merged != nullptr) {
+        env->SetIntArrayRegion(merged, offset, count, values);
+        if (env->ExceptionCheck())
+          return failed();
+      }
+      for (jsize i = 0; i < count; ++i)
+        mark_allowed(ctx, values[i]);
+      offset += count;
+    }
+    if (merged != nullptr) {
+      env->SetIntArrayRegion(merged, old_len,
+                             static_cast<jsize>(ctx->exempted_fds.size()),
+                             ctx->exempted_fds.data());
+      if (env->ExceptionCheck())
+        return failed();
+      for (int fd : ctx->exempted_fds)
+        mark_allowed(ctx, fd);
+      *ctx->fds_to_ignore = merged;
+    }
   }
 
   if (DIR *d = opendir("/proc/self/fd")) {
@@ -724,6 +748,16 @@ void ctx_sanitize_fds(ZygiskContext *ctx) {
         close(fd);
     }
     closedir(d);
+  }
+  return true;
+}
+
+void ctx_sanitize_fds_or_exit(ZygiskContext *ctx) {
+  if (!ctx_sanitize_fds(ctx)) {
+    // The real fork already succeeded. Returning to Java here would make the
+    // child follow the parent's fork-failure path without specialization.
+    ZLOGE("failed to prepare child file descriptors");
+    _exit(127);
   }
 }
 
@@ -805,7 +839,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules) {
              zygisk_load_modules(env); // dlopen + onLoad here, in the child
              zygisk_run_app_pre(&args);
-             ctx_sanitize_fds(&ctx);
+             ctx_sanitize_fds_or_exit(&ctx);
            } else if (ctx.pid == 0) {
              if (can_unmap)
                zygisk_discard_preloaded_modules();
@@ -878,7 +912,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules) {
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
-             ctx_sanitize_fds(&ctx);
+             ctx_sanitize_fds_or_exit(&ctx);
            } else if (ctx.pid == 0) {
              if (can_unmap)
                zygisk_discard_preloaded_modules();
@@ -953,7 +987,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules) {
              zygisk_load_modules(env); // dlopen + onLoad here, in the child
              zygisk_run_app_pre(&args);
-             ctx_sanitize_fds(&ctx);
+             ctx_sanitize_fds_or_exit(&ctx);
            } else if (ctx.pid == 0) {
              if (can_unmap)
                zygisk_discard_preloaded_modules();
@@ -1027,7 +1061,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules) {
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
-             ctx_sanitize_fds(&ctx);
+             ctx_sanitize_fds_or_exit(&ctx);
            } else if (ctx.pid == 0) {
              if (can_unmap)
                zygisk_discard_preloaded_modules();
@@ -1097,6 +1131,10 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules) {
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
+             if (env == nullptr || env->ExceptionCheck()) {
+               ZLOGE("aborting child after USAP pre-specialize JNI failure");
+               _exit(127);
+             }
            } else if (can_unmap) {
              zygisk_discard_preloaded_modules();
            }
@@ -1152,6 +1190,10 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules) {
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
+             if (env == nullptr || env->ExceptionCheck()) {
+               ZLOGE("aborting child after USAP pre-specialize JNI failure");
+               _exit(127);
+             }
            } else if (can_unmap) {
              zygisk_discard_preloaded_modules();
            }
@@ -1209,6 +1251,10 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            if (run_modules) {
              zygisk_load_modules(env);
              zygisk_run_app_pre(&args);
+             if (env == nullptr || env->ExceptionCheck()) {
+               ZLOGE("aborting child after USAP pre-specialize JNI failure");
+               _exit(127);
+             }
            } else if (can_unmap) {
              zygisk_discard_preloaded_modules();
            }
@@ -1247,7 +1293,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
          zygisk_snapshot_process_flags(uid);
          zygisk_load_modules(env); // dlopen + onLoad here, in the child
          zygisk_run_server_pre(&args);
-         ctx_sanitize_fds(&ctx);
+         ctx_sanitize_fds_or_exit(&ctx);
        }
        auto orig =
            reinterpret_cast<jint (*)(JNIEnv *, jclass, jint, jint, jintArray,
@@ -1326,20 +1372,26 @@ bool reflected_is_native(JNIEnv *env, jobject method) {
 void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods,
                       int count, uint32_t mode, int owner,
                       size_t first_entry = 0) {
+  if (count <= 0 || methods == nullptr)
+    return;
   yukizygisk::plt_lifecycle::Operation operation;
-  if (!operation) {
+  if (!operation || env == nullptr || clz == nullptr || env->ExceptionCheck()) {
     for (int i = 0; i < count; ++i)
       methods[i].fnPtr = nullptr;
     return;
   }
   jclass clazz = env->FindClass(clz);
-  if (clazz == nullptr) {
+  if (clazz == nullptr || env->ExceptionCheck()) {
     env->ExceptionClear();
+    if (clazz != nullptr)
+      env->DeleteLocalRef(clazz);
     ZLOGE("FindClass(%s) failed", clz);
+    for (int i = 0; i < count; ++i)
+      methods[i].fnPtr = nullptr;
     return;
   }
 
-  if (count > 0 && !g_jni_hooks.try_reserve_extra(static_cast<size_t>(count))) {
+  if (!g_jni_hooks.try_reserve_extra(static_cast<size_t>(count))) {
     env->DeleteLocalRef(clazz);
     for (int i = 0; i < count; ++i)
       methods[i].fnPtr = nullptr;
@@ -1351,6 +1403,10 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods,
     JNINativeMethod &m = methods[i];
     if (m.fnPtr == nullptr)
       continue;
+    if (m.name == nullptr || m.signature == nullptr) {
+      m.fnPtr = nullptr;
+      continue;
+    }
     bool is_static = true;
     jmethodID mid = env->GetStaticMethodID(clazz, m.name, m.signature);
     if (mid == nullptr) {
@@ -1371,10 +1427,12 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods,
       continue;
     }
     void *art = yuki::art::art_method_of(env, reflected);
+    const bool art_exc = env->ExceptionCheck() != JNI_FALSE;
     if (reflected != nullptr)
       env->DeleteLocalRef(reflected);
-    void *orig = art ? yuki::art::native_entry(art) : nullptr;
-    if (orig == nullptr) {
+    void *orig =
+        (!art_exc && art != nullptr) ? yuki::art::native_entry(art) : nullptr;
+    if (art_exc || orig == nullptr) {
       env->ExceptionClear();
       ZLOGE("no original entry for %s", m.name);
       m.fnPtr = nullptr;
@@ -1424,7 +1482,9 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods,
       continue;
     }
     record.clazz = reinterpret_cast<jclass>(env->NewGlobalRef(clazz));
-    if (record.clazz == nullptr) {
+    if (record.clazz == nullptr || env->ExceptionCheck() != JNI_FALSE) {
+      if (record.clazz != nullptr)
+        env->DeleteGlobalRef(record.clazz);
       env->ExceptionClear();
       m.fnPtr = nullptr;
       continue;
@@ -1453,6 +1513,9 @@ bool restore_jni_hooks(JNIEnv *env, int owner) {
       yukizygisk::plt_lifecycle::Access::Recover);
   if (!operation)
     return false;
+  jthrowable pending_exception = nullptr;
+  bool exception_stashed = false;
+  bool exception_unrecoverable = false;
   bool restored = true;
   for (size_t i = g_jni_hooks.size(); i > 0; --i) {
     auto &record = g_jni_hooks[i - 1];
@@ -1477,15 +1540,29 @@ bool restore_jni_hooks(JNIEnv *env, int owner) {
       ok = env != nullptr &&
            (current == record.replacement || current == record.original);
       if (ok && current != record.original) {
-        JNINativeMethod method{const_cast<char *>(record.name.c_str()),
-                               const_cast<char *>(record.signature.c_str()),
-                               record.original};
-        ok = env->RegisterNatives(record.clazz, &method, 1) == JNI_OK;
-        if (env->ExceptionCheck()) {
-          env->ExceptionClear();
-          ok = false;
+        if (!exception_stashed && !exception_unrecoverable &&
+            env->ExceptionCheck() != JNI_FALSE) {
+          pending_exception = env->ExceptionOccurred();
+          if (pending_exception != nullptr) {
+            env->ExceptionClear();
+            exception_stashed = true;
+          } else {
+            exception_unrecoverable = true;
+          }
         }
-        ok = ok && yuki::art::native_entry(record.method) == record.original;
+        if (exception_unrecoverable) {
+          ok = false;
+        } else {
+          JNINativeMethod method{const_cast<char *>(record.name.c_str()),
+                                 const_cast<char *>(record.signature.c_str()),
+                                 record.original};
+          ok = env->RegisterNatives(record.clazz, &method, 1) == JNI_OK;
+          if (env->ExceptionCheck() != JNI_FALSE) {
+            env->ExceptionClear();
+            ok = false;
+          }
+          ok = ok && yuki::art::native_entry(record.method) == record.original;
+        }
       }
       if (ok) {
         env->DeleteGlobalRef(record.clazz);
@@ -1497,6 +1574,12 @@ bool restore_jni_hooks(JNIEnv *env, int owner) {
       continue;
     }
     g_jni_hooks.erase(g_jni_hooks.begin() + static_cast<ptrdiff_t>(i - 1));
+  }
+  if (pending_exception != nullptr) {
+    if (env->ExceptionCheck())
+      env->ExceptionClear();
+    (void)env->Throw(pending_exception);
+    env->DeleteLocalRef(pending_exception);
   }
   return restored;
 }
