@@ -64,15 +64,13 @@ class SuperUserViewModel : ViewModel() {
         const val SHELL_UID = 2000
         const val WEBVIEW_ZYGOTE_UID = 1053
         const val WEBVIEW_ZYGOTE_PROFILE_KEY = "webview_zygote"
-        private val appsLock = Any()
         var apps by mutableStateOf<List<AppInfo>>(emptyList())
         private val _isAppListLoaded = MutableStateFlow(false)
         val isAppListLoaded = _isAppListLoaded.asStateFlow()
 
         @JvmStatic
         fun getAppIconDrawable(context: Context, packageName: String): Drawable? {
-            val appList = cachedPackageApps ?: synchronized(appsLock) { apps }
-            return appList.find { it.packageName == packageName }
+            return getAppsForWebUI().find { it.packageName == packageName }
                 ?.packageInfo?.applicationInfo?.loadIcon(context.packageManager)
         }
 
@@ -144,7 +142,7 @@ class SuperUserViewModel : ViewModel() {
         private suspend fun queryPackageApps(
             forceRefresh: Boolean,
             onProgress: (Float) -> Unit = {},
-        ): List<AppInfo>? {
+        ): AppList? {
             if (!withContext(Dispatchers.IO) { KsuCli.SHELL.isRoot }) {
                 Log.w(TAG, "Root access is required to load the app list")
                 return null
@@ -169,7 +167,7 @@ class SuperUserViewModel : ViewModel() {
                     if (page.isEmpty()) break
 
                     result += page.mapNotNull { packageInfo ->
-                        packageInfo.applicationInfo?.takeIf { it.uid != WEBVIEW_ZYGOTE_UID }?.let { appInfo ->
+                        packageInfo.applicationInfo?.let { appInfo ->
                             AppInfo(
                                 label = appInfo.loadLabel(pm).toString(),
                                 packageInfo = packageInfo,
@@ -181,7 +179,7 @@ class SuperUserViewModel : ViewModel() {
                     onProgress(start.toFloat() / total)
                 }
 
-                result.toList()
+                AppList(result)
             }
         }
 
@@ -192,7 +190,7 @@ class SuperUserViewModel : ViewModel() {
 
         suspend fun loadAppsForWebUI(): List<AppInfo> = cachedPackageApps
             ?: fetchAppListMutex.withLock {
-                cachedPackageApps ?: queryPackageApps(forceRefresh = false)
+                cachedPackageApps ?: queryPackageApps(forceRefresh = false)?.webUIApps
                     ?.also { cachedPackageApps = it }.orEmpty()
             }
 
@@ -239,6 +237,14 @@ class SuperUserViewModel : ViewModel() {
                 pending.resume(binder)
             }
         }
+    }
+
+    internal class AppList(installed: List<AppInfo>) {
+        val webUIApps = installed.filter {
+            val app = it.packageInfo.applicationInfo ?: return@filter false
+            (app.flags and ApplicationInfo.FLAG_HAS_CODE) != 0 || !app.isResourceOverlay
+        }
+        val suApps = installed.filter { it.uid != WEBVIEW_ZYGOTE_UID }
     }
 
     @Immutable
@@ -649,10 +655,10 @@ class SuperUserViewModel : ViewModel() {
 
     private suspend fun fetchAppListFromService(forceRefresh: Boolean) {
         val packages = queryPackageApps(forceRefresh) { loadingProgress = it } ?: return
-        cachedPackageApps = packages
+        cachedPackageApps = packages.webUIApps
         withContext(Dispatchers.IO) {
             val pm = ksuApp.packageManager
-            val result = packages.toMutableList()
+            val result = packages.suApps.toMutableList()
 
             val systemInfo = ApplicationInfo(pm.getApplicationInfo("android", 0)).apply {
                 uid = WEBVIEW_ZYGOTE_UID
@@ -667,9 +673,7 @@ class SuperUserViewModel : ViewModel() {
                 special = true,
             )
 
-            synchronized(appsLock) {
-                _isAppListLoaded.value = true
-            }
+            _isAppListLoaded.value = true
 
             appListMutex.withLock {
                 val filteredApps = result.filter { it.packageName != ksuApp.packageName }

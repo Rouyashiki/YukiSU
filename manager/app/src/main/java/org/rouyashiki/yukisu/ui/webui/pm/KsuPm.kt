@@ -16,28 +16,23 @@ class KsuPm(private val appProvider: () -> List<AppInfo> = ::webUIApps) {
     @JavascriptInterface
     fun version(): Int = KSU_PM_VERSION
 
-    @JavascriptInterface
-    fun listPackages(type: String): String {
-        val packageNames = appProvider()
+    internal fun packageNames(type: String): List<String> {
+        val filter = type.lowercase()
+        return appProvider()
             .filter { appInfo ->
                 if (appInfo.special) return@filter false
                 val flags = appInfo.packageInfo.applicationInfo?.flags ?: 0
-                when (type.lowercase()) {
+                when (filter) {
                     "system" -> (flags and ApplicationInfo.FLAG_SYSTEM) != 0
                     "user" -> (flags and ApplicationInfo.FLAG_SYSTEM) == 0
                     else -> true
                 }
             }
             .map { it.packageName }
-            .distinct()
-            .sorted()
-
-        val jsonArray = JSONArray()
-        for (pkgName in packageNames) {
-            jsonArray.put(pkgName)
-        }
-        return jsonArray.toString()
     }
+
+    @JavascriptInterface
+    fun listPackages(type: String): String = JSONArray(packageNames(type).distinct().sorted()).toString()
 
     @JavascriptInterface
     fun getPackagesInfo(packageNamesJson: String): String {
@@ -57,13 +52,13 @@ class KsuPm(private val appProvider: () -> List<AppInfo> = ::webUIApps) {
                 continue
             }
             for (appInfo in matches.sortedBy { it.uid }) {
-                jsonArray.put(buildInfo(appInfo))
+                jsonArray.put(buildInfo(appInfo).put("userId", appInfo.uid / 100000))
             }
         }
         return jsonArray.toString()
     }
 
-    private fun buildInfo(appInfo: AppInfo): JSONObject {
+    internal fun buildInfo(appInfo: AppInfo): JSONObject {
         val pkg = appInfo.packageInfo
         val app = pkg.applicationInfo
         return JSONObject().apply {
@@ -72,8 +67,7 @@ class KsuPm(private val appProvider: () -> List<AppInfo> = ::webUIApps) {
             put("versionCode", PackageInfoCompat.getLongVersionCode(pkg))
             put("appLabel", appInfo.label)
             put("isSystem", app?.let { (it.flags and ApplicationInfo.FLAG_SYSTEM) != 0 } ?: JSONObject.NULL)
-            put("uid", app?.uid ?: JSONObject.NULL)
-            put("userId", app?.let { it.uid / 100000 } ?: JSONObject.NULL)
+            put("uid", appInfo.uid)
         }
     }
 }

@@ -94,13 +94,16 @@ class WebUIPackageLoadingTest {
             val packageNames = if (expected.isEmpty()) "[]" else "[\"test.package\"]"
             assertEquals(packageNames, bridge.pm().listPackages("all"))
             assertEquals(packageNames, bridge.listPackages("all"))
-            for (result in listOf(
-                bridge.pm().getPackagesInfo("[\"test.package\"]"),
-                bridge.getPackagesInfo("[\"test.package\"]"),
+            for ((result, includesUserId) in listOf(
+                bridge.pm().getPackagesInfo("[\"test.package\"]") to true,
+                bridge.getPackagesInfo("[\"test.package\"]") to false,
             )) {
                 val info = JSONArray(result).getJSONObject(0)
                 assertEquals(expected.isEmpty(), info.has("error"))
-                if (expected.isNotEmpty()) assertEquals(10001, info.getInt("uid"))
+                if (expected.isNotEmpty()) {
+                    assertEquals(10001, info.getInt("uid"))
+                    assertEquals(includesUserId, info.has("userId"))
+                }
             }
         }
         try {
