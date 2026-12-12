@@ -48,6 +48,8 @@
 
 [模块 preinit](guide/module-preinit.md)
 
+[软重启与模块清理脚本](guide/soft-reboot.md)
+
 ## 集成
 
 参见 [`guide/how-to-integrate.md`](guide/how-to-integrate.md)

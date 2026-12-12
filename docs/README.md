@@ -48,6 +48,8 @@ Module hot installation: [guide](guide/module-hot-install.md)
 
 [Module preinit](guide/module-preinit.md)
 
+[Soft reboot and module cleanup scripts](guide/soft-reboot.md)
+
 ## Integration
 
 See [`guide/how-to-integrate.md`](guide/how-to-integrate.md)
