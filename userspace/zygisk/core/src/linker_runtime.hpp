@@ -6,9 +6,11 @@
 #include <yukilinker.h>
 #endif
 
+#include "checked_storage.hpp"
+#include "plt_results.hpp"
+#include <yukiplt/detail/checked_shared.hpp>
+
 #include <memory>
-#include <string>
-#include <vector>
 
 namespace yukizygisk::linker {
 
@@ -84,14 +86,16 @@ struct PrivateImage {
   uint64_t device = 0;
   uint64_t inode = 0;
   yukiplt::NamedImage named;
-  std::vector<ElfW(Phdr)> headers;
+  CheckedVector<ElfW(Phdr)> headers;
   LeaseState *lease = nullptr;
   ~PrivateImage();
 };
-std::shared_ptr<PrivateImage> private_image(const void *address);
-std::shared_ptr<PrivateImage> private_image(dev_t device, ino_t inode,
-                                            bool *ambiguous = nullptr);
-std::vector<std::shared_ptr<PrivateImage>> private_images();
+using PrivateImagePtr = yukiplt::detail::CheckedShared<PrivateImage>;
+using PrivateImages = CheckedVector<PrivateImagePtr>;
+yukiplt::Result<PrivateImagePtr> private_image(const void *address);
+yukiplt::Result<PrivateImagePtr> private_image(dev_t device, ino_t inode,
+                                               bool *ambiguous = nullptr);
+yukiplt::Result<PrivateImages> private_images();
 yukiplt::HookResult hook_batch(yukiplt::MapsCache &cache,
                                const yukiplt::NamedImage &image,
                                const yukiplt::HookRequest *requests,

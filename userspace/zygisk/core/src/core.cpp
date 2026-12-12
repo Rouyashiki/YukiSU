@@ -3,6 +3,7 @@
 #include "userspace/zygisk/endpoint.hpp"
 #include <yukiconnector.hpp>
 
+#include "batch_storage.hpp"
 #include "connector_runtime.hpp"
 #include "core_bindings.hpp"
 #include "exit_cleanup.hpp"
@@ -39,13 +40,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <optional>
+#include <string_view>
 #include <utility>
-#include <vector>
 
 using zygisk::Option;
 using zygisk::internal::api_table;
@@ -69,17 +72,17 @@ struct CoreApiTable {
 
 struct ModulePltRequest {
   yukiplt::NamedImage image;
-  std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
-  std::string symbol;
+  yukizygisk::linker::PrivateImagePtr pin;
+  yukizygisk::CheckedString symbol;
   void *replacement = nullptr;
   void **original = nullptr;
 };
 struct ModulePltGroup {
   yukiplt::NamedImage image;
-  std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
-  std::vector<ModulePltRequest> requests;
-  std::vector<yukiplt::HookRequest> native;
-  std::vector<yukiplt::SlotReport> slots;
+  yukizygisk::linker::PrivateImagePtr pin;
+  yukizygisk::CheckedVector<ModulePltRequest> requests;
+  yukizygisk::CheckedVector<yukiplt::HookRequest> native;
+  yukizygisk::CheckedVector<yukiplt::SlotReport> slots;
   yukiplt::HookHandle handle;
   yukiplt::OperationDiagnostic install;
   yukiplt::OperationDiagnostic restore;
@@ -92,8 +95,8 @@ struct Module {
   int id = -1; // zygiskd module index
   long version = 0;
   yukizygisk::linker::Library library;
-  std::vector<ModulePltRequest> plt_pending;
-  std::vector<std::unique_ptr<ModulePltGroup>> plt_groups;
+  yukizygisk::CheckedVector<ModulePltRequest> plt_pending;
+  yukizygisk::CheckedVector<std::unique_ptr<ModulePltGroup>> plt_groups;
   bool plt_registration_failed = false;
   uint32_t option = 0; // zygisk::Option bits set via setOption
   CoreApiTable api{};  // per-module, filled by RegisterModuleImpl
@@ -102,7 +105,7 @@ struct Module {
 // Reserved to the zygiskd module count before the first emplace_back, so
 // g_cur/g_loading stay valid for the whole load and the per-specialize walks
 // below get contiguous storage. Never push past that reserve.
-std::vector<Module> g_modules;
+yukizygisk::CheckedVector<Module> g_modules;
 std::atomic<pid_t> g_plt_callback_tid{0};
 Module *g_cur = nullptr;     // module currently in onLoad/pre/post
 Module *g_loading = nullptr; // module currently being registered
@@ -133,7 +136,7 @@ bool same_module_image(const yukiplt::NamedImage &left,
          left.path == right.path;
 }
 
-bool is_android_runtime_path(const std::string &path) noexcept {
+bool is_android_runtime_path(std::string_view path) noexcept {
   constexpr char kRuntimeSuffix[] = "/libandroid_runtime.so";
   constexpr size_t kSuffixLen = sizeof(kRuntimeSuffix) - 1;
   return path.size() >= kSuffixLen &&
@@ -148,11 +151,9 @@ Module *plt_module() {
 }
 
 yukiplt::Result<yukiplt::NamedImage> module_plt_image(
-    dev_t dev, ino_t inode,
-    std::shared_ptr<yukizygisk::linker::PrivateImage> &pin,
-    const std::vector<yukizygisk::MapInfo> *snapshot = nullptr,
-    const std::vector<std::shared_ptr<yukizygisk::linker::PrivateImage>>
-        *private_snapshot = nullptr) {
+    dev_t dev, ino_t inode, yukizygisk::linker::PrivateImagePtr &pin,
+    const yukizygisk::MapList *snapshot = nullptr,
+    const yukizygisk::linker::PrivateImages *private_snapshot = nullptr) {
   bool ambiguous = false;
   if (private_snapshot) {
     for (const auto &image : *private_snapshot) {
@@ -166,13 +167,16 @@ yukiplt::Result<yukiplt::NamedImage> module_plt_image(
       pin = image;
     }
   } else {
-    pin = yukizygisk::linker::private_image(dev, inode, &ambiguous);
+    auto result = yukizygisk::linker::private_image(dev, inode, &ambiguous);
+    if (!result)
+      return result.error();
+    pin = std::move(result.value());
   }
   if (ambiguous)
     return yukiplt::Error::Make(yukiplt::ErrorCode::kAmbiguousImage);
   if (pin)
-    return pin->named;
-  std::vector<yukizygisk::MapInfo> captured;
+    return yukizygisk::copy_plt_image(pin->named);
+  yukizygisk::MapList captured;
   if (snapshot == nullptr) {
     int map_error = 0;
     captured = yukizygisk::MapInfo::Scan(&map_error);
@@ -181,7 +185,7 @@ yukiplt::Result<yukiplt::NamedImage> module_plt_image(
                                  map_error);
     snapshot = &captured;
   }
-  std::unique_ptr<yukiplt::NamedImage> found;
+  std::optional<yukiplt::NamedImage> found;
   for (const auto &map : *snapshot) {
     if (map.dev != dev || map.inode != inode)
       continue;
@@ -195,7 +199,7 @@ yukiplt::Result<yukiplt::NamedImage> module_plt_image(
     if (found && !same_module_image(*found, image.value()))
       return yukiplt::Error::Make(yukiplt::ErrorCode::kAmbiguousImage);
     if (!found)
-      found = std::make_unique<yukiplt::NamedImage>(std::move(image.value()));
+      found.emplace(std::move(image.value()));
   }
   if (!found)
     return yukiplt::Error::Make(yukiplt::ErrorCode::kImageNotFound);
@@ -215,18 +219,18 @@ void api_plt_hook_register(dev_t dev, ino_t inode, const char *symbol,
     module->plt_registration_failed = true;
     return;
   }
-  try {
-    std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
-    auto image = module_plt_image(dev, inode, pin);
-    if (!image) {
-      module->plt_registration_failed = true;
-      LOGE("module %d PLT image: %s errno=%d", module->id,
-           yukiplt::error_name(image.error().code), image.error().sys_errno);
-      return;
-    }
-    module->plt_pending.push_back(
-        {std::move(image.value()), std::move(pin), symbol, new_func, old_func});
-  } catch (...) {
+  yukizygisk::linker::PrivateImagePtr pin;
+  auto image = module_plt_image(dev, inode, pin);
+  if (!image) {
+    module->plt_registration_failed = true;
+    LOGE("module %d PLT image: %s errno=%d", module->id,
+         yukiplt::error_name(image.error().code), image.error().sys_errno);
+    return;
+  }
+  yukizygisk::CheckedString name;
+  if (!name.try_assign(symbol) || !module->plt_pending.try_push_back(
+                                      {std::move(image.value()), std::move(pin),
+                                       std::move(name), new_func, old_func})) {
     module->plt_registration_failed = true;
     LOGE("module %d PLT registration failed", module->id);
   }
@@ -253,81 +257,96 @@ void api_plt_hook_register_byname(const char *path_regex, const char *symbol,
     regfree(&expression);
     return;
   }
-  try {
-    const auto private_images = yukizygisk::linker::private_images();
-    auto resolve_maps = [&]() noexcept {
-      try {
-        struct Resolved {
-          dev_t dev;
-          ino_t inode;
-          yukiplt::NamedImage image;
-          std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
-        };
-        std::vector<Resolved> resolved;
-        int error = 0;
-        const auto maps = yukizygisk::MapInfo::Scan(&error);
-        if (error != 0)
-          module->plt_registration_failed = true;
-        for (const auto &map : maps) {
-          if (map.offset != 0 || !(map.perms & PROT_READ) || map.inode == 0 ||
-              regexec(&expression, map.path.c_str(), 0, nullptr, 0) != 0)
-            continue;
-          auto found = std::find_if(
-              resolved.begin(), resolved.end(), [&](const auto &entry) {
-                return entry.dev == map.dev && entry.inode == map.inode;
-              });
-          if (found == resolved.end()) {
-            std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
-            auto image = module_plt_image(map.dev, map.inode, pin, &maps,
-                                          &private_images);
-            if (!image) {
-              module->plt_registration_failed = true;
-              LOGE("module %d PLT image: %s errno=%d", module->id,
-                   yukiplt::error_name(image.error().code),
-                   image.error().sys_errno);
-              continue;
-            }
-            resolved.push_back(
-                {map.dev, map.inode, std::move(image.value()), std::move(pin)});
-            found = resolved.end() - 1;
-            module->plt_pending.push_back(
-                {found->image, found->pin, symbol, new_func, old_func});
-          }
-        }
-      } catch (...) {
-        module->plt_registration_failed = true;
-      }
-    };
-    struct Context {
-      decltype(resolve_maps) *resolve = nullptr;
-      bool visited = false;
-    } context{&resolve_maps};
-    // Keep maps sampling and address resolution in one system-loader window.
-    core_system_iterate_phdr(
-        [](dl_phdr_info *, size_t, void *data) {
-          auto &state = *static_cast<Context *>(data);
-          state.visited = true;
-          (*state.resolve)();
-          return 1;
-        },
-        &context);
-    if (!context.visited)
-      module->plt_registration_failed = true;
-    for (const auto &pin : private_images) {
-      const bool already_selected =
-          std::any_of(module->plt_pending.begin() + first_request,
-                      module->plt_pending.end(), [&](const auto &request) {
-                        return same_module_image(request.image, pin->named);
-                      });
-      if (!already_selected &&
-          regexec(&expression, pin->named.path.c_str(), 0, nullptr, 0) == 0)
-        module->plt_pending.push_back(
-            {pin->named, pin, symbol, new_func, old_func});
-    }
-  } catch (...) {
+  yukizygisk::CheckedString name;
+  if (!name.try_assign(symbol)) {
     module->plt_registration_failed = true;
+    regfree(&expression);
+    return;
+  }
+  const auto snapshot = yukizygisk::linker::private_images();
+  if (!snapshot) {
+    module->plt_registration_failed = true;
+    regfree(&expression);
+    return;
+  }
+  const auto &private_images = snapshot.value();
+  auto resolve_maps = [&]() noexcept {
+    struct Resolved {
+      dev_t dev;
+      ino_t inode;
+    };
+    yukizygisk::CheckedVector<Resolved> resolved;
+    int error = 0;
+    const auto maps = yukizygisk::MapInfo::Scan(&error);
+    if (error != 0)
+      module->plt_registration_failed = true;
+    for (const auto &map : maps) {
+      if (map.offset != 0 || !(map.perms & PROT_READ) || map.inode == 0 ||
+          regexec(&expression, map.path.c_str(), 0, nullptr, 0) != 0)
+        continue;
+      const auto *found = std::find_if(
+          resolved.begin(), resolved.end(), [&](const auto &entry) {
+            return entry.dev == map.dev && entry.inode == map.inode;
+          });
+      if (found == resolved.end()) {
+        yukizygisk::linker::PrivateImagePtr pin;
+        auto image =
+            module_plt_image(map.dev, map.inode, pin, &maps, &private_images);
+        if (!image) {
+          module->plt_registration_failed = true;
+          LOGE("module %d PLT image: %s errno=%d", module->id,
+               yukiplt::error_name(image.error().code),
+               image.error().sys_errno);
+          continue;
+        }
+        if (!resolved.try_push_back({map.dev, map.inode}) ||
+            !module->plt_pending.try_push_back({std::move(image.value()),
+                                                std::move(pin), name, new_func,
+                                                old_func})) {
+          module->plt_registration_failed = true;
+          return;
+        }
+      }
+    }
+  };
+  struct Context {
+    decltype(resolve_maps) *resolve = nullptr;
+    bool visited = false;
+  } context{&resolve_maps};
+  // Keep maps sampling and address resolution in one system-loader window.
+  core_system_iterate_phdr(
+      [](dl_phdr_info *, size_t, void *data) {
+        auto &state = *static_cast<Context *>(data);
+        state.visited = true;
+        (*state.resolve)();
+        return 1;
+      },
+      &context);
+  if (!context.visited)
+    module->plt_registration_failed = true;
+  for (const auto &pin : private_images) {
+    const bool already_selected =
+        first_request != module->plt_pending.size() &&
+        std::any_of(module->plt_pending.begin() + first_request,
+                    module->plt_pending.end(), [&](const auto &request) {
+                      return same_module_image(request.image, pin->named);
+                    });
+    if (!already_selected &&
+        regexec(&expression, pin->named.path.c_str(), 0, nullptr, 0) == 0) {
+      auto image = yukizygisk::copy_plt_image(pin->named);
+      if (!image ||
+          !module->plt_pending.try_push_back(
+              {std::move(image.value()), pin, name, new_func, old_func})) {
+        module->plt_registration_failed = true;
+        break;
+      }
+    }
   }
   regfree(&expression);
+  if (module->plt_registration_failed) {
+    while (module->plt_pending.size() > first_request)
+      module->plt_pending.pop_back();
+  }
 }
 
 void api_plt_hook_exclude(const char *, const char *) {}
@@ -347,88 +366,91 @@ bool api_plt_hook_commit() noexcept {
   auto pending = std::move(module->plt_pending);
   if (pending.empty())
     return true;
-  try {
-    for (size_t i = 0; i < pending.size(); ++i) {
-      const auto &request = pending[i];
-      if (!zygisk_original_output_allowed(request.original))
-        return false;
-      for (size_t j = 0; j < i; ++j)
-        if ((request.original != nullptr &&
-             request.original == pending[j].original) ||
-            (same_module_image(request.image, pending[j].image) &&
-             request.symbol == pending[j].symbol))
-          return false;
-      if (request.original != nullptr)
-        for (const auto &owner : g_modules)
-          for (const auto &group : owner.plt_groups)
-            if (group->published)
-              for (const auto &previous : group->requests)
-                if (request.original == previous.original)
-                  return false;
-    }
-    std::vector<std::unique_ptr<ModulePltGroup>> groups;
-    for (auto &request : pending) {
-      ModulePltGroup *group = nullptr;
-      for (auto &candidate : groups)
-        if (same_module_image(candidate->image, request.image)) {
-          group = candidate.get();
-          break;
-        }
-      if (group == nullptr) {
-        auto prepared = std::make_unique<ModulePltGroup>();
-        prepared->image = request.image;
-        prepared->pin = request.pin;
-        group = prepared.get();
-        groups.push_back(std::move(prepared));
-      }
-      group->requests.push_back(std::move(request));
-      if (group->requests.size() > 64)
-        return false;
-    }
-    for (auto &group : groups) {
-      group->native.reserve(group->requests.size());
-      group->slots.resize(group->requests.size());
-      for (const auto &request : group->requests)
-        group->native.push_back(
-            {request.symbol.c_str(), request.replacement, request.original});
-    }
-    const auto captured = yukizygisk::plt_lifecycle::capture_maps();
-    if (!captured.ok()) {
-      LOGE("module %d PLT maps: %s errno=%d", module->id,
-           yukiplt::error_name(captured.code), captured.sys_errno);
+  for (size_t i = 0; i < pending.size(); ++i) {
+    const auto &request = pending[i];
+    if (!zygisk_original_output_allowed(request.original))
       return false;
-    }
-    module->plt_groups.reserve(module->plt_groups.size() + groups.size());
-    const size_t first = module->plt_groups.size();
-    for (auto &group : groups)
-      module->plt_groups.push_back(std::move(group));
-    bool success = true;
-    for (size_t i = first; i < module->plt_groups.size(); ++i) {
-      auto &group = *module->plt_groups[i];
-      if (is_android_runtime_path(group.image.path))
-        yz_mark_runtime_header_touched();
-      auto result = yukizygisk::linker::hook_batch(
-          yukizygisk::plt_lifecycle::maps_cache(), group.image,
-          group.native.data(), group.native.size(), group.slots.data(),
-          &group.install);
-      group.handle = std::move(result.handle);
-      group.published = group.install.stage >= yukiplt::OperationStage::kCommit;
-      yukizygisk::plt_lifecycle::set_recovery(
-          group.recovery, !result.ok() && group.handle.valid());
-      success &= result.ok();
-      LOGI("module %d PLT: path=%s result=%s cause=%s errno=%d recovery=%d",
-           module->id, group.image.path.c_str(),
-           yukiplt::error_name(result.error.code),
-           yukiplt::error_cause_name(group.install.cause),
-           result.error.sys_errno, group.recovery);
-      if (group.recovery)
+    for (size_t j = 0; j < i; ++j)
+      if ((request.original != nullptr &&
+           request.original == pending[j].original) ||
+          (same_module_image(request.image, pending[j].image) &&
+           request.symbol == pending[j].symbol))
+        return false;
+    if (request.original != nullptr)
+      for (const auto &owner : g_modules)
+        for (const auto &group : owner.plt_groups)
+          if (group->published)
+            for (const auto &previous : group->requests)
+              if (request.original == previous.original)
+                return false;
+  }
+  yukizygisk::CheckedVector<std::unique_ptr<ModulePltGroup>> groups;
+  for (auto &request : pending) {
+    ModulePltGroup *group = nullptr;
+    for (auto &candidate : groups)
+      if (same_module_image(candidate->image, request.image)) {
+        group = candidate.get();
         break;
+      }
+    if (group == nullptr) {
+      auto prepared = yukizygisk::try_make_unique<ModulePltGroup>();
+      if (!prepared)
+        return false;
+      auto image = yukizygisk::copy_plt_image(request.image);
+      if (!image)
+        return false;
+      prepared->image = std::move(image.value());
+      prepared->pin = request.pin;
+      group = prepared.get();
+      if (!groups.try_push_back(std::move(prepared)))
+        return false;
     }
-    return success;
-  } catch (...) {
-    LOGE("module %d PLT preparation failed", module->id);
+    if (group->requests.size() >= 64 ||
+        !group->requests.try_push_back(std::move(request)))
+      return false;
+  }
+  for (auto &group : groups) {
+    if (!group->native.try_reserve(group->requests.size()) ||
+        !group->slots.try_resize(group->requests.size()))
+      return false;
+    for (const auto &request : group->requests)
+      group->native.emplace_reserved(yukiplt::HookRequest{
+          request.symbol.c_str(), request.replacement, request.original});
+  }
+  if (!module->plt_groups.try_reserve_extra(groups.size()))
+    return false;
+  const auto captured = yukizygisk::plt_lifecycle::capture_maps();
+  if (!captured.ok()) {
+    LOGE("module %d PLT maps: %s errno=%d", module->id,
+         yukiplt::error_name(captured.code), captured.sys_errno);
     return false;
   }
+  const size_t first = module->plt_groups.size();
+  for (auto &group : groups)
+    module->plt_groups.emplace_reserved(std::move(group));
+  bool success = true;
+  for (size_t i = first; i < module->plt_groups.size(); ++i) {
+    auto &group = *module->plt_groups[i];
+    if (is_android_runtime_path(group.image.path))
+      yz_mark_runtime_header_touched();
+    auto result = yukizygisk::linker::hook_batch(
+        yukizygisk::plt_lifecycle::maps_cache(), group.image,
+        group.native.data(), group.native.size(), group.slots.data(),
+        &group.install);
+    group.handle = std::move(result.handle);
+    group.published = group.install.stage >= yukiplt::OperationStage::kCommit;
+    yukizygisk::plt_lifecycle::set_recovery(
+        group.recovery, !result.ok() && group.handle.valid());
+    success &= result.ok();
+    LOGI("module %d PLT: path=%s result=%s cause=%s errno=%d recovery=%d",
+         module->id, group.image.path.c_str(),
+         yukiplt::error_name(result.error.code),
+         yukiplt::error_cause_name(group.install.cause), result.error.sys_errno,
+         group.recovery);
+    if (group.recovery)
+      break;
+  }
+  return success;
 }
 
 void recover_module_plt(Module &module) noexcept {
@@ -921,56 +943,23 @@ bool arm_module_load_policy(int id) {
   return true;
 }
 
-struct AcquiredModuleItem {
-  zygiskd::ModuleBatchEntry entry{};
-  int image_fd = -1;
-  int dep_dir_fd = -1;
-
-  AcquiredModuleItem() = default;
-  AcquiredModuleItem(const AcquiredModuleItem &) = delete;
-  AcquiredModuleItem &operator=(const AcquiredModuleItem &) = delete;
-  AcquiredModuleItem(AcquiredModuleItem &&other) noexcept
-      : entry(other.entry), image_fd(std::exchange(other.image_fd, -1)),
-        dep_dir_fd(std::exchange(other.dep_dir_fd, -1)) {}
-  AcquiredModuleItem &operator=(AcquiredModuleItem &&other) noexcept {
-    if (this != &other) {
-      close_fds();
-      entry = other.entry;
-      image_fd = std::exchange(other.image_fd, -1);
-      dep_dir_fd = std::exchange(other.dep_dir_fd, -1);
-    }
-    return *this;
-  }
-  ~AcquiredModuleItem() { close_fds(); }
-
-  void close_fds() noexcept {
-    if (image_fd >= 0)
-      close(std::exchange(image_fd, -1));
-    if (dep_dir_fd >= 0)
-      close(std::exchange(dep_dir_fd, -1));
-  }
-};
-
-struct AcquiredModuleBatch {
-  zygiskd::ModuleBatchHeader header{};
-  std::vector<AcquiredModuleItem> items;
-};
+using yukizygisk::AcquiredModuleBatch;
 
 bool zd_acquire_module_batch(bool premap_only, bool include_mask_only,
                              uint64_t requested_mask, AcquiredModuleBatch *out,
-                             bool *out_connected = nullptr) {
-  if (out_connected != nullptr)
-    *out_connected = false;
+                             bool *out_legacy_fallback = nullptr,
+                             bool *out_policy_armed = nullptr) {
+  if (out_legacy_fallback != nullptr)
+    *out_legacy_fallback = false;
+  if (out_policy_armed != nullptr)
+    *out_policy_armed = false;
   if (out == nullptr)
     return false;
-  out->header = {};
-  out->items.clear();
+  zygiskd::ModuleBatchHeader header{};
 
   const int sock = connect_zygiskd();
   if (sock < 0)
     return false;
-  if (out_connected != nullptr)
-    *out_connected = true;
   const uint8_t op = static_cast<uint8_t>(ZdRequest::AcquireModuleBatch);
   zygiskd::AcquireModuleBatchRequest req{};
   req.requested_mask = requested_mask;
@@ -978,54 +967,30 @@ bool zd_acquire_module_batch(bool premap_only, bool include_mask_only,
   req.include_mask_only = include_mask_only ? 1 : 0;
   if (!write_all(sock, &op, sizeof(op)) ||
       !write_all(sock, &req, sizeof(req)) ||
-      !read_all(sock, &out->header, sizeof(out->header))) {
+      !read_all(sock, &header, sizeof(header))) {
     close(sock);
+    if (out_legacy_fallback != nullptr)
+      *out_legacy_fallback = true;
     return false;
   }
-  constexpr uint32_t kMaxModules = 1024;
-  if (out->header.total_modules > kMaxModules) {
-    close(sock);
-    return false;
-  }
-  const uint32_t count = out->header.total_modules;
-  std::vector<zygiskd::ModuleBatchEntry> entries(count);
-  if (count > 0 &&
-      !read_all(sock, entries.data(),
-                entries.size() * sizeof(zygiskd::ModuleBatchEntry))) {
-    close(sock);
-    return false;
-  }
-
-  size_t expected_fds = 0;
-  for (const auto &entry : entries) {
-    if (entry.flags & zygiskd::kModuleBatchHasImageFd)
-      ++expected_fds;
-    if (entry.flags & zygiskd::kModuleBatchHasDepDirFd)
-      ++expected_fds;
-  }
-  std::vector<int> fds(expected_fds, -1);
-  if (expected_fds > 0 && !recv_fds(sock, fds.data(), expected_fds)) {
-    close(sock);
-    return false;
-  }
+  if (header.policy_armed && out_policy_armed != nullptr)
+    *out_policy_armed = true;
+  const int error = out->assign(
+      header,
+      [sock](zygiskd::ModuleBatchEntry *entries, size_t count) noexcept {
+        return read_all(sock, entries, count * sizeof(*entries));
+      },
+      [sock](int *fds, size_t count) noexcept {
+        return recv_fds(sock, fds, count);
+      });
   close(sock);
-
-  out->items.resize(count);
-  size_t fd_cursor = 0;
-  for (uint32_t i = 0; i < count; ++i) {
-    auto &item = out->items[i];
-    item.entry = entries[i];
-    item.entry.module_id[sizeof(item.entry.module_id) - 1] = '\0';
-    if (entries[i].flags & zygiskd::kModuleBatchHasImageFd)
-      item.image_fd = fds[fd_cursor++];
-    if (entries[i].flags & zygiskd::kModuleBatchHasDepDirFd)
-      item.dep_dir_fd = fds[fd_cursor++];
-  }
-  return true;
+  if (error)
+    errno = error;
+  return error == 0;
 }
 
 uint8_t zd_finish_module_batch(
-    const std::vector<zygiskd::ZygoteModuleOutcome> &outcomes,
+    const yukizygisk::CheckedVector<zygiskd::ZygoteModuleOutcome> &outcomes,
     bool restore_policy, bool *out_connected = nullptr) {
   if (out_connected != nullptr)
     *out_connected = false;
@@ -1069,7 +1034,8 @@ struct ChildDecisionSnapshot {
 };
 
 ChildDecisionSnapshot g_child_decision;
-std::vector<zygiskd::ZygoteModuleOutcome> g_pending_module_outcomes;
+yukizygisk::CheckedVector<zygiskd::ZygoteModuleOutcome>
+    g_pending_module_outcomes;
 
 bool zd_get_flags(int uid, uint32_t *out_flags);
 
@@ -1188,10 +1154,10 @@ struct PremapSlot {
 bool g_premap_initialized = false;
 uint64_t g_premap_catalog_cookie = 0;
 bool g_premap_file_backed = false;
-std::vector<PremapSlot> g_premap_slots;
+yukizygisk::CheckedVector<PremapSlot> g_premap_slots;
 
 void flush_module_load_session() {
-  std::vector<zygiskd::ZygoteModuleOutcome> outcomes;
+  yukizygisk::CheckedVector<zygiskd::ZygoteModuleOutcome> outcomes;
   outcomes.swap(g_pending_module_outcomes);
   const bool restore = g_module_policy_armed;
   if (outcomes.empty() && !restore)
@@ -1270,9 +1236,7 @@ void premap_zygote_modules() {
     return;
 
   const bool file_backed = !yukizygisk::config::anonymous(g_yz_config);
-  try {
-    g_premap_slots.reserve(batch.items.size());
-  } catch (...) {
+  if (!g_premap_slots.try_reserve_extra(batch.items.size())) {
     LOGE("zygote premap slot allocation failed");
     return;
   }
@@ -1281,7 +1245,7 @@ void premap_zygote_modules() {
   size_t deferred_count = 0;
   size_t failed_count = 0;
   for (auto &item : batch.items) {
-    PremapSlot &slot = g_premap_slots.emplace_back();
+    PremapSlot &slot = g_premap_slots.emplace_reserved();
     slot.id = item.entry.id;
     slot.has_private_deps =
         (item.entry.flags & zygiskd::kModuleBatchHasDepDirFd) != 0;
@@ -1352,11 +1316,8 @@ void record_module_outcome(uint32_t id, const char *module_id, uint8_t state) {
   item.id = id;
   item.state = state;
   (void)snprintf(item.module_id, sizeof(item.module_id), "%s", module_id);
-  try {
-    g_pending_module_outcomes.push_back(item);
-  } catch (...) {
+  if (!g_pending_module_outcomes.try_push_back(item))
     zd_report_zygote_module(module_id, state);
-  }
 }
 
 bool register_loaded_module(Module &m, uint32_t index, const char *module_id,
@@ -1417,11 +1378,8 @@ void load_modules_legacy(JNIEnv *env) {
     return;
   }
   close(sock);
-  constexpr uint32_t kMaxModules = 1024;
-  count = std::min(count, kMaxModules);
-  try {
-    g_modules.reserve(count);
-  } catch (...) {
+  count = std::min(count, AcquiredModuleBatch::kMaxModules);
+  if (!g_modules.try_reserve_extra(count)) {
     return;
   }
   if (count > 0)
@@ -1456,7 +1414,7 @@ void load_modules_legacy(JNIEnv *env) {
     }
     if (!verified_fixed)
       g_module_policy_armed = true;
-    Module &m = g_modules.emplace_back();
+    Module &m = g_modules.emplace_reserved();
     m.id = static_cast<int>(i);
     int directory = zd_module_dir(m.id);
     int libraries = directory >= 0 ? openat(directory, "zygisk",
@@ -1521,7 +1479,9 @@ void load_modules_impl(JNIEnv *env) {
       uint64_t deferred_mask = 0;
       bool need_deferred_fetch = false;
       bool need_full_deferred_batch = false;
-      std::vector<bool> active_slot(count, false);
+      if (count > AcquiredModuleBatch::kMaxModules)
+        return;
+      std::bitset<AcquiredModuleBatch::kMaxModules> active_slot;
 
       for (size_t i = 0; i < count; ++i) {
         auto &slot = g_premap_slots[i];
@@ -1545,13 +1505,14 @@ void load_modules_impl(JNIEnv *env) {
 
       AcquiredModuleBatch deferred_batch;
       bool deferred_batch_ok = false;
+      bool deferred_policy_armed = false;
       bool fallback_to_full_batch = false;
       if (need_deferred_fetch) {
         deferred_batch_ok = zd_acquire_module_batch(
             /*premap_only=*/false,
             /*include_mask_only=*/!need_full_deferred_batch, deferred_mask,
-            &deferred_batch);
-        if (deferred_batch_ok && deferred_batch.header.policy_armed)
+            &deferred_batch, nullptr, &deferred_policy_armed);
+        if (deferred_policy_armed)
           g_module_policy_armed = true;
         if (deferred_batch_ok &&
             (deferred_batch.header.catalog_cookie != g_premap_catalog_cookie ||
@@ -1567,9 +1528,7 @@ void load_modules_impl(JNIEnv *env) {
       }
 
       if (!fallback_to_full_batch) {
-        try {
-          g_modules.reserve(count);
-        } catch (...) {
+        if (!g_modules.try_reserve_extra(count)) {
           LOGE("module ownership allocation failed: count=%zu", count);
           zygisk_discard_preloaded_modules();
           return;
@@ -1587,7 +1546,7 @@ void load_modules_impl(JNIEnv *env) {
             continue;
           }
 
-          Module &m = g_modules.emplace_back();
+          Module &m = g_modules.emplace_reserved();
           m.id = static_cast<int>(idx);
           bool loaded = false;
           if (slot.kind == PremapSlotKind::Premapped) {
@@ -1635,29 +1594,30 @@ void load_modules_impl(JNIEnv *env) {
   }
 
   AcquiredModuleBatch batch;
-  bool batch_connected = false;
+  bool legacy_fallback = false;
+  bool batch_policy_armed = false;
   if (!zd_acquire_module_batch(/*premap_only=*/false,
                                /*include_mask_only=*/false, 0, &batch,
-                               &batch_connected)) {
-    if (batch_connected)
+                               &legacy_fallback, &batch_policy_armed)) {
+    if (batch_policy_armed)
+      g_module_policy_armed = true;
+    if (legacy_fallback)
       load_modules_legacy(env);
     g_loading = nullptr;
     g_plt_callback_tid.store(0, std::memory_order_release);
     g_cur = nullptr;
-    if (batch_connected)
+    if (legacy_fallback)
       LOGI("loaded %zu module(s) via legacy path", g_modules.size());
     return;
   }
 
   memcpy(&g_yz_config, batch.header.config_bytes, sizeof(g_yz_config));
-  if (batch.header.policy_armed)
+  if (batch_policy_armed || batch.header.policy_armed)
     g_module_policy_armed = true;
 
   const size_t count = batch.items.size();
   LOGI("zygiskd batch reports %zu module(s)", count);
-  try {
-    g_modules.reserve(count);
-  } catch (...) {
+  if (!g_modules.try_reserve_extra(count)) {
     LOGE("module ownership allocation failed: count=%zu", count);
     return;
   }
@@ -1683,7 +1643,7 @@ void load_modules_impl(JNIEnv *env) {
       continue;
     }
 
-    Module &m = g_modules.emplace_back();
+    Module &m = g_modules.emplace_reserved();
     m.id = static_cast<int>(idx);
     char origin[PATH_MAX]{};
     format_module_origin(origin, sizeof(origin), item.entry.module_id, idx);
@@ -1753,10 +1713,10 @@ void unload_requested_modules(JNIEnv *env) {
     return;
   }
   size_t unloaded = 0;
-  for (auto it = g_modules.rbegin(); it != g_modules.rend(); ++it) {
+  for (size_t remaining = g_modules.size(); remaining != 0; --remaining) {
     if (!yukizygisk::plt_lifecycle::dispatch_allowed())
       return;
-    auto &m = *it;
+    auto &m = g_modules[remaining - 1];
     if (!m.library.retained() ||
         !(m.option & (1u << zygisk::DLCLOSE_MODULE_LIBRARY)))
       continue;
@@ -2238,7 +2198,7 @@ void zygisk_discard_preloaded_modules() {
       g_premap_slots.begin(), g_premap_slots.end(),
       [](const PremapSlot &slot) { return slot.library.retained(); });
   if (!any_retained) {
-    std::vector<PremapSlot>().swap(g_premap_slots);
+    yukizygisk::CheckedVector<PremapSlot>().swap(g_premap_slots);
     g_premap_initialized = false;
     g_premap_catalog_cookie = 0;
     return;
@@ -2257,7 +2217,7 @@ void zygisk_discard_preloaded_modules() {
     }
   }
   if (remaining == 0) {
-    std::vector<PremapSlot>().swap(g_premap_slots);
+    yukizygisk::CheckedVector<PremapSlot>().swap(g_premap_slots);
     g_premap_initialized = false;
     g_premap_catalog_cookie = 0;
   }
@@ -2316,7 +2276,7 @@ void zygisk_self_destruct(JNIEnv *env, bool /*isolated*/) {
       }
       if (!zygisk_release_hook_storage())
         return;
-      std::vector<Module>().swap(g_modules);
+      yukizygisk::CheckedVector<Module>().swap(g_modules);
       if (!yukizygisk::connector::trim_idle_storage())
         return;
     }

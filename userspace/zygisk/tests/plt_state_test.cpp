@@ -1,3 +1,4 @@
+#include "checked_storage.hpp"
 #include "core_bindings.hpp"
 #include "plt_fixture.hpp"
 #include <algorithm>
@@ -73,11 +74,11 @@ void child_atfork() {
 struct Module {
   int id = 0;
   yukizygisk::linker::Library library;
-  std::vector<ModulePltRequest> plt_pending;
-  std::vector<std::unique_ptr<ModulePltGroup>> plt_groups;
+  yukizygisk::CheckedVector<ModulePltRequest> plt_pending;
+  yukizygisk::CheckedVector<std::unique_ptr<ModulePltGroup>> plt_groups;
   bool plt_registration_failed = false;
 };
-std::vector<Module> g_modules;
+yukizygisk::CheckedVector<Module> g_modules;
 Module *g_cur = nullptr;
 std::atomic<pid_t> g_plt_callback_tid{0};
 bool zygisk_original_output_allowed(void **) { return true; }
@@ -305,25 +306,14 @@ void check_fork_boundaries(PltFixture &fixture,
        "snapshot invalidation and failure retention");
 }
 } // namespace
-#if UINTPTR_MAX == UINT64_MAX
-extern "C" void *__real__Znwm(size_t);
-extern "C" void *__wrap__Znwm(size_t size) {
+extern "C" void *__real_malloc(size_t) noexcept;
+extern "C" void *__wrap_malloc(size_t size) noexcept {
   if (fail_allocation) {
     fail_allocation = false;
-    throw std::bad_alloc();
+    return nullptr;
   }
-  return __real__Znwm(size);
+  return __real_malloc(size);
 }
-#else
-extern "C" void *__real__Znwj(size_t);
-extern "C" void *__wrap__Znwj(size_t size) {
-  if (fail_allocation) {
-    fail_allocation = false;
-    throw std::bad_alloc();
-  }
-  return __real__Znwj(size);
-}
-#endif
 extern "C" int __real_mprotect(void *, size_t, int);
 extern "C" int __wrap_mprotect(void *address, size_t size, int protection) {
   if (pause_restore.exchange(false)) {
@@ -572,7 +562,7 @@ int main(int argc, char **argv) {
     CHECK(yukizygisk::plt_lifecycle::fork_process(failed_fork) == -1 &&
           errno == EBUSY);
   }
-  g_modules.resize(2);
+  CHECK(g_modules.try_resize(2));
   g_cur = g_modules.data();
   g_plt_callback_tid.store(gettid());
   {

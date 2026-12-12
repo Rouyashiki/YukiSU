@@ -53,10 +53,11 @@ bool drain_and_check_idle(bool single_threaded) noexcept;
 #endif
 
 #if YUKICONNECTOR_HAS_IHOOK
-bool enumerate_image_symbols(const yukiihook_c_image_view &view,
-                             uint32_t resolve_flags,
-                             yukiihook_c_symbol_visit_fn visitor,
-                             void *user_data) noexcept;
+int32_t enumerate_image_symbols(const yukiihook_c_image_view &view,
+                                uint32_t resolve_flags,
+                                yukiihook_c_symbol_visit_fn visitor,
+                                void *user_data,
+                                yukiconnector_c_error_info &error) noexcept;
 #endif
 
 #if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK

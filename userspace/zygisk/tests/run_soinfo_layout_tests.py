@@ -37,7 +37,7 @@ def build_one(root, build, compiler, flags, runner=None):
     if runner is not None:
         run([*runner, build / 'soinfo_layout'], cwd=build)
     if any('--target=' in flag for flag in flags):
-        run([*command, fixture / 'soinfo_layout_bionic.cpp', maps, '-fexceptions', '-ldl',
+        run([*command, fixture / 'soinfo_layout_bionic.cpp', maps, '-ldl',
              '-o', build / 'soinfo_layout_bionic'])
         run([*command, '-shared', '-fPIC', fixture / 'caller_anchor_payload.cpp',
              '-o', build / 'payload.so'])

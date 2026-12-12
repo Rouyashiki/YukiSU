@@ -5,6 +5,7 @@
 #include "soinfo_layout.hpp"
 #include "solist.hpp"
 
+#include <cerrno>
 #include <climits>
 #include <elf.h>
 #include <fcntl.h>
@@ -143,8 +144,14 @@ public:
     return result;
   }
 
-  [[nodiscard]] yukizygisk::native_bionic::Object runtime_object() const {
-    return {identity_, path_, load_bias_, runtime_base_};
+  [[nodiscard]] bool
+  runtime_object(yukizygisk::native_bionic::Object &out) const {
+    if (!out.path.try_assign(path_))
+      return false;
+    out.identity = identity_;
+    out.bias = load_bias_;
+    out.base = runtime_base_;
+    return true;
   }
 
   [[nodiscard]] const char *path() const { return path_; }
@@ -1172,12 +1179,15 @@ bool resolve_loader(const Maps &maps, LoaderApi &api, Failure &failure) {
       symbols.find_exact("__loader_dlvsym", api.file_offsets[4]);
   if (lookup_version == 0)
     return false;
+  if (!symbols.runtime_object(api.linker)) {
+    failure = {Stage::Linker, Error::MapsUnavailable, ENOMEM};
+    return false;
+  }
   api.open = reinterpret_cast<OpenExt>(open);
   api.iterate = reinterpret_cast<Iterate>(iterate);
   api.address_info = reinterpret_cast<AddressInfo>(address_info);
   api.lookup = reinterpret_cast<Lookup>(lookup);
   api.lookup_version = reinterpret_cast<LookupVersion>(lookup_version);
-  api.linker = symbols.runtime_object();
   failure = {Stage::Linker, Error::None, 0};
   return true;
 }

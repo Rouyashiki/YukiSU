@@ -1,9 +1,9 @@
 #pragma once
 
+#include "checked_storage.hpp"
+
 #include <cstdint>
-#include <string>
 #include <sys/types.h>
-#include <vector>
 
 namespace yukizygisk {
 
@@ -15,9 +15,11 @@ struct MapInfo {
   uint64_t offset = 0;
   dev_t dev = 0;
   ino_t inode = 0;
-  std::string path;
+  CheckedString path;
 
-  static std::vector<MapInfo> Scan(int *error = nullptr) noexcept;
+  static CheckedVector<MapInfo> Scan(int *error = nullptr) noexcept;
 };
+
+using MapList = CheckedVector<MapInfo>;
 
 } // namespace yukizygisk

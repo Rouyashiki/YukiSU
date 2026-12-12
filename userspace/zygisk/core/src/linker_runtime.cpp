@@ -253,95 +253,85 @@ HOST_CALL void *system_open(void *,
       save_error("non-resident system dependency deferred to child");
       return nullptr;
     }
-    try {
-      android_dlextinfo empty_ext{};
-      const int flags = (request->flags & ~RTLD_LAZY) | RTLD_NOW | RTLD_NOLOAD;
-      auto result = native_bionic::load(request->name, flags, empty_ext);
-      if (result.handle) {
-        dlerror();
-        const bool is_bootstrap =
-            dlsym(result.handle, "yuki_bootstrap") != nullptr;
-        dlerror();
-        if (is_bootstrap) {
-          dlclose(result.handle);
-          save_error("bootstrap loader disallowed during zygote premap");
-          return nullptr;
-        }
-      } else {
-        save_error(result.loader_error.empty()
-                       ? native_bionic::error_name(result.failure.error)
-                       : result.loader_error.c_str());
-      }
-      return result.handle;
-    } catch (...) {
-      save_error("system linker premap probe allocation failed");
-      return nullptr;
-    }
-  }
-  plt_lifecycle::invalidate_fork_cache();
-  try {
-    android_dlextinfo extension{};
-    if (request->extension)
-      extension = *static_cast<const android_dlextinfo *>(request->extension);
-    if (error && request->requester.generation == 0 &&
-        (extension.flags & ANDROID_DLEXT_USE_LIBRARY_FD) &&
-        extension.library_fd == error->force_fd)
-      extension.flags |= ANDROID_DLEXT_FORCE_LOAD;
-    if (native_window != NativeWindow::Unbound) {
-      if (native_services.origin.process != static_cast<uint32_t>(getpid())) {
-        save_error("native bootstrap service inherited across fork");
+    android_dlextinfo empty_ext{};
+    const int flags = (request->flags & ~RTLD_LAZY) | RTLD_NOW | RTLD_NOLOAD;
+    auto result = native_bionic::load(request->name, flags, empty_ext);
+    if (result.handle) {
+      dlerror();
+      const bool is_bootstrap =
+          dlsym(result.handle, "yuki_bootstrap") != nullptr;
+      dlerror();
+      if (is_bootstrap) {
+        dlclose(result.handle);
+        save_error("bootstrap loader disallowed during zygote premap");
         return nullptr;
       }
-      pthread_mutex_lock(&native_mutex);
-      const bool admitted =
-          native_window == NativeWindow::Open && native_services.open;
-      const auto callback = admitted ? native_services.open : nullptr;
-      void *context = admitted ? native_services.context : nullptr;
-      if (admitted)
-        ++native_calls;
-      pthread_mutex_unlock(&native_mutex);
-      if (!admitted) {
-        save_error("native bootstrap loading window is closed");
-        return nullptr;
-      }
-      auto borrowed = *request;
-      borrowed.extension = &extension;
-      char message[512]{};
-      void *result = callback(context, &borrowed, message, sizeof(message));
-      if (native_services.origin.process != static_cast<uint32_t>(getpid())) {
-        save_error("fork interrupted native bootstrap load; retaining "
-                   "uncertain reference");
-        return nullptr;
-      }
-      pthread_mutex_lock(&native_mutex);
-      --native_calls;
-      pthread_mutex_unlock(&native_mutex);
-      ZLOGI("native open: module=%s backend=SYSTEM policy=libc-loader pid=%u "
-            "generation=%u "
-            "libc=%p result=%p error=%s",
-            request->name, native_services.origin.process,
-            native_services.origin.generation,
-            reinterpret_cast<void *>(native_services.origin.libc_base), result,
-            message);
-      if (!result)
-        save_error(message);
-      return result;
-    }
-    auto result = native_bionic::load(request->name, request->flags, extension);
-    if (!result.handle) {
-      ZLOGE("linker host open: %s stage=%s code=%s errno=%d %s", request->name,
-            native_bionic::stage_name(result.failure.stage),
-            native_bionic::error_name(result.failure.error),
-            result.failure.system_error, result.loader_error.c_str());
+    } else {
       save_error(result.loader_error.empty()
                      ? native_bionic::error_name(result.failure.error)
                      : result.loader_error.c_str());
     }
     return result.handle;
-  } catch (...) {
-    save_error("system linker adapter allocation failed");
-    return nullptr;
   }
+  plt_lifecycle::invalidate_fork_cache();
+  android_dlextinfo extension{};
+  if (request->extension)
+    extension = *static_cast<const android_dlextinfo *>(request->extension);
+  if (error && request->requester.generation == 0 &&
+      (extension.flags & ANDROID_DLEXT_USE_LIBRARY_FD) &&
+      extension.library_fd == error->force_fd)
+    extension.flags |= ANDROID_DLEXT_FORCE_LOAD;
+  if (native_window != NativeWindow::Unbound) {
+    if (native_services.origin.process != static_cast<uint32_t>(getpid())) {
+      save_error("native bootstrap service inherited across fork");
+      return nullptr;
+    }
+    pthread_mutex_lock(&native_mutex);
+    const bool admitted =
+        native_window == NativeWindow::Open && native_services.open;
+    const auto callback = admitted ? native_services.open : nullptr;
+    void *context = admitted ? native_services.context : nullptr;
+    if (admitted)
+      ++native_calls;
+    pthread_mutex_unlock(&native_mutex);
+    if (!admitted) {
+      save_error("native bootstrap loading window is closed");
+      return nullptr;
+    }
+    auto borrowed = *request;
+    borrowed.extension = &extension;
+    char message[512]{};
+    void *result = callback(context, &borrowed, message, sizeof(message));
+    if (native_services.origin.process != static_cast<uint32_t>(getpid())) {
+      save_error("fork interrupted native bootstrap load; retaining "
+                 "uncertain reference");
+      return nullptr;
+    }
+    pthread_mutex_lock(&native_mutex);
+    --native_calls;
+    pthread_mutex_unlock(&native_mutex);
+    ZLOGI("native open: module=%s backend=SYSTEM policy=libc-loader pid=%u "
+          "generation=%u "
+          "libc=%p result=%p error=%s",
+          request->name, native_services.origin.process,
+          native_services.origin.generation,
+          reinterpret_cast<void *>(native_services.origin.libc_base), result,
+          message);
+    if (!result)
+      save_error(message);
+    return result;
+  }
+  auto result = native_bionic::load(request->name, request->flags, extension);
+  if (!result.handle) {
+    ZLOGE("linker host open: %s stage=%s code=%s errno=%d %s", request->name,
+          native_bionic::stage_name(result.failure.stage),
+          native_bionic::error_name(result.failure.error),
+          result.failure.system_error, result.loader_error.c_str());
+    save_error(result.loader_error.empty()
+                   ? native_bionic::error_name(result.failure.error)
+                   : result.loader_error.c_str());
+  }
+  return result.handle;
 }
 HOST_CALL int system_symbol(void *, void *handle, const char *name,
                             const char *version, void **value) {
@@ -410,7 +400,7 @@ on_linker_image_event(void *,
 const yukilinker_c_image_observer_services host_observer{
     sizeof(host_observer), YUKILINKER_C_IMAGE_OBSERVER_VERSION, nullptr,
     on_linker_image_event};
-std::vector<std::weak_ptr<PrivateImage>> image_cache;
+CheckedVector<yukiplt::detail::CheckedWeak<PrivateImage>> image_cache;
 
 void log_error(const char *operation, const char *name,
                const yukilinker_c_error &error) {
@@ -537,12 +527,19 @@ bool close_state(LibraryState *state) {
   return true;
 }
 
-LeaseState *acquire(yukilinker_c_image_id image, uint32_t kind) {
+LeaseState *acquire(yukilinker_c_image_id image, uint32_t kind,
+                    uint32_t *failure = nullptr) {
   auto *state = new (std::nothrow) LeaseState();
-  if (!state)
+  if (!state) {
+    if (failure)
+      *failure = YUKILINKER_C_NO_MEMORY;
     return nullptr;
-  if (yukilinker_c_image_acquire(owner, image, kind, &state->token) !=
-      YUKILINKER_C_OK) {
+  }
+  const auto result =
+      yukilinker_c_image_acquire(owner, image, kind, &state->token);
+  if (result != YUKILINKER_C_OK) {
+    if (failure)
+      *failure = result;
     delete state;
     return nullptr;
   }
@@ -572,9 +569,11 @@ void release(LeaseState *state) {
   pthread_mutex_unlock(&lease_mutex);
 }
 
-std::shared_ptr<PrivateImage>
+constexpr auto kMemoryError = yukiplt::ErrorCode::kOutOfMemory;
+
+yukiplt::Result<PrivateImagePtr>
 pin_image(const yukilinker_c_image_record &record) {
-  for (auto it = image_cache.begin(); it != image_cache.end();) {
+  for (auto *it = image_cache.begin(); it != image_cache.end();) {
     if (auto cached = it->lock()) {
       if (cached->id.generation == record.id.generation &&
           cached->id.namespace_id == record.id.namespace_id)
@@ -584,34 +583,49 @@ pin_image(const yukilinker_c_image_record &record) {
       it = image_cache.erase(it);
     }
   }
-  auto image = std::make_shared<PrivateImage>();
+  auto image = yukiplt::detail::try_make_shared<PrivateImage>();
+  if (!image)
+    return yukiplt::Error::Make(kMemoryError);
   image->device = record.device;
   image->inode = record.inode;
   image->id = record.id;
-  image->lease = acquire(record.id, YUKILINKER_C_LEASE_HOST_BRIDGE);
+  uint32_t failure = YUKILINKER_C_OK;
+  image->lease = acquire(record.id, YUKILINKER_C_LEASE_HOST_BRIDGE, &failure);
+  if (failure == YUKILINKER_C_NO_MEMORY)
+    return yukiplt::Error::Make(kMemoryError);
   if (!image->lease)
-    return {};
+    return PrivateImagePtr{};
+  yukiplt::ImageView view{};
   yukiplt_c_image plt_img{};
   if (connector::plt_image_from_id(record.id, &plt_img) &&
       plt_img.program_headers != nullptr && plt_img.program_header_count != 0) {
-    image->named = {{plt_img.load_bias,
-                     static_cast<const ElfW(Phdr) *>(plt_img.program_headers),
-                     plt_img.program_header_count, plt_img.instance_token},
-                    record.origin};
+    view = {plt_img.load_bias,
+            static_cast<const ElfW(Phdr) *>(plt_img.program_headers),
+            plt_img.program_header_count, plt_img.instance_token};
   } else {
-    image->headers.resize(record.program_header_count);
+    if (record.program_header_count > decltype(image->headers)::max_size())
+      return yukiplt::Error::Make(yukiplt::ErrorCode::kOutOfBounds);
+    if (!image->headers.try_resize(
+            static_cast<size_t>(record.program_header_count)))
+      return yukiplt::Error::Make(kMemoryError);
     size_t required = 0;
     const auto result = yukilinker_c_image_program_headers(
         owner, record.id, image->headers.data(),
         image->headers.size() * sizeof(ElfW(Phdr)), &required);
+    if (result == YUKILINKER_C_NO_MEMORY)
+      return yukiplt::Error::Make(kMemoryError);
     if (result != YUKILINKER_C_OK ||
         required != image->headers.size() * sizeof(ElfW(Phdr)))
-      return {};
-    image->named = {{record.load_bias, image->headers.data(),
-                     image->headers.size(), record.id.generation},
-                    record.origin};
+      return PrivateImagePtr{};
+    view = {record.load_bias, image->headers.data(), image->headers.size(),
+            record.id.generation};
   }
-  image_cache.push_back(image);
+  auto named = copy_plt_image(view, record.origin);
+  if (!named)
+    return named.error();
+  image->named = std::move(named.value());
+  if (!image_cache.try_emplace_back(image))
+    return yukiplt::Error::Make(kMemoryError);
   return image;
 }
 } // namespace
@@ -673,7 +687,7 @@ bool initialize() noexcept {
     return !runtime_stopped;
   if (runtime_stopped)
     return false;
-  try {
+  {
     native_bionic::CallerContext context;
     native_bionic::Failure failure;
     if (!native_bionic::prepare_caller(context, failure)) {
@@ -694,9 +708,6 @@ bool initialize() noexcept {
     }
     ZLOGI("linker host caller: libc=%s anchor=%p", context.libc.path.c_str(),
           host_caller);
-  } catch (...) {
-    ZLOGE("linker host caller allocation failed");
-    return false;
   }
   if (pthread_mutex_lock(&error_mutex) != 0)
     return false;
@@ -753,7 +764,8 @@ bool shutdown() noexcept {
     if (!yukilinker_c_runtime_destroy(owner))
       return false;
     owner = nullptr;
-    std::vector<std::weak_ptr<PrivateImage>>().swap(image_cache);
+    CheckedVector<yukiplt::detail::CheckedWeak<PrivateImage>>().swap(
+        image_cache);
   } else if (!connector::shutdown()) {
     return false;
   }
@@ -1140,33 +1152,48 @@ Execution::Execution(const Library &library, bool admitted) noexcept {
 Execution::~Execution() { release(lease_); }
 PrivateImage::~PrivateImage() { release(lease); }
 
-std::vector<std::shared_ptr<PrivateImage>> private_images() {
-  std::vector<std::shared_ptr<PrivateImage>> images;
+yukiplt::Result<PrivateImages> private_images() {
+  PrivateImages images;
   if (!ready())
     return images;
   std::unique_ptr<LeaseState, decltype(&release)> snapshot(
       new (std::nothrow) LeaseState(), release);
   if (!snapshot)
-    return images;
+    return yukiplt::Error::Make(kMemoryError);
   size_t count = 0;
-  if (yukilinker_c_snapshot_acquire(owner, nullptr, nullptr,
-                                    &snapshot->snapshot,
-                                    &count) != YUKILINKER_C_OK)
+  const auto status = yukilinker_c_snapshot_acquire(
+      owner, nullptr, nullptr, &snapshot->snapshot, &count);
+  if (status == YUKILINKER_C_NO_MEMORY)
+    return yukiplt::Error::Make(kMemoryError);
+  if (status != YUKILINKER_C_OK)
     return images;
+  if (count > PrivateImages::max_size())
+    return yukiplt::Error::Make(yukiplt::ErrorCode::kOutOfBounds);
+  if (!images.try_reserve(count))
+    return yukiplt::Error::Make(kMemoryError);
   for (size_t i = 0; i < count; ++i) {
     yukilinker_c_image_record record{};
-    if (yukilinker_c_snapshot_image(owner, snapshot->snapshot, i, &record) !=
-            YUKILINKER_C_OK ||
+    const auto row_status =
+        yukilinker_c_snapshot_image(owner, snapshot->snapshot, i, &record);
+    if (row_status == YUKILINKER_C_NO_MEMORY)
+      return yukiplt::Error::Make(kMemoryError);
+    if (row_status != YUKILINKER_C_OK ||
         record.phase != YUKILINKER_C_IMAGE_READY)
       continue;
-    if (auto image = pin_image(record))
-      images.push_back(std::move(image));
+    auto image = pin_image(record);
+    if (!image)
+      return image.error();
+    if (image.value())
+      images.emplace_reserved(std::move(image.value()));
   }
   return images;
 }
-std::shared_ptr<PrivateImage> private_image(const void *address) {
+yukiplt::Result<PrivateImagePtr> private_image(const void *address) {
   const auto value = reinterpret_cast<uintptr_t>(address);
-  for (auto &image : private_images()) {
+  auto snapshot = private_images();
+  if (!snapshot)
+    return snapshot.error();
+  for (auto &image : snapshot.value()) {
     const auto *phdrs = image->named.image.phdr_table;
     const size_t phnum = image->named.image.phdr_count;
     if (!phdrs)
@@ -1181,24 +1208,29 @@ std::shared_ptr<PrivateImage> private_image(const void *address) {
         return image;
     }
   }
-  return {};
+  return PrivateImagePtr{};
 }
-std::shared_ptr<PrivateImage> private_image(dev_t device, ino_t inode,
-                                            bool *ambiguous) {
+yukiplt::Result<PrivateImagePtr> private_image(dev_t device, ino_t inode,
+                                               bool *ambiguous) {
   if (ambiguous)
     *ambiguous = false;
-  std::shared_ptr<PrivateImage> match;
-  for (auto &image : private_images()) {
+  PrivateImagePtr match;
+  auto snapshot = private_images();
+  if (!snapshot)
+    return snapshot.error();
+  for (auto &image : snapshot.value()) {
     yukilinker_c_image_record record{};
-    if (yukilinker_c_image_query(owner, image->id, &record) !=
-            YUKILINKER_C_OK ||
+    const auto status = yukilinker_c_image_query(owner, image->id, &record);
+    if (status == YUKILINKER_C_NO_MEMORY)
+      return yukiplt::Error::Make(kMemoryError);
+    if (status != YUKILINKER_C_OK ||
         record.device != static_cast<uint64_t>(device) ||
         record.inode != static_cast<uint64_t>(inode))
       continue;
     if (match) {
       if (ambiguous)
         *ambiguous = true;
-      return {};
+      return PrivateImagePtr{};
     }
     match = image;
   }
@@ -1221,7 +1253,7 @@ yukiplt::HookResult hook_batch(yukiplt::MapsCache &cache,
     return {
         {requests[i].symbol}, yukiplt::kSourceJmprel, yukiplt::kTypeJumpSlot};
   };
-  std::vector<yukiplt::FunctionImport> imports;
+  PltImports imports;
   yukiplt::Error selection_error{};
   // The scalar lookup validates the first name before inspecting the image.
   if (count == 1 || !requests[0].symbol || !*requests[0].symbol) {
@@ -1230,12 +1262,18 @@ yukiplt::HookResult hook_batch(yukiplt::MapsCache &cache,
       failure.error = found.error();
       return failure;
     }
-    imports.push_back(std::move(found.value()));
+    if (auto error = append_plt_import(imports, std::move(found.value()))) {
+      failure.error = error;
+      return failure;
+    }
   } else {
-    std::vector<yukiplt::FunctionImportSelector> selectors;
-    selectors.reserve(count);
+    CheckedVector<yukiplt::FunctionImportSelector> selectors;
+    if (!selectors.try_reserve(count)) {
+      failure.error = yukiplt::Error::Make(yukiplt::ErrorCode::kOutOfMemory);
+      return failure;
+    }
     for (size_t i = 0; i < count; ++i)
-      selectors.push_back(selector_for(i));
+      selectors.emplace_reserved(selector_for(i));
     size_t failed_index = SIZE_MAX;
     auto batch = yukiplt::find_function_imports(image.image, selectors.data(),
                                                 count, &failed_index);
@@ -1253,8 +1291,11 @@ yukiplt::HookResult hook_batch(yukiplt::MapsCache &cache,
     imports = std::move(batch.value().imports);
   }
 
-  std::vector<yukiplt::FunctionHookRequestEx> selected;
-  selected.reserve(imports.size());
+  CheckedVector<yukiplt::FunctionHookRequestEx> selected;
+  if (!selected.try_reserve(imports.size())) {
+    failure.error = yukiplt::Error::Make(yukiplt::ErrorCode::kOutOfMemory);
+    return failure;
+  }
   for (size_t i = 0; i < imports.size(); ++i) {
     const uintptr_t slot = imports[i].base.import.slot_address;
     if (slot % alignof(uintptr_t))
@@ -1265,9 +1306,9 @@ yukiplt::HookResult hook_batch(yukiplt::MapsCache &cache,
         __atomic_load_n(reinterpret_cast<uintptr_t *>(slot), __ATOMIC_ACQUIRE);
     if (!original)
       return failure;
-    selected.push_back({yukiplt::exact_function_selector(imports[i]),
-                        requests[i].replacement, requests[i].out_original, true,
-                        original});
+    selected.emplace_reserved(yukiplt::FunctionHookRequestEx{
+        yukiplt::exact_function_selector(imports[i]), requests[i].replacement,
+        requests[i].out_original, true, original});
   }
   if (selection_error) {
     failure.error = selection_error;

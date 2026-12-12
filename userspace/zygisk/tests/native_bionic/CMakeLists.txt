@@ -71,7 +71,7 @@ endforeach()
 add_library(integration_ordinary_core SHARED ${driver_sources})
 target_compile_definitions(integration_ordinary_core PRIVATE YUKIZYGISK_LOG_SOURCE=1)
 target_include_directories(integration_ordinary_core PRIVATE ${ROOT} ${CORE} ../../include)
-target_compile_options(integration_ordinary_core PRIVATE -UNDEBUG -fexceptions -fno-rtti
+target_compile_options(integration_ordinary_core PRIVATE -UNDEBUG -fno-exceptions -fno-rtti
     -fvisibility=hidden -fno-stack-protector -fno-c++-static-destructors)
 target_link_libraries(integration_ordinary_core PRIVATE YukiConnector::yukiconnector dl)
 target_link_options(integration_ordinary_core PRIVATE -Wl,-Bsymbolic-functions

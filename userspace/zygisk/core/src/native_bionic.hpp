@@ -1,5 +1,7 @@
 #pragma once
 
+#include "checked_storage.hpp"
+
 #include <android/dlext.h>
 #include <dlfcn.h>
 #include <link.h>
@@ -7,8 +9,6 @@
 
 #include <array>
 #include <cstdint>
-#include <string>
-#include <vector>
 
 namespace yukizygisk::native_bionic {
 
@@ -20,8 +20,8 @@ struct Map {
   uint64_t inode = 0;
   int perms = 0;
 };
-using Maps = std::vector<Map>;
-Maps read_maps();
+using Maps = CheckedVector<Map>;
+Maps read_maps(bool *out_of_memory = nullptr);
 using OpenExt = void *(*)(const char *, int, const android_dlextinfo *,
                           const void *);
 using Iterate = int (*)(int (*)(dl_phdr_info *, size_t, void *), void *);
@@ -59,7 +59,7 @@ struct Identity {
 
 struct Object {
   Identity identity;
-  std::string path;
+  CheckedString path;
   uintptr_t bias = 0;
   uintptr_t base = 0;
 };
@@ -87,7 +87,7 @@ struct CallerContext {
 struct LoadResult {
   void *handle = nullptr;
   Failure failure;
-  std::string loader_error;
+  CheckedString loader_error;
   CallerContext context;
 };
 

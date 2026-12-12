@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <sched.h>
 #include <sys/wait.h>
+#include <vector>
 
 namespace {
 unsigned patch_number;
@@ -189,7 +190,10 @@ int exercise_adapter(const char *directory) {
     linker::Execution execution(library);
     assert(execution && !open_module("libintegration_fd_alias.so"));
   }
-  assert(linker::private_images().size() == 2);
+  {
+    const auto images = linker::private_images();
+    assert(images && images.value().size() == 2);
+  }
   auto probe = reinterpret_cast<int (*)()>(library.symbol("module_probe"));
   auto call = reinterpret_cast<int (*)()>(library.symbol("module_pid"));
   auto fork_module = reinterpret_cast<int (*)()>(library.symbol("module_fork"));
@@ -208,7 +212,9 @@ int exercise_adapter(const char *directory) {
     {
       plt_lifecycle::Operation operation;
       assert(operation);
-      auto pin = linker::private_image(reinterpret_cast<void *>(probe));
+      auto result = linker::private_image(reinterpret_cast<void *>(probe));
+      assert(result);
+      auto pin = std::move(result.value());
       assert(pin && pin->named.image.instance_token);
       assert(plt_lifecycle::capture_maps().ok());
       const yukiplt::HookRequest request{"getpid",
@@ -527,8 +533,9 @@ void exercise_premap_and_batch(const char *directory) {
   assert(discard_child >= 0);
   if (discard_child == 0) {
     zygisk_discard_preloaded_modules();
-    if (!g_premap_slots.empty() || g_premap_initialized ||
-        !yukizygisk::linker::private_images().empty() ||
+    const auto images = yukizygisk::linker::private_images();
+    if (!g_premap_slots.empty() || g_premap_initialized || !images ||
+        !images.value().empty() ||
         control->module_constructors != saved_ctors ||
         control->module_finalizers != saved_dtors)
       _exit(21);
@@ -674,12 +681,12 @@ int exercise_ordinary(const char *directory) {
   const int dependencies = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   assert(dependencies >= 0);
   fixture_snapshot_fds();
-  g_modules.reserve(1);
+  assert(g_modules.try_reserve_extra(1));
   for (unsigned rejected : {1U, 0U}) {
     yukizygisk::plt_lifecycle::ExternalScope external;
     assert(external);
     control->reject_registration = rejected;
-    auto &module = g_modules.emplace_back();
+    auto &module = g_modules.emplace_reserved();
     module.id = 0;
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     assert(fd >= 0 &&

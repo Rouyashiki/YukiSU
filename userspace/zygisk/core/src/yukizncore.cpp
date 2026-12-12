@@ -11,12 +11,14 @@
 #include "solist.hpp"
 #include "text_cow_discard.hpp"
 #include "userspace/zygisk/endpoint.hpp"
+#include "zn_symbol_table.hpp"
 #include "zygiskd.hpp"
 #include <yukiconnector.hpp>
 
 #include "uapi/yukizygisk.h"
 #include "zygisk_next_api.h"
 
+#include "checked_storage.hpp"
 #include "process_maps.hpp"
 
 #include <android/dlext.h>
@@ -34,33 +36,16 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
-#include <new>
-#include <string>
 #include <string_view>
-#include <vector>
 
-struct ResolvedSymbol {
-  size_t name_offset = 0;
-  void *addr = nullptr;
-  size_t size = 0;
-};
-
-struct ZnSymbolResolver {
-  std::string path;
-  uintptr_t base = 0;
-  std::unique_ptr<ResolvedSymbol[]> symbols;
-  size_t symbol_count = 0;
-  size_t symbol_capacity = 0;
-  std::unique_ptr<char[]> names;
-  size_t names_size = 0;
-  size_t names_capacity = 0;
-};
 namespace {
 
 #define LOGE(...) ZLOGE(__VA_ARGS__)
@@ -83,7 +68,7 @@ struct ModuleHandle {
   yukizygisk::linker::Library library;
   uint64_t device = 0;
   uint64_t inode = 0;
-  std::string module_id;
+  yukizygisk::FixedText<zygiskd::kNativeModuleNameMax> module_id;
   bool early = false;
   bool reported = false;
   bool hyos_registered = false;
@@ -96,8 +81,8 @@ struct InlineHookRecord {
   void *handler = nullptr;
 };
 
-std::vector<ModuleHandle *> g_loaded_modules;
-std::vector<InlineHookRecord> g_native_inline_hooks;
+yukizygisk::CheckedVector<ModuleHandle *> g_loaded_modules;
+yukizygisk::CheckedVector<InlineHookRecord> g_native_inline_hooks;
 yz_config g_yz_config = yukizygisk::config::defaults;
 uint32_t g_runtime_generation = 0;
 uintptr_t g_loader_base = 0;
@@ -379,33 +364,48 @@ void restore_native_load_policy() {
     LOGI("native load policy restore: ok=%u", ok ? 1U : 0U);
 }
 
-std::string basename_of(std::string_view path) {
-  size_t pos = path.find_last_of('/');
-  if (pos == std::string_view::npos)
-    return std::string(path);
-  return std::string(path.substr(pos + 1));
-}
-
-std::string clean_map_path(const std::string &path) {
-  constexpr char kDeleted[] = " (deleted)";
-  if (path.size() > sizeof(kDeleted) - 1 &&
-      path.compare(path.size() - (sizeof(kDeleted) - 1), sizeof(kDeleted) - 1,
-                   kDeleted) == 0)
-    return path.substr(0, path.size() - (sizeof(kDeleted) - 1));
+std::string_view basename_of(std::string_view path) noexcept {
+  const size_t pos = path.find_last_of('/');
+  if (pos != std::string_view::npos)
+    path.remove_prefix(pos + 1);
   return path;
 }
 
-std::string self_exe_path() {
-  char buf[512];
-  ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-  if (n <= 0)
-    return {};
-  buf[n] = '\0';
-  return clean_map_path(buf);
+std::string_view clean_map_path(std::string_view path) noexcept {
+  constexpr char kDeleted[] = " (deleted)";
+  if (path.size() > sizeof(kDeleted) - 1 &&
+      std::char_traits<char>::compare(path.data() + path.size() -
+                                          (sizeof(kDeleted) - 1),
+                                      kDeleted, sizeof(kDeleted) - 1) == 0)
+    path.remove_suffix(sizeof(kDeleted) - 1);
+  return path;
+}
+
+bool self_exe_path(yukizygisk::CheckedString &out,
+                   int *error = nullptr) noexcept {
+  if (error != nullptr)
+    *error = 0;
+  char buf[PATH_MAX];
+  const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf));
+  if (n <= 0) {
+    out.clear();
+    return true;
+  }
+  if (static_cast<size_t>(n) == sizeof(buf)) {
+    if (error != nullptr)
+      *error = ENAMETOOLONG;
+    return false;
+  }
+  if (!out.try_assign(clean_map_path({buf, static_cast<size_t>(n)}))) {
+    if (error != nullptr)
+      *error = ENOMEM;
+    return false;
+  }
+  return true;
 }
 
 bool target_matches(const zygiskd::NativeModuleInfo &info,
-                    const std::string &exe_path, const std::string &exe_base) {
+                    std::string_view exe_path, std::string_view exe_base) {
   if (info.target[0] == '\0')
     return false;
   if (info.target_type == YZ_NATIVE_TARGET_NAME)
@@ -488,13 +488,15 @@ bool has_pending_early_report() {
   return false;
 }
 
-bool map_from_base(void *base_addr, yukizygisk::MapInfo *out) {
+bool map_from_base(void *base_addr, yukizygisk::MapInfo *out, int &error) {
   uintptr_t base = reinterpret_cast<uintptr_t>(base_addr);
-  auto maps = yukizygisk::hyos::in_specialized_child()
-                  ? yukizygisk::MapInfo::Scan()
-                  : yukizygisk::MapInfo::Scan();
+  auto maps = yukizygisk::MapInfo::Scan(&error);
+  if (error)
+    return false;
   if (base == 0) {
-    std::string exe = self_exe_path();
+    yukizygisk::CheckedString exe;
+    if (!self_exe_path(exe, &error) || exe.empty())
+      return false;
     for (const auto &m : maps) {
       if (m.inode != 0 && m.offset == 0 && clean_map_path(m.path) == exe) {
         *out = m;
@@ -552,18 +554,18 @@ bool path_matches_map(std::string_view want,
 }
 struct NativePltBinding {
   yukiplt::NamedImage image;
-  std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
-  std::string symbol;
+  yukizygisk::linker::PrivateImagePtr pin;
+  yukizygisk::CheckedString symbol;
   void *replacement = nullptr;
   void *original = nullptr;
-  std::vector<void **> outputs;
+  yukizygisk::CheckedVector<void **> outputs;
   yukiplt::HookHandle handle;
   yukiplt::SlotReport slot;
   yukiplt::OperationDiagnostic install;
   yukiplt::OperationDiagnostic restore;
   bool recovery = false;
 };
-std::vector<std::unique_ptr<NativePltBinding>> g_native_plt;
+yukizygisk::CheckedVector<std::unique_ptr<NativePltBinding>> g_native_plt;
 
 bool same_native_image(const yukiplt::NamedImage &left,
                        const yukiplt::NamedImage &right) {
@@ -575,12 +577,14 @@ bool same_native_image(const yukiplt::NamedImage &left,
 }
 
 yukiplt::Result<yukiplt::NamedImage>
-native_plt_image(void *address,
-                 std::shared_ptr<yukizygisk::linker::PrivateImage> &pin) {
+native_plt_image(void *address, yukizygisk::linker::PrivateImagePtr &pin) {
   if (address) {
-    pin = yukizygisk::linker::private_image(address);
+    auto result = yukizygisk::linker::private_image(address);
+    if (!result)
+      return result.error();
+    pin = std::move(result.value());
     if (pin)
-      return pin->named;
+      return yukizygisk::copy_plt_image(pin->named);
   }
   if (address != nullptr) {
     auto containing = yukiplt::find_image_containing(address);
@@ -596,7 +600,7 @@ native_plt_image(void *address,
     return images.error();
   if (images.value().size() != 1)
     return yukiplt::Error::Make(yukiplt::ErrorCode::kAmbiguousImage);
-  return std::move(images.value().front());
+  return std::move(images.value()[0]);
 }
 
 int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
@@ -607,11 +611,11 @@ int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
       (original != nullptr &&
        reinterpret_cast<uintptr_t>(original) % alignof(void *) != 0))
     return kFailed;
-  std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
+  yukizygisk::linker::PrivateImagePtr pin;
   auto image = native_plt_image(base_addr, pin);
   if (!image) {
-    LOGE("PLT discovery: %s errno=%d",
-         yukiplt::error_name(image.error().code), image.error().sys_errno);
+    LOGE("PLT discovery: %s errno=%d", yukiplt::error_name(image.error().code),
+         image.error().sys_errno);
     return kFailed;
   }
   const auto captured = yukizygisk::plt_lifecycle::capture_maps();
@@ -645,8 +649,7 @@ int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
         if (!yukiplt::query_cached(yukizygisk::plt_lifecycle::maps_cache(),
                                    binding->handle, &slot, 1, &count)
                  .ok() ||
-            count != 1 ||
-            slot.address == reinterpret_cast<uintptr_t>(original))
+            count != 1 || slot.address == reinterpret_cast<uintptr_t>(original))
           return kFailed;
       }
     }
@@ -663,29 +666,31 @@ int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
       return kFailed;
     if (original != nullptr) {
       if (std::find(existing->outputs.begin(), existing->outputs.end(),
-                    original) == existing->outputs.end())
-        existing->outputs.push_back(original);
+                    original) == existing->outputs.end() &&
+          !existing->outputs.try_push_back(original))
+        return kFailed;
       __atomic_store_n(original, yukiplt::load_original(&existing->original),
                        __ATOMIC_RELEASE);
     }
     return kSuccess;
   }
-  std::unique_ptr<NativePltBinding> binding(
-      new (std::nothrow) NativePltBinding());
+  auto binding = yukizygisk::try_make_unique<NativePltBinding>();
   if (!binding) {
     LOGE("PLT preparation: OutOfMemory");
     return kFailed;
   }
   binding->image = std::move(image.value());
   binding->pin = std::move(pin);
-  binding->symbol = symbol;
+  if (!binding->symbol.try_assign(symbol) ||
+      (original != nullptr && !binding->outputs.try_push_back(original)) ||
+      !g_native_plt.try_reserve_extra(1)) {
+    LOGE("PLT preparation: OutOfMemory");
+    return kFailed;
+  }
   binding->replacement = hook_handler;
-  if (original != nullptr)
-    binding->outputs.push_back(original);
-  g_native_plt.reserve(g_native_plt.size() + 1);
-  const yukiplt::HookRequest request{
-      binding->symbol.c_str(), hook_handler,
-      original != nullptr ? original : &binding->original};
+  const yukiplt::HookRequest request{binding->symbol.c_str(), hook_handler,
+                                     original != nullptr ? original
+                                                         : &binding->original};
   auto result = yukizygisk::linker::hook_batch(
       yukizygisk::plt_lifecycle::maps_cache(), binding->image, &request, 1,
       &binding->slot, &binding->install);
@@ -703,7 +708,7 @@ int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
        yukiplt::error_cause_name(binding->install.cause),
        result.error.sys_errno, binding->recovery);
   if (binding->handle.valid() || published)
-    g_native_plt.push_back(std::move(binding));
+    g_native_plt.emplace_reserved(std::move(binding));
   return result.ok() ? kSuccess : kFailed;
 }
 
@@ -734,7 +739,7 @@ int api_inline_hook(void *target, void *addr, void **original) {
     LOGE("inline hook: invalid args target=%p handler=%p", target, addr);
     return kFailed;
   }
-  std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
+  yukizygisk::linker::PrivateImagePtr pin;
   auto image = native_plt_image(__builtin_return_address(0), pin);
   if (!image || image.value().image.load_bias == 0)
     return kFailed;
@@ -752,7 +757,8 @@ int api_inline_hook(void *target, void *addr, void **original) {
       return kFailed;
     }
   }
-  g_native_inline_hooks.reserve(g_native_inline_hooks.size() + 1);
+  if (!g_native_inline_hooks.try_reserve_extra(1))
+    return kFailed;
   const char *reason = nullptr;
   if (!yukizygisk::connector::chain_hook(target, addr, original, true,
                                          &reason)) {
@@ -760,7 +766,7 @@ int api_inline_hook(void *target, void *addr, void **original) {
          addr, reason != nullptr ? reason : "unknown");
     return kFailed;
   }
-  g_native_inline_hooks.push_back({target, owner, addr});
+  g_native_inline_hooks.emplace_reserved(InlineHookRecord{target, owner, addr});
   LOGI("inline hook: installed target=%p handler=%p original=%p", target, addr,
        original != nullptr ? yukiplt::load_original(original) : nullptr);
   return kSuccess;
@@ -771,7 +777,7 @@ int api_inline_unhook(void *target) {
       yukizygisk::plt_lifecycle::Access::Recover);
   if (!operation || target == nullptr)
     return kFailed;
-  std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
+  yukizygisk::linker::PrivateImagePtr pin;
   auto image = native_plt_image(__builtin_return_address(0), pin);
   if (!image || image.value().image.load_bias == 0)
     return kFailed;
@@ -791,8 +797,8 @@ int api_inline_unhook(void *target) {
 }
 
 struct ResolvedImageView {
-  std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
-  std::string resolved_path;
+  yukizygisk::linker::PrivateImagePtr pin;
+  yukizygisk::CheckedString resolved_path;
   ElfW(Phdr) phdr_storage[64] {};
   yukiihook_c_image_view view{};
   uintptr_t base = 0;
@@ -814,26 +820,26 @@ uintptr_t image_base_from_phdrs(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
   return load_bias + (min_vaddr & ~(ps - 1U));
 }
 
-bool build_view_from_mapped_map(const yukizygisk::MapInfo &m,
-                                ResolvedImageView *out) {
+int build_view_from_mapped_map(const yukizygisk::MapInfo &m,
+                               ResolvedImageView *out) {
   if ((m.perms & PROT_READ) == 0 || m.end <= m.start)
-    return false;
+    return ENOENT;
   const uintptr_t map_base = m.start - m.offset;
   if (m.offset != 0 || map_base != m.start ||
       m.end - map_base < sizeof(ElfW(Ehdr)))
-    return false;
+    return ENOENT;
   const auto *eh = reinterpret_cast<const ElfW(Ehdr) *>(map_base);
   constexpr uint8_t kWantClass = sizeof(void *) == 8 ? ELFCLASS64 : ELFCLASS32;
   if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
       eh->e_ident[EI_CLASS] != kWantClass || eh->e_phoff == 0 ||
       eh->e_phentsize != sizeof(ElfW(Phdr)) || eh->e_phnum == 0 ||
       eh->e_phnum > 64)
-    return false;
+    return ENOENT;
   const uint64_t ph_bytes =
       static_cast<uint64_t>(eh->e_phnum) * sizeof(ElfW(Phdr));
   if (eh->e_phoff > m.end - map_base ||
       ph_bytes > (m.end - map_base) - eh->e_phoff)
-    return false;
+    return ENOENT;
   const auto *src_phdrs =
       reinterpret_cast<const ElfW(Phdr) *>(map_base + eh->e_phoff);
   std::memcpy(out->phdr_storage, src_phdrs, static_cast<size_t>(ph_bytes));
@@ -846,7 +852,8 @@ bool build_view_from_mapped_map(const yukizygisk::MapInfo &m,
       break;
     }
   }
-  out->resolved_path = clean_map_path(m.path);
+  if (!out->resolved_path.try_assign(clean_map_path(m.path)))
+    return ENOMEM;
   out->view.struct_size = sizeof(out->view);
   out->view.flags = YUKIIHOOK_C_IMAGE_FLAG_SYSTEM;
   out->view.load_bias = load_bias;
@@ -855,18 +862,18 @@ bool build_view_from_mapped_map(const yukizygisk::MapInfo &m,
   out->view.name =
       out->resolved_path.empty() ? nullptr : out->resolved_path.c_str();
   out->base = image_base_from_phdrs(load_bias, out->phdr_storage, eh->e_phnum);
-  return true;
+  return 0;
 }
 
-bool build_view_from_plt_image(
-    const yukiplt::NamedImage &named,
-    std::shared_ptr<yukizygisk::linker::PrivateImage> pin,
-    const std::string &fallback_path, ResolvedImageView *out) {
+int build_view_from_plt_image(const yukiplt::NamedImage &named,
+                              yukizygisk::linker::PrivateImagePtr pin,
+                              std::string_view fallback_path,
+                              ResolvedImageView *out) {
   const auto *src_phdrs =
       reinterpret_cast<const ElfW(Phdr) *>(named.image.phdr_table);
   const size_t phnum = named.image.phdr_count;
   if (src_phdrs == nullptr || phnum == 0 || phnum > 64)
-    return false;
+    return ENOENT;
   if (!pin)
     std::memcpy(out->phdr_storage, src_phdrs, phnum * sizeof(ElfW(Phdr)));
   const yukiplt_c_image plt_img{
@@ -876,65 +883,86 @@ bool build_view_from_plt_image(
       named.image.phdr_count,
       named.image.instance_token,
   };
-  out->pin = std::move(pin);
-  out->resolved_path =
-      !named.path.empty() ? clean_map_path(named.path) : fallback_path;
+  yukizygisk::CheckedString resolved_path;
+  if (!resolved_path.try_assign(!named.path.empty() ? clean_map_path(named.path)
+                                                    : fallback_path))
+    return ENOMEM;
   const uint32_t img_flags =
-      out->pin ? YUKIIHOOK_C_IMAGE_FLAG_PRIVATE : YUKIIHOOK_C_IMAGE_FLAG_SYSTEM;
+      pin ? YUKIIHOOK_C_IMAGE_FLAG_PRIVATE : YUKIIHOOK_C_IMAGE_FLAG_SYSTEM;
   const char *view_name =
-      out->resolved_path.empty() ? nullptr : out->resolved_path.c_str();
-  if (yukiconnector_c_view_from_plt_image(&plt_img, view_name, img_flags,
-                                          &out->view) != YUKICONNECTOR_C_OK)
-    return false;
+      resolved_path.empty() ? nullptr : resolved_path.c_str();
+  const auto status = yukiconnector_c_view_from_plt_image(
+      &plt_img, view_name, img_flags, &out->view);
+  if (status != YUKICONNECTOR_C_OK)
+    return status == YUKICONNECTOR_C_OUT_OF_MEMORY ? ENOMEM : ENOENT;
+  out->pin = std::move(pin);
+  out->resolved_path = std::move(resolved_path);
   out->base = image_base_from_phdrs(
       out->view.load_bias,
       reinterpret_cast<const ElfW(Phdr) *>(out->view.program_headers),
       out->view.program_header_count);
-  return true;
+  return 0;
 }
 
-bool resolve_image_from_base_addr(void *base_addr, const char *fallback_hint,
-                                  ResolvedImageView *out) {
-  std::shared_ptr<yukizygisk::linker::PrivateImage> pin;
-  auto img = native_plt_image(base_addr, pin);
-  std::string fallback =
-      fallback_hint != nullptr ? clean_map_path(fallback_hint) : std::string{};
-  yukizygisk::MapInfo info{};
-  if (img) {
-    if (img.value().path.empty()) {
-      if (base_addr == nullptr)
-        fallback = self_exe_path();
-      else if (map_from_base(base_addr, &info) && !info.path.empty())
-        fallback = clean_map_path(info.path);
-    }
-    if (build_view_from_plt_image(img.value(), std::move(pin), fallback, out))
-      return true;
-  }
-  if (map_from_base(base_addr, &info))
-    return build_view_from_mapped_map(info, out);
-  return false;
+int image_resource_error(yukiplt::Error error) noexcept {
+  if (error.code == yukiplt::ErrorCode::kOutOfMemory ||
+      error.sys_errno == ENOMEM)
+    return ENOMEM;
+  if (error.code == yukiplt::ErrorCode::kOutOfBounds ||
+      error.code == yukiplt::ErrorCode::kIntegerOverflow)
+    return EOVERFLOW;
+  return ENOENT;
 }
 
-bool resolve_symbol_target_image(const char *path, void *base_addr,
+int resolve_image_from_base_addr(void *base_addr, const char *fallback_hint,
                                  ResolvedImageView *out) {
-  if (base_addr != nullptr)
-    return resolve_image_from_base_addr(base_addr, path, out);
-  if (path == nullptr || path[0] == '\0')
-    return resolve_image_from_base_addr(nullptr, nullptr, out);
+  yukizygisk::linker::PrivateImagePtr pin;
+  auto img = native_plt_image(base_addr, pin);
+  std::string_view fallback = fallback_hint != nullptr
+                                  ? clean_map_path(fallback_hint)
+                                  : std::string_view{};
+  yukizygisk::MapInfo info{};
+  int error = 0;
+  if (!img) {
+    error = image_resource_error(img.error());
+    if (error != ENOENT)
+      return error;
+  } else {
+    if (img.value().path.empty() && map_from_base(base_addr, &info, error) &&
+        !info.path.empty())
+      fallback = clean_map_path(info.path);
+    if (error)
+      return error;
+    error =
+        build_view_from_plt_image(img.value(), std::move(pin), fallback, out);
+    if (error != ENOENT)
+      return error;
+  }
+  if (map_from_base(base_addr, &info, error))
+    return build_view_from_mapped_map(info, out);
+  return error ? error : ENOENT;
+}
 
-  const std::string want = path;
+int resolve_image_from_path(const char *path, ResolvedImageView *out) {
+  const std::string_view want = path;
   if (want == "linker" || want == "linker64") {
     void *linker_base = reinterpret_cast<void *>(getauxval(AT_BASE));
-    if (linker_base != nullptr &&
-        resolve_image_from_base_addr(linker_base, path, out))
-      return true;
+    if (linker_base != nullptr) {
+      const int error = resolve_image_from_base_addr(linker_base, path, out);
+      if (error != ENOENT)
+        return error;
+    }
   }
 
-  for (const auto &priv : yukizygisk::linker::private_images()) {
+  auto snapshot = yukizygisk::linker::private_images();
+  if (!snapshot)
+    return image_resource_error(snapshot.error());
+  for (const auto &priv : snapshot.value()) {
     if (!priv || !path_matches_map(want, priv->named.path))
       continue;
-    if (build_view_from_plt_image(priv->named, priv, {}, out))
-      return true;
+    const int error = build_view_from_plt_image(priv->named, priv, {}, out);
+    if (error != ENOENT)
+      return error;
   }
 
   struct PhdrMatchCtx {
@@ -942,9 +970,10 @@ bool resolve_symbol_target_image(const char *path, void *base_addr,
     ElfW(Phdr) *phdrs = nullptr;
     size_t phnum = 0;
     uintptr_t load_bias = 0;
-    char name[4096]{};
+    yukizygisk::CheckedString name;
+    int error = 0;
     bool matched = false;
-  } phdr_ctx{want, out->phdr_storage};
+  } phdr_ctx{want, out->phdr_storage, 0, 0, {}, 0, false};
   core_system_iterate_phdr(
       [](dl_phdr_info *info, size_t, void *raw) noexcept -> int {
         auto *ctx = static_cast<PhdrMatchCtx *>(raw);
@@ -957,16 +986,19 @@ bool resolve_symbol_target_image(const char *path, void *base_addr,
         ctx->phnum = static_cast<size_t>(info->dlpi_phnum);
         std::memcpy(ctx->phdrs, info->dlpi_phdr,
                     ctx->phnum * sizeof(ElfW(Phdr)));
-        const size_t name_len = strnlen(info->dlpi_name, sizeof(ctx->name) - 1);
-        std::memcpy(ctx->name, info->dlpi_name, name_len);
-        ctx->name[name_len] = '\0';
+        if (!ctx->name.try_assign(clean_map_path(info->dlpi_name))) {
+          ctx->error = ENOMEM;
+          return 1;
+        }
         ctx->load_bias = static_cast<uintptr_t>(info->dlpi_addr);
         ctx->matched = true;
         return 1;
       },
       &phdr_ctx);
+  if (phdr_ctx.error)
+    return phdr_ctx.error;
   if (phdr_ctx.matched) {
-    out->resolved_path = clean_map_path(phdr_ctx.name);
+    out->resolved_path = std::move(phdr_ctx.name);
     out->view.struct_size = sizeof(out->view);
     out->view.flags = YUKIIHOOK_C_IMAGE_FLAG_SYSTEM;
     out->view.load_bias = phdr_ctx.load_bias;
@@ -975,106 +1007,51 @@ bool resolve_symbol_target_image(const char *path, void *base_addr,
     out->view.name = out->resolved_path.c_str();
     out->base = image_base_from_phdrs(out->view.load_bias, out->phdr_storage,
                                       phdr_ctx.phnum);
-    return true;
+    return 0;
   }
-  for (const auto &m : yukizygisk::MapInfo::Scan()) {
+  int scan_error = 0;
+  const auto maps = yukizygisk::MapInfo::Scan(&scan_error);
+  if (scan_error)
+    return scan_error;
+  for (const auto &m : maps) {
     if (m.inode == 0 || m.offset != 0)
       continue;
     if (!path_matches_map(want, m.path))
       continue;
-    if (build_view_from_mapped_map(m, out))
-      return true;
+    const int error = build_view_from_mapped_map(m, out);
+    if (error != ENOENT)
+      return error;
   }
-  return false;
-}
-
-bool append_resolved_symbol(ZnSymbolResolver *r, const char *name, void *addr,
-                            size_t size) noexcept {
-  const size_t len = strlen(name) + 1;
-  if (len > SIZE_MAX - r->names_size)
-    return false;
-  if (r->names_size + len > r->names_capacity) {
-    size_t cap = r->names_capacity != 0 ? r->names_capacity : 4096;
-    while (cap < r->names_size + len) {
-      if (cap > SIZE_MAX / 2)
-        return false;
-      cap *= 2;
-    }
-    std::unique_ptr<char[]> grown(new (std::nothrow) char[cap]);
-    if (!grown)
-      return false;
-    if (r->names_size != 0)
-      memcpy(grown.get(), r->names.get(), r->names_size);
-    r->names = std::move(grown);
-    r->names_capacity = cap;
-  }
-  if (r->symbol_count == r->symbol_capacity) {
-    if (r->symbol_capacity > SIZE_MAX / 2 / sizeof(ResolvedSymbol))
-      return false;
-    const size_t cap = r->symbol_capacity != 0 ? r->symbol_capacity * 2 : 256;
-    std::unique_ptr<ResolvedSymbol[]> grown(new (std::nothrow)
-                                                ResolvedSymbol[cap]);
-    if (!grown)
-      return false;
-    std::copy_n(r->symbols.get(), r->symbol_count, grown.get());
-    r->symbols = std::move(grown);
-    r->symbol_capacity = cap;
-  }
-  memcpy(r->names.get() + r->names_size, name, len);
-  r->symbols[r->symbol_count] = ResolvedSymbol{r->names_size, addr, size};
-  ++r->symbol_count;
-  r->names_size += len;
-  return true;
+  return ENOENT;
 }
 
 ZnSymbolResolver *api_new_symbol_resolver(const char *path, void *base_addr) {
   ResolvedImageView target{};
-  if (!resolve_symbol_target_image(path, base_addr, &target)) {
-    LOGE("symbol resolver: map not found path=%s base=%p",
-         path != nullptr ? path : "(self)", base_addr);
+  const int status = yukizygisk::zn::resolve_target(
+      path, base_addr,
+      [&](void *address, const char *hint) noexcept {
+        return resolve_image_from_base_addr(address, hint, &target);
+      },
+      [&](const char *name) noexcept {
+        return resolve_image_from_path(name, &target);
+      });
+  if (status) {
+    LOGE("symbol resolver: path=%s base=%p errno=%d",
+         path != nullptr ? path : "(none)", base_addr, status);
+    errno = status;
     return nullptr;
   }
 
-  std::unique_ptr<ZnSymbolResolver> r(new (std::nothrow) ZnSymbolResolver());
+  yukiconnector_c_error_info error{};
+  auto r = yukizygisk::zn::create_symbol_table(
+      target.resolved_path, target.base, target.view,
+      yukizygisk::connector::enumerate_image_symbols, error);
   if (!r) {
-    LOGE("symbol resolver: allocation failed path=%s",
-         target.resolved_path.c_str());
-    return nullptr;
-  }
-  r->path = std::move(target.resolved_path);
-  r->base = target.base;
-  target.view.name = r->path.empty() ? nullptr : r->path.c_str();
-  struct SymbolCollector {
-    ZnSymbolResolver *resolver = nullptr;
-    bool out_of_memory = false;
-  } collector{r.get()};
-  constexpr uint32_t kResolveFlags =
-      YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_SYMTAB |
-      YUKIIHOOK_C_RESOLVE_DEBUGDATA | YUKIIHOOK_C_RESOLVE_NO_CACHE;
-  const bool ok = yukizygisk::connector::enumerate_image_symbols(
-      target.view, kResolveFlags,
-      [](const yukiihook_c_symbol_info *info, const char *sym_name,
-         const char *, void *raw) noexcept -> int {
-        auto *c = static_cast<SymbolCollector *>(raw);
-        if (c == nullptr || info == nullptr || sym_name == nullptr ||
-            sym_name[0] == '\0' || info->address == nullptr)
-          return 0;
-        if (!append_resolved_symbol(c->resolver, sym_name, info->address,
-                                    info->symbol_size)) {
-          c->out_of_memory = true;
-          return 1;
-        }
-        return 0;
-      },
-      &collector);
-  if (collector.out_of_memory) {
-    LOGE("symbol resolver: allocation failed path=%s symbols=%zu",
-         r->path.c_str(), r->symbol_count);
-    return nullptr;
-  }
-  if (!ok || r->symbol_count == 0) {
-    LOGE("symbol resolver: no symbols path=%s base=0x%lx", r->path.c_str(),
-         static_cast<unsigned long>(r->base));
+    LOGE("symbol resolver: path=%s base=0x%lx status=%d source=%u raw=%d "
+         "errno=%d stage=%u",
+         target.resolved_path.c_str(), static_cast<unsigned long>(target.base),
+         error.status, error.source, error.raw_code, error.sys_errno,
+         error.stage);
     return nullptr;
   }
   LOGI("symbol resolver: path=%s base=0x%lx symbols=%zu", r->path.c_str(),
@@ -1082,49 +1059,30 @@ ZnSymbolResolver *api_new_symbol_resolver(const char *path, void *base_addr) {
   return r.release();
 }
 
-void api_free_symbol_resolver(ZnSymbolResolver *resolver) { delete resolver; }
-
-void *api_get_base_address(ZnSymbolResolver *resolver) {
-  return resolver == nullptr ? nullptr
-                             : reinterpret_cast<void *>(resolver->base);
-}
+using yukizygisk::zn::api_for_each_symbols;
+using yukizygisk::zn::api_free_symbol_resolver;
+using yukizygisk::zn::api_get_base_address;
 
 void *api_symbol_lookup(ZnSymbolResolver *resolver, const char *name,
                         bool prefix, size_t *size) {
   if (resolver == nullptr || name == nullptr)
     return nullptr;
-  size_t n = strlen(name);
-  for (size_t i = 0; i < resolver->symbol_count; ++i) {
-    const ResolvedSymbol &sym = resolver->symbols[i];
-    const char *sym_name = resolver->names.get() + sym.name_offset;
-    bool match =
-        prefix ? strncmp(sym_name, name, n) == 0 : strcmp(sym_name, name) == 0;
-    if (!match)
-      continue;
-    if (size != nullptr)
-      *size = sym.size;
+  size_t length = 0;
+  void *addr =
+      yukizygisk::zn::api_symbol_lookup(resolver, name, prefix, &length);
+  if (addr) {
+    if (size)
+      *size = length;
     LOGI("symbol lookup: hit path=%s name=%s prefix=%u addr=%p size=%zu",
-         resolver->path.c_str(), name, prefix ? 1U : 0U, sym.addr, sym.size);
-    return sym.addr;
+         resolver->path.c_str(), name, prefix ? 1U : 0U, addr, length);
+  } else {
+    LOGE("symbol lookup: miss path=%s name=%s prefix=%u symbols=%zu",
+         resolver->path.c_str(), name, prefix ? 1U : 0U,
+         resolver->symbol_count);
   }
-  LOGE("symbol lookup: miss path=%s name=%s prefix=%u symbols=%zu",
-       resolver->path.c_str(), name, prefix ? 1U : 0U, resolver->symbol_count);
-  return nullptr;
+  return addr;
 }
 
-void api_for_each_symbols(ZnSymbolResolver *resolver,
-                          bool (*callback)(const char *name, void *addr,
-                                           size_t size, void *data),
-                          void *data) {
-  if (resolver == nullptr || callback == nullptr)
-    return;
-  for (size_t i = 0; i < resolver->symbol_count; ++i) {
-    const ResolvedSymbol &sym = resolver->symbols[i];
-    if (!callback(resolver->names.get() + sym.name_offset, sym.addr, sym.size,
-                  data))
-      break;
-  }
-}
 int api_connect_companion(void *handle) {
   auto *h = static_cast<ModuleHandle *>(handle);
   if (h == nullptr || h->magic != kHandleMagic) {
@@ -1184,15 +1142,8 @@ bool request_native_module_count(uint32_t *count, bool quiet) {
   return true;
 }
 
-std::string bounded_cstr(const char *s, size_t max) {
-  size_t n = 0;
-  while (n < max && s[n] != '\0')
-    n++;
-  return {s, n};
-}
-
-std::string module_id_of(const zygiskd::NativeModuleInfo &info) {
-  return bounded_cstr(info.module_id, sizeof(info.module_id));
+auto module_id_of(const zygiskd::NativeModuleInfo &info) noexcept {
+  return yukizygisk::FixedText(info.module_id);
 }
 
 bool load_native_module_from_fd(const zygiskd::NativeModuleInfo &info,
@@ -1204,9 +1155,8 @@ bool load_native_module_from_fd(const zygiskd::NativeModuleInfo &info,
       close(lib_fd);
     return false;
   }
-  const std::string module_id = module_id_of(info);
-  const std::string lib_path =
-      bounded_cstr(info.lib_path, sizeof(info.lib_path));
+  const auto module_id = module_id_of(info);
+  const yukizygisk::FixedText lib_path(info.lib_path);
   if (module_id.empty() || lib_path.empty()) {
     if (lib_fd >= 0)
       close(lib_fd);
@@ -1246,9 +1196,10 @@ bool load_native_module_from_fd(const zygiskd::NativeModuleInfo &info,
     }
   }
 
-  std::unique_ptr<ModuleHandle> pending(new (std::nothrow) ModuleHandle());
-  if (!pending) {
+  auto pending = yukizygisk::try_make_unique<ModuleHandle>();
+  if (!pending || !g_loaded_modules.try_reserve_extra(1)) {
     close(lib_fd);
+    errno = ENOMEM;
     return false;
   }
   pending->binding.publish(idx, info.has_companion != 0);
@@ -1256,7 +1207,7 @@ bool load_native_module_from_fd(const zygiskd::NativeModuleInfo &info,
   pending->inode = identity.st_ino;
   pending->module_id = module_id;
   pending->early = early;
-  g_loaded_modules.push_back(pending.get());
+  g_loaded_modules.emplace_reserved(pending.get());
   auto *handle = pending.release();
   const bool loaded =
       handle->library.open(lib_fd, lib_path.c_str(), -1, false, true, false);
@@ -1381,7 +1332,7 @@ void load_early_modules() {
       LOGE("native core: early packet invalid module idx=%u", i);
       continue;
     }
-    std::string module_id = module_id_of(info);
+    const auto module_id = module_id_of(info);
     if (find_loaded_module(module_id) != nullptr) {
       LOGI("native core: early module already loaded id=%s", module_id.c_str());
       close(entry.fd);
@@ -1396,9 +1347,12 @@ void load_early_modules() {
 void load_matching_modules() {
   if (!yukizygisk::plt_lifecycle::dispatch_allowed())
     return;
-  std::string exe = self_exe_path();
-  std::string exe_base = basename_of(exe);
-  LOGI("native core: exe=%s base=%s", exe.c_str(), exe_base.c_str());
+  yukizygisk::CheckedString exe;
+  if (!self_exe_path(exe) || exe.empty())
+    return;
+  const std::string_view exe_base = basename_of(exe);
+  LOGI("native core: exe=%s base=%.*s", exe.c_str(),
+       static_cast<int>(exe_base.size()), exe_base.data());
 
   uint32_t count = 0;
   if (!request_native_module_count(&count, /*quiet=*/false))
@@ -1420,7 +1374,7 @@ void load_matching_modules() {
     if (!matched)
       continue;
 
-    std::string module_id = module_id_of(info);
+    const auto module_id = module_id_of(info);
     if (auto *loaded = find_loaded_module(module_id)) {
       if (!loaded->initialized) {
         LOGE("native core: incomplete module retained id=%s",
@@ -1466,7 +1420,7 @@ bool sync_early_native_reports_once() {
       zygiskd::NativeModuleInfo info{};
       if (!request_native_info(i, &info))
         continue;
-      if (module_id_of(info) != h->module_id)
+      if (module_id_of(info).view() != h->module_id.view())
         continue;
       h->binding.publish(i, info.has_companion != 0);
       h->reported = report_native_injection(i);
@@ -1745,7 +1699,7 @@ extern "C" [[noreturn]] void yz_self_unmap_tail(void *, size_t,
 
 namespace {
 void retire_idle_native_core() {
-#if defined(__aarch64__)
+#ifdef __aarch64__
   const uintptr_t resume = g_yz_ret_ctx[11];
   const uintptr_t stack = g_yz_ret_ctx[12];
 #else
@@ -1775,9 +1729,10 @@ void retire_idle_native_core() {
       LOGI("native core retirement deferred by remaining thread state");
       return;
     }
-    std::vector<ModuleHandle *>().swap(g_loaded_modules);
-    std::vector<InlineHookRecord>().swap(g_native_inline_hooks);
-    std::vector<std::unique_ptr<NativePltBinding>>().swap(g_native_plt);
+    yukizygisk::CheckedVector<ModuleHandle *>().swap(g_loaded_modules);
+    yukizygisk::CheckedVector<InlineHookRecord>().swap(g_native_inline_hooks);
+    yukizygisk::CheckedVector<std::unique_ptr<NativePltBinding>>().swap(
+        g_native_plt);
     if (!yukizygisk::connector::trim_idle_storage())
       return;
     yukizygisk::endpoint::release();

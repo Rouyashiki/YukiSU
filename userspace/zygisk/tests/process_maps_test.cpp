@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <new>
 #include <string>
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
@@ -15,7 +14,8 @@ namespace {
 std::string input;
 bool open_failure = false;
 bool read_failure = false;
-bool allocation_failure = false;
+int read_error = EIO;
+size_t allocations_until_failure = 0;
 size_t read_offset = 0;
 ssize_t fail_read(void *, char *buffer, size_t capacity) {
   if (read_offset < input.size()) {
@@ -24,20 +24,56 @@ ssize_t fail_read(void *, char *buffer, size_t capacity) {
     read_offset += count;
     return static_cast<ssize_t>(count);
   }
-  errno = EIO;
+  errno = read_error;
   return -1;
+}
+
+void check_allocation_failures() {
+  constexpr unsigned count = 32;
+  const std::string path(256, 'p');
+  input.clear();
+  for (unsigned i = 1; i <= count; ++i) {
+    char line[64];
+    snprintf(line, sizeof(line), "%x-%x rw-p 0 00:00 0 ", i * 4096,
+             (i + 1) * 4096);
+    input += line;
+    input += path;
+    input += '\n';
+  }
+
+  // Fail each path allocation and vector growth, including after valid lines.
+  for (size_t nth = 1;; ++nth) {
+    allocations_until_failure = nth;
+    int error = -1;
+    auto maps = yukizygisk::MapInfo::Scan(&error);
+    if (allocations_until_failure == 0) {
+      assert(error == ENOMEM && maps.empty() && maps.capacity() == 0);
+      continue;
+    }
+    allocations_until_failure = 0;
+    assert(nth > count + 1 && error == 0 && maps.size() == count);
+    const auto saved = maps.back().path;
+    maps.clear();
+    assert(saved.view() == path);
+    break;
+  }
+  allocations_until_failure = 1;
+  assert(yukizygisk::MapInfo::Scan().empty());
+  assert(allocations_until_failure == 0);
 }
 } // namespace
 
-void *operator new(size_t size) {
-  if (allocation_failure)
-    throw std::bad_alloc();
-  if (void *value = malloc(size ? size : 1))
-    return value;
-  throw std::bad_alloc();
+extern "C" void *__real_malloc(size_t size);
+extern "C" void *__wrap_malloc(size_t size) {
+  if (allocations_until_failure != 0) {
+    --allocations_until_failure;
+    if (allocations_until_failure == 0) {
+      errno = ENOMEM;
+      return nullptr;
+    }
+  }
+  return __real_malloc(size);
 }
-void operator delete(void *value) noexcept { free(value); }
-void operator delete(void *value, size_t) noexcept { free(value); }
 
 extern "C" FILE *__wrap_fopen(const char *path, const char *) {
   assert(strcmp(path, "/proc/self/maps") == 0);
@@ -46,6 +82,7 @@ extern "C" FILE *__wrap_fopen(const char *path, const char *) {
     return nullptr;
   }
   if (read_failure) {
+    read_offset = 0;
     cookie_io_functions_t functions{};
     functions.read = fail_read;
     return fopencookie(nullptr, "r", functions);
@@ -70,7 +107,8 @@ int main() {
       const auto &map = maps[0];
       assert(map.start == 0x1000 && map.end == 0x2000 &&
              map.perms == PROT_READ && map.is_private && map.offset == 0x12 &&
-             map.dev == makedev(8, 1) && map.inode == 42 && map.path == path);
+             map.dev == makedev(8, 1) && map.inode == 42 &&
+             map.path.view() == path);
     }
   }
   const char *invalid[] = {"1000-1000 r--p 0 00:00 0",
@@ -95,19 +133,22 @@ int main() {
   input.append(1, '\0');
   input += "tail";
   assert(yukizygisk::MapInfo::Scan(&error).empty() && error == EINVAL);
-  input = "1000-2000 rw-p 0 00:00 0 /path";
-  allocation_failure = true;
-  auto failed = yukizygisk::MapInfo::Scan(&error);
-  allocation_failure = false;
-  assert(failed.empty() && error == ENOMEM);
+  check_allocation_failures();
   open_failure = true;
   assert(yukizygisk::MapInfo::Scan(&error).empty() && error == EACCES);
   open_failure = false;
-  input += '\n';
-  read_offset = 0;
   read_failure = true;
-  assert(yukizygisk::MapInfo::Scan(&error).empty() && error == EIO);
+  for (int code : {EIO, ENOMEM, 0}) {
+    read_error = code;
+    input = "1000-2000 rw-p 0 00:00 0 /path\n";
+    assert(yukizygisk::MapInfo::Scan(&error).empty() &&
+           error == (code != 0 ? code : EIO));
+    input += "2000-";
+    assert(yukizygisk::MapInfo::Scan(&error).empty() &&
+           error == (code != 0 ? code : EIO));
+  }
   read_failure = false;
+  input = "1000-2000 rw-p 0 00:00 0 /path";
   assert(yukizygisk::MapInfo::Scan(&error).size() == 1 && error == 0);
   puts("process maps parsing and failure handling passed");
 }

@@ -14,13 +14,14 @@
 #include <cassert>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <vector>
 
 namespace {
 ZygiskContext fd_context;
 }
 
 void fixture_snapshot_fds() {
-  fd_context.allowed_fds.assign(fd_table_size(), false);
+  assert(fd_context.allowed_fds.try_reset(fd_table_size()));
   DIR *directory = opendir("/proc/self/fd");
   assert(directory);
   while (const dirent *entry = readdir(directory)) {
@@ -39,7 +40,8 @@ int fixture_dependency_directory(const char *path) {
   int found = -1;
   while (const dirent *entry = readdir(directory)) {
     const int fd = atoi(entry->d_name);
-    if (fd == dirfd(directory) || fd_context.allowed_fds.at(fd))
+    assert(fd >= 0 && static_cast<size_t>(fd) < fd_context.allowed_fds.size());
+    if (fd == dirfd(directory) || fd_context.allowed_fds[fd])
       continue;
     struct stat actual{};
     if (fstat(fd, &actual) == 0 && actual.st_dev == expected.st_dev &&
@@ -65,11 +67,12 @@ void fixture_quiesce_unused_hooks() {
   // This driver has no ART runtime. Establish the same quiescent state that
   // the device reaches after retiring its child hooks, before testing Core TSD.
   assert(!g_runtime_ready && !g_jni_hooked && g_jni_hooks.empty());
-  assert(!g_fork_handle.valid() && !g_strdup_handle.valid() &&
-         !g_art_handle.valid());
-  assert(!g_orig_fork.load() && !g_strdup.load() &&
-         !g_art_post_fork_child.load());
-  assert(g_plt_callbacks.load(std::memory_order_acquire) == 0);
+  assert(!g_fork_inline_hook && !g_strdup_handle.valid() && !g_art_inline_hook);
+  assert(!g_fork_target_fn && !g_fork_trampoline_fn && !g_strdup.load() &&
+         !g_art_target_fn && !g_art_trampoline_fn);
+  assert(g_fork_callbacks.load(std::memory_order_acquire) == 0);
+  assert(g_strdup_callbacks.load(std::memory_order_acquire) == 0);
+  assert(g_art_callbacks.load(std::memory_order_acquire) == 0);
   g_fork_quiet = g_strdup_quiet = g_art_quiet = true;
 }
 
@@ -100,17 +103,17 @@ template <typename... Args> void original_specialize(Args...) {
 
 template <typename... Args>
 void exercise_specialize(ZygoteMethodIndex index, Args... args) {
-  assert(g_ctx == nullptr && !g_orig_fork.load());
+  assert(g_ctx == nullptr && !g_fork_inline_hook && !g_fork_target_fn);
   payload_fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
   assert(payload_fd >= 0 && !zygisk_exempt_fd(payload_fd));
   callback_stage = module_forks = 0;
   auto &method = g_zygote_methods[index];
   auto *wrapper = method.fnPtr;
   method.fnPtr = reinterpret_cast<void *>(original_specialize<Args...>);
-  *g_orig_fork.output_address() = reinterpret_cast<void *>(module_fork_probe);
+  g_fork_target_fn = module_fork_probe;
   reinterpret_cast<void (*)(Args...)>(wrapper)(args...);
   method.fnPtr = wrapper;
-  *g_orig_fork.output_address() = nullptr;
+  g_fork_target_fn = nullptr;
   assert(callback_stage == 5 && g_ctx == nullptr);
   assert(!zygisk_exempt_fd(payload_fd));
   assert(close(payload_fd) == 0);
@@ -165,7 +168,7 @@ void exercise_fork_fd_sweep() {
   ZygiskContext ctx;
   ctx.env = &env;
   ctx.pid = 0;
-  ctx.allowed_fds = fd_context.allowed_fds;
+  assert(ctx.allowed_fds.try_copy(fd_context.allowed_fds));
   g_ctx = &ctx;
   // The server path has no exemption channel and must still reject requests.
   assert(!zygisk_exempt_fd(exempted_fd));

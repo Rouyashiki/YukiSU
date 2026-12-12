@@ -27,13 +27,15 @@ Execution::Execution(const Library &, bool admitted) noexcept
     : active_(admitted) {}
 Execution::~Execution() = default;
 PrivateImage::~PrivateImage() = default;
-std::shared_ptr<PrivateImage> private_image(const void *) { return {}; }
-std::shared_ptr<PrivateImage> private_image(dev_t, ino_t, bool *ambiguous) {
+yukiplt::Result<PrivateImagePtr> private_image(const void *) {
+  return PrivateImagePtr{};
+}
+yukiplt::Result<PrivateImagePtr> private_image(dev_t, ino_t, bool *ambiguous) {
   if (ambiguous)
     *ambiguous = false;
-  return {};
+  return PrivateImagePtr{};
 }
-std::vector<std::shared_ptr<PrivateImage>> private_images() { return {}; }
+yukiplt::Result<PrivateImages> private_images() { return PrivateImages{}; }
 #include "plt_batch.inc"
 } // namespace yukizygisk::linker
 extern "C" pid_t __real_fork() { return fork(); }

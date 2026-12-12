@@ -1,5 +1,7 @@
 #include "loader_handoff.hpp"
 
+#include "checked_storage.hpp"
+
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
@@ -11,7 +13,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <vector>
 
 namespace yukizygisk::handoff {
 namespace {
@@ -25,7 +26,7 @@ struct Map {
   unsigned minor;
   bool readable;
 };
-using Maps = std::vector<Map>;
+using Maps = CheckedVector<Map>;
 
 bool same_file(const Map &a, const Map &b) {
   return a.inode != 0 && a.inode == b.inode && a.major == b.major &&
@@ -51,10 +52,14 @@ Maps read_maps() {
       valid = false;
       break;
     }
-    maps.push_back({static_cast<uintptr_t>(begin), static_cast<uintptr_t>(end),
-                    offset, inode, major, minor, permissions[0] == 'r'});
+    if (!maps.try_push_back({static_cast<uintptr_t>(begin),
+                             static_cast<uintptr_t>(end), offset, inode, major,
+                             minor, permissions[0] == 'r'})) {
+      valid = false;
+      break;
+    }
   }
-  valid &= ferror(stream) == 0;
+  valid &= ferror(stream) == 0 && feof(stream) != 0;
   free(line);
   valid &= fclose(stream) == 0;
   if (!valid)
@@ -88,7 +93,7 @@ bool readable(const Maps &maps, uintptr_t begin, size_t size) {
 struct Image {
   uintptr_t bias = 0;
   uintptr_t end = 0;
-  std::vector<ElfW(Phdr)> segments;
+  CheckedVector<ElfW(Phdr)> segments;
 };
 
 bool image_at(const Maps &maps, uintptr_t base, Image &image) {
@@ -117,7 +122,8 @@ bool image_at(const Maps &maps, uintptr_t base, Image &image) {
   const size_t bytes = size_t{header.e_phnum} * sizeof(ElfW(Phdr));
   if (!add(base, header.e_phoff, table) || !readable(maps, table, bytes))
     return false;
-  image.segments.resize(header.e_phnum);
+  if (!image.segments.try_resize(header.e_phnum))
+    return false;
   memcpy(image.segments.data(), reinterpret_cast<const void *>(table), bytes);
   bool found_header = false;
   for (const auto &segment : image.segments) {

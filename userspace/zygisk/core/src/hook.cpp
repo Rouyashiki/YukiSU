@@ -1,3 +1,4 @@
+#include "checked_bitmap.hpp"
 #include "core_bindings.hpp"
 
 #include "plt_lifecycle.hpp"
@@ -19,12 +20,10 @@
 #include <link.h>
 #include <malloc.h>
 #include <sched.h>
-#include <string>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
-#include <vector>
 
 #include "art_method.hpp"
 #include "connector_runtime.hpp"
@@ -42,8 +41,8 @@ constexpr char kArtPostForkChild[] = "_ZN3art3jit3Jit19PostForkChildActionEbb";
 
 bool ends_with(std::string_view value, std::string_view suffix) {
   return value.size() >= suffix.size() &&
-         value.compare(value.size() - suffix.size(), suffix.size(), suffix) ==
-             0;
+         std::equal(suffix.begin(), suffix.end(),
+                    value.end() - static_cast<ptrdiff_t>(suffix.size()));
 }
 
 #if defined(__aarch64__) || defined(__arm__)
@@ -133,13 +132,12 @@ yukiplt::NamedImage g_art_image{};
 bool g_runtime_ready = false;
 
 yukiplt::Result<yukiplt::NamedImage> find_unique_image(const char *name) {
-  const auto images =
-      yukiplt::find_images({yukiplt::ImageMatch::kBasename, name, 0});
+  auto images = yukiplt::find_images({yukiplt::ImageMatch::kBasename, name, 0});
   if (!images)
     return images.error();
   if (images.value().size() != 1)
     return yukiplt::Error::Make(yukiplt::ErrorCode::kAmbiguousImage);
-  return images.value().front();
+  return std::move(images.value()[0]);
 }
 
 void *resolve_import_target_readonly(const yukiplt::NamedImage &image,
@@ -342,63 +340,54 @@ void ensure_art_hook_installed() {
   yukizygisk::plt_lifecycle::Operation operation;
   if (!operation)
     return;
-  try {
-    auto art = find_unique_image("libart.so");
-    if (!art && art.error().code == yukiplt::ErrorCode::kImageNotFound)
-      art = find_unique_image("libartd.so");
-    if (!art) {
-      g_art_state = ArtHookState::Failed;
-      ZLOGE("ART discovery: %s", yukiplt::error_name(art.error().code));
-      return;
-    }
-    g_art_image = std::move(art.value());
-    void *target =
-        resolve_import_target_readonly(g_art_image, kArtPostForkChild);
-    if (target == nullptr) {
-      const yukiplt_c_image art_image{
-          g_art_image.image.load_bias,
-          g_art_image.image.phdr_table,
-          g_art_image.image.phdr_count,
-          g_art_image.image.instance_token,
-      };
-      target = yukizygisk::connector::resolve_image_dynsym(
-          art_image, g_art_image.path.c_str(), kArtPostForkChild);
-    }
-    if (target == nullptr)
-      target = dlsym(RTLD_DEFAULT, kArtPostForkChild);
-    if (target == nullptr) {
-      void *dl = dlopen(g_art_image.path.c_str(), RTLD_NOW | RTLD_NOLOAD);
-      if (dl != nullptr) {
-        target = dlsym(dl, kArtPostForkChild);
-        dlclose(dl);
-      }
-    }
-    if (target == nullptr) {
-      g_art_state = ArtHookState::Failed;
-      ZLOGE("ART symbol %s not found", kArtPostForkChild);
-      return;
-    }
-    void *tramp = yukizygisk::connector::install_direct(
-        target, reinterpret_cast<void *>(new_art_post_fork_child),
-        &g_art_inline_hook, true);
-    if (tramp != nullptr && g_art_inline_hook != nullptr) {
-      g_art_target_fn = reinterpret_cast<ArtPostForkChildFn>(target);
-      g_art_trampoline_fn = reinterpret_cast<ArtPostForkChildFn>(tramp);
-      g_art_requires_callback = true;
-      g_art_quiet = false;
-      g_art_state = ArtHookState::Installed;
-      ZLOGI("ART inline hook installed: threads=%d target=%p tramp=%p", threads,
-            target, tramp);
-    } else {
-      g_art_state = ArtHookState::Failed;
-      ZLOGE("ART inline hook failed: threads=%d target=%p", threads, target);
-    }
-  } catch (const std::bad_alloc &) {
+  auto art = find_unique_image("libart.so");
+  if (!art && art.error().code == yukiplt::ErrorCode::kImageNotFound)
+    art = find_unique_image("libartd.so");
+  if (!art) {
     g_art_state = ArtHookState::Failed;
-    ZLOGE("ART preparation: OutOfMemory");
-  } catch (...) {
+    ZLOGE("ART discovery: %s", yukiplt::error_name(art.error().code));
+    return;
+  }
+  g_art_image = std::move(art.value());
+  void *target = resolve_import_target_readonly(g_art_image, kArtPostForkChild);
+  if (target == nullptr) {
+    const yukiplt_c_image art_image{
+        g_art_image.image.load_bias,
+        g_art_image.image.phdr_table,
+        g_art_image.image.phdr_count,
+        g_art_image.image.instance_token,
+    };
+    target = yukizygisk::connector::resolve_image_dynsym(
+        art_image, g_art_image.path.c_str(), kArtPostForkChild);
+  }
+  if (target == nullptr)
+    target = dlsym(RTLD_DEFAULT, kArtPostForkChild);
+  if (target == nullptr) {
+    void *dl = dlopen(g_art_image.path.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    if (dl != nullptr) {
+      target = dlsym(dl, kArtPostForkChild);
+      dlclose(dl);
+    }
+  }
+  if (target == nullptr) {
     g_art_state = ArtHookState::Failed;
-    ZLOGE("ART preparation failed");
+    ZLOGE("ART symbol %s not found", kArtPostForkChild);
+    return;
+  }
+  void *tramp = yukizygisk::connector::install_direct(
+      target, reinterpret_cast<void *>(new_art_post_fork_child),
+      &g_art_inline_hook, true);
+  if (tramp != nullptr && g_art_inline_hook != nullptr) {
+    g_art_target_fn = reinterpret_cast<ArtPostForkChildFn>(target);
+    g_art_trampoline_fn = reinterpret_cast<ArtPostForkChildFn>(tramp);
+    g_art_requires_callback = true;
+    g_art_quiet = false;
+    g_art_state = ArtHookState::Installed;
+    ZLOGI("ART inline hook installed: threads=%d target=%p tramp=%p", threads,
+          target, tramp);
+  } else {
+    g_art_state = ArtHookState::Failed;
+    ZLOGE("ART inline hook failed: threads=%d target=%p", threads, target);
   }
 }
 
@@ -418,8 +407,8 @@ struct ZygiskContext {
   jboolean *child_zygote = nullptr;
   jintArray *fds_to_ignore = nullptr; // app fork only -- the exempt channel
   bool skip_fd_sanitize = false;
-  std::vector<bool> allowed_fds;
-  std::vector<int> exempted_fds;
+  yukizygisk::CheckedBitmap allowed_fds;
+  yukizygisk::CheckedVector<int> exempted_fds;
 };
 
 ZygiskContext *g_ctx = nullptr;
@@ -591,7 +580,7 @@ size_t fd_table_size() {
 
 void mark_allowed(ZygiskContext *ctx, int fd) {
   if (fd >= 0 && static_cast<size_t>(fd) < ctx->allowed_fds.size())
-    ctx->allowed_fds[fd] = true;
+    ctx->allowed_fds.set(fd, true);
 }
 
 bool set_fifo_ui_scheduler(int policy, int priority) {
@@ -611,6 +600,15 @@ bool set_fifo_ui_scheduler(int policy, int priority) {
 
 /* Real fork; child snapshots native fds. */
 void ctx_fork_pre(ZygiskContext *ctx, bool fifo_ui = false) {
+  // An empty bitmap cannot represent a failed snapshot. Reserve it while
+  // allocation failure can still use the regular fork error path.
+  if (!ctx->allowed_fds.try_reset(fd_table_size())) {
+    ctx->fork_attempted = true;
+    ctx->pid = -1;
+    ctx->fork_errno = ENOMEM;
+    errno = ENOMEM;
+    return;
+  }
   prepare_parent_pre_fork();
   if (fifo_ui)
     set_fifo_ui_scheduler(SCHED_FIFO, 1);
@@ -637,13 +635,12 @@ void ctx_fork_pre(ZygiskContext *ctx, bool fifo_ui = false) {
   }
   if (ctx->pid != 0)
     return; // zygote
-  ctx->allowed_fds.assign(fd_table_size(), false);
   if (DIR *d = opendir("/proc/self/fd")) {
     int dfd = dirfd(d);
     while (dirent *e = readdir(d))
       mark_allowed(ctx, atoi(e->d_name));
     if (dfd >= 0 && static_cast<size_t>(dfd) < ctx->allowed_fds.size())
-      ctx->allowed_fds[dfd] = false;
+      ctx->allowed_fds.set(dfd, false);
     closedir(d);
   }
 }
@@ -687,22 +684,23 @@ void ctx_sanitize_fds(ZygiskContext *ctx) {
 
   if (ctx->fds_to_ignore != nullptr) {
     jintArray old = *ctx->fds_to_ignore;
-    int old_len = old != nullptr ? env->GetArrayLength(old) : 0;
-    if (old != nullptr) {
-      int *p = env->GetIntArrayElements(old, nullptr);
-      for (int i = 0; i < old_len; ++i)
-        mark_allowed(ctx, p[i]);
-      env->ReleaseIntArrayElements(old, p, JNI_ABORT);
+    const jsize old_len = old != nullptr ? env->GetArrayLength(old) : 0;
+    if (old_len < 0 ||
+        ctx->exempted_fds.size() > static_cast<size_t>(INT_MAX - old_len)) {
+      ZLOGE("JNI descriptor array is too large");
+      return;
     }
+    jint *values = old_len ? env->GetIntArrayElements(old, nullptr) : nullptr;
+    if (old_len && !values)
+      return;
+    for (jsize i = 0; i < old_len; ++i)
+      mark_allowed(ctx, values[i]);
     if (!ctx->exempted_fds.empty()) {
       jintArray arr = env->NewIntArray(
           static_cast<jsize>(old_len + ctx->exempted_fds.size()));
       if (arr != nullptr) {
-        if (old != nullptr) {
-          int *p = env->GetIntArrayElements(old, nullptr);
-          env->SetIntArrayRegion(arr, 0, old_len, p);
-          env->ReleaseIntArrayElements(old, p, JNI_ABORT);
-        }
+        if (values)
+          env->SetIntArrayRegion(arr, 0, old_len, values);
         env->SetIntArrayRegion(arr, old_len,
                                static_cast<jsize>(ctx->exempted_fds.size()),
                                ctx->exempted_fds.data());
@@ -711,6 +709,8 @@ void ctx_sanitize_fds(ZygiskContext *ctx) {
         *ctx->fds_to_ignore = arr;
       }
     }
+    if (values)
+      env->ReleaseIntArrayElements(old, values, JNI_ABORT);
   }
 
   if (DIR *d = opendir("/proc/self/fd")) {
@@ -1289,12 +1289,12 @@ struct JniHookRecord {
   yukiihook_c_hook *hook = nullptr;
   uint32_t mode = YUKIIHOOK_C_UNHOOK_RESTORE_BYTES;
   jclass clazz = nullptr;
-  std::string name;
-  std::string signature;
+  yukizygisk::CheckedString name;
+  yukizygisk::CheckedString signature;
   void *original = nullptr;
   void *replacement = nullptr;
 };
-std::vector<JniHookRecord> g_jni_hooks;
+yukizygisk::CheckedVector<JniHookRecord> g_jni_hooks;
 
 bool reflected_is_native(JNIEnv *env, jobject method) {
   if (method == nullptr || env->ExceptionCheck()) {
@@ -1339,8 +1339,13 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods,
     return;
   }
 
-  if (count > 0)
-    g_jni_hooks.reserve(g_jni_hooks.size() + static_cast<size_t>(count));
+  if (count > 0 && !g_jni_hooks.try_reserve_extra(static_cast<size_t>(count))) {
+    env->DeleteLocalRef(clazz);
+    for (int i = 0; i < count; ++i)
+      methods[i].fnPtr = nullptr;
+    ZLOGE("JNI record allocation failed");
+    return;
+  }
 
   for (int i = 0; i < count; ++i) {
     JNINativeMethod &m = methods[i];
@@ -1406,25 +1411,31 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods,
                                   : yukizygisk::connector::install_direct(
                                         orig, m.fnPtr, &record.hook);
     if (tramp != nullptr) {
-      g_jni_hooks.push_back(std::move(record));
+      g_jni_hooks.emplace_reserved(std::move(record));
       m.fnPtr = tramp;
       ZLOGI("inline-hooked %s @orig=%p tramp=%p", m.name, orig, tramp);
       continue;
     }
 
+    if (!record.name.try_assign(m.name) ||
+        !record.signature.try_assign(m.signature)) {
+      m.fnPtr = nullptr;
+      ZLOGE("JNI name allocation failed");
+      continue;
+    }
     record.clazz = reinterpret_cast<jclass>(env->NewGlobalRef(clazz));
     if (record.clazz == nullptr) {
       env->ExceptionClear();
       m.fnPtr = nullptr;
       continue;
     }
-    record.name = m.name;
-    record.signature = m.signature;
-    g_jni_hooks.push_back(std::move(record));
+    g_jni_hooks.emplace_reserved(std::move(record));
     m.fnPtr = entry;
     const jint registered = env->RegisterNatives(clazz, &m, 1);
     if (registered != JNI_OK || env->ExceptionCheck()) {
       env->ExceptionClear();
+      env->DeleteGlobalRef(g_jni_hooks.back().clazz);
+      g_jni_hooks.pop_back();
       ZLOGE("RegisterNatives failed for %s", m.name);
       m.fnPtr = nullptr;
     } else {
@@ -1630,61 +1641,54 @@ bool zygisk_hook_bootstrap(const char *self_path) {
         g_fork_inline_hook != nullptr ||
         g_strdup_diagnostic.stage >= yukiplt::OperationStage::kCommit)
       return false;
-    try {
-      auto image = find_unique_image("libandroid_runtime.so");
-      if (!image) {
-        ZLOGE("bootstrap image: %s", yukiplt::error_name(image.error().code));
-        return false;
-      }
-      g_runtime_image = std::move(image.value());
-      g_runtime_ready = true;
-      void *fork_target =
-          resolve_import_target_readonly(g_runtime_image, "fork");
-      if (fork_target == nullptr)
-        fork_target = dlsym(RTLD_DEFAULT, "fork");
-      if (fork_target == nullptr) {
-        ZLOGE("bootstrap fork target not found");
-        return false;
-      }
-      void *fork_tramp = yukizygisk::connector::install_direct(
-          fork_target, reinterpret_cast<void *>(new_fork), &g_fork_inline_hook,
-          true);
-      if (fork_tramp == nullptr || g_fork_inline_hook == nullptr) {
-        ZLOGE("bootstrap fork inline hook failed: target=%p", fork_target);
-        return false;
-      }
-      g_fork_target_fn = reinterpret_cast<ForkFn>(fork_target);
-      g_fork_trampoline_fn = reinterpret_cast<ForkFn>(fork_tramp);
-      yukizygisk::plt_lifecycle::set_underlying_fork(g_fork_trampoline_fn);
+    auto image = find_unique_image("libandroid_runtime.so");
+    if (!image) {
+      ZLOGE("bootstrap image: %s", yukiplt::error_name(image.error().code));
+      return false;
+    }
+    g_runtime_image = std::move(image.value());
+    g_runtime_ready = true;
+    void *fork_target = resolve_import_target_readonly(g_runtime_image, "fork");
+    if (fork_target == nullptr)
+      fork_target = dlsym(RTLD_DEFAULT, "fork");
+    if (fork_target == nullptr) {
+      ZLOGE("bootstrap fork target not found");
+      return false;
+    }
+    void *fork_tramp = yukizygisk::connector::install_direct(
+        fork_target, reinterpret_cast<void *>(new_fork), &g_fork_inline_hook,
+        true);
+    if (fork_tramp == nullptr || g_fork_inline_hook == nullptr) {
+      ZLOGE("bootstrap fork inline hook failed: target=%p", fork_target);
+      return false;
+    }
+    g_fork_target_fn = reinterpret_cast<ForkFn>(fork_target);
+    g_fork_trampoline_fn = reinterpret_cast<ForkFn>(fork_tramp);
+    yukizygisk::plt_lifecycle::set_underlying_fork(g_fork_trampoline_fn);
 
-      const auto captured = yukizygisk::plt_lifecycle::capture_maps();
-      if (!captured.ok()) {
-        ZLOGE("bootstrap maps: %s errno=%d", yukiplt::error_name(captured.code),
-              captured.sys_errno);
-        rollback_fork_hook();
-        return false;
-      }
-      const yukiplt::HookRequest request{"strdup",
-                                         reinterpret_cast<void *>(new_strdup),
-                                         g_strdup.output_address()};
-      yukiplt::SlotReport slot;
-      auto result = yukiplt::hook_batch_nonnull_named_cached(
-          yukizygisk::plt_lifecycle::maps_cache(), g_runtime_image, &request, 1,
-          &slot, &g_strdup_diagnostic);
-      g_strdup_handle = std::move(result.handle);
-      yukizygisk::plt_lifecycle::set_recovery(
-          g_strdup_recovery, !result.ok() && g_strdup_handle.valid());
-      if (!result.ok()) {
-        ZLOGE("bootstrap hook: %s cause=%s errno=%d",
-              yukiplt::error_name(result.error.code),
-              yukiplt::error_cause_name(g_strdup_diagnostic.cause),
-              result.error.sys_errno);
-        rollback_fork_hook();
-        return false;
-      }
-    } catch (...) {
+    const auto captured = yukizygisk::plt_lifecycle::capture_maps();
+    if (!captured.ok()) {
+      ZLOGE("bootstrap maps: %s errno=%d", yukiplt::error_name(captured.code),
+            captured.sys_errno);
       rollback_fork_hook();
-      ZLOGE("bootstrap preparation failed");
+      return false;
+    }
+    const yukiplt::HookRequest request{"strdup",
+                                       reinterpret_cast<void *>(new_strdup),
+                                       g_strdup.output_address()};
+    yukiplt::SlotReport slot;
+    auto result = yukiplt::hook_batch_nonnull_named_cached(
+        yukizygisk::plt_lifecycle::maps_cache(), g_runtime_image, &request, 1,
+        &slot, &g_strdup_diagnostic);
+    g_strdup_handle = std::move(result.handle);
+    yukizygisk::plt_lifecycle::set_recovery(
+        g_strdup_recovery, !result.ok() && g_strdup_handle.valid());
+    if (!result.ok()) {
+      ZLOGE("bootstrap hook: %s cause=%s errno=%d",
+            yukiplt::error_name(result.error.code),
+            yukiplt::error_cause_name(g_strdup_diagnostic.cause),
+            result.error.sys_errno);
+      rollback_fork_hook();
       return false;
     }
   }
@@ -1710,8 +1714,7 @@ bool zygisk_exempt_fd(int fd) {
     return true;
   if (g_ctx->fds_to_ignore == nullptr)
     return false;
-  g_ctx->exempted_fds.push_back(fd);
-  return true;
+  return g_ctx->exempted_fds.try_push_back(fd);
 }
 
 bool zygisk_specialize_fully_inline_hooked() {
@@ -1765,12 +1768,12 @@ bool zygisk_release_hook_storage() {
       g_fork_callbacks.load(std::memory_order_acquire) != 0 ||
       g_art_callbacks.load(std::memory_order_acquire) != 0)
     return false;
-  std::vector<JniHookRecord>().swap(g_jni_hooks);
-  std::string().swap(g_runtime_image.path);
-  std::string().swap(g_art_image.path);
+  yukizygisk::CheckedVector<JniHookRecord>().swap(g_jni_hooks);
+  g_runtime_image.path = decltype(g_runtime_image.path){};
+  g_art_image.path = decltype(g_art_image.path){};
   if (g_ctx != nullptr) {
-    std::vector<bool>().swap(g_ctx->allowed_fds);
-    std::vector<int>().swap(g_ctx->exempted_fds);
+    yukizygisk::CheckedBitmap().swap(g_ctx->allowed_fds);
+    yukizygisk::CheckedVector<int>().swap(g_ctx->exempted_fds);
     g_ctx = nullptr;
   }
   return true;

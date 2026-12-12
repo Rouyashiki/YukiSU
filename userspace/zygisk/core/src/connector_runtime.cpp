@@ -75,7 +75,8 @@ uint8_t discard_cow_adapter(uintptr_t addr, const void *patched,
 }
 #endif
 
-yukiconnector_c_runtime *ensure_runtime() noexcept {
+yukiconnector_c_runtime *
+ensure_runtime(yukiconnector_c_error_info *error = nullptr) noexcept {
   if (auto *rt = g_runtime.load(std::memory_order_acquire))
     return rt;
   ScopedInitLock guard;
@@ -101,7 +102,7 @@ yukiconnector_c_runtime *ensure_runtime() noexcept {
 #endif
 
   yukiconnector_c_runtime *created = nullptr;
-  if (yukiconnector_c_create(&cfg, &created, nullptr) != YUKICONNECTOR_C_OK ||
+  if (yukiconnector_c_create(&cfg, &created, error) != YUKICONNECTOR_C_OK ||
       created == nullptr)
     return nullptr;
   g_runtime.store(created, std::memory_order_release);
@@ -282,15 +283,23 @@ bool drain_and_check_idle(bool single_threaded) noexcept {
          0;
 }
 
-bool enumerate_image_symbols(const yukiihook_c_image_view &view,
-                             uint32_t resolve_flags,
-                             yukiihook_c_symbol_visit_fn visitor,
-                             void *user_data) noexcept {
-  if (visitor == nullptr || !ensure_initialized())
-    return false;
+int32_t enumerate_image_symbols(const yukiihook_c_image_view &view,
+                                uint32_t resolve_flags,
+                                yukiihook_c_symbol_visit_fn visitor,
+                                void *user_data,
+                                yukiconnector_c_error_info &error) noexcept {
+  yukiconnector_c_error_info_init(&error);
+  if (!visitor) {
+    error.status = YUKICONNECTOR_C_NULL_POINTER;
+    return error.status;
+  }
+  if (!ensure_runtime(&error)) {
+    if (error.status == YUKICONNECTOR_C_OK)
+      error.status = YUKICONNECTOR_C_NOT_ACTIVE;
+    return error.status;
+  }
   return yukiconnector_c_enumerate_image_symbols(&view, resolve_flags, visitor,
-                                                 user_data,
-                                                 nullptr) == YUKICONNECTOR_C_OK;
+                                                 user_data, &error);
 }
 #endif
 

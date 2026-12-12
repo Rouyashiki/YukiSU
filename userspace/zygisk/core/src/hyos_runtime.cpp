@@ -1,4 +1,5 @@
 #include "hyos_runtime.hpp"
+#include "checked_storage.hpp"
 #include "linker_runtime.hpp"
 #include "plt_lifecycle.hpp"
 #include <yukiconnector.hpp>
@@ -18,9 +19,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <string_view>
-#include <vector>
+#include <type_traits>
+#include <utility>
 
 namespace yukizygisk::hyos {
 namespace {
@@ -57,7 +58,7 @@ struct RegisteredModule {
   const linker::Library *library;
 };
 
-std::vector<RegisteredModule> g_modules;
+CheckedVector<RegisteredModule> g_modules;
 
 yukiplt::NamedImage g_target_image{};
 yukiplt::HookHandle g_hook_handle;
@@ -225,8 +226,10 @@ int register_module(const void *module_pointer) {
       module->onAppSpecialized == nullptr)
     return ZN_FAILED;
 
-  g_modules.push_back({*module, g_registering_binding, g_registering_library});
-  return ZN_SUCCESS;
+  return g_modules.try_push_back(
+             {*module, g_registering_binding, g_registering_library})
+             ? ZN_SUCCESS
+             : ZN_FAILED;
 }
 
 const ZygiskNextRuntime g_runtime = {
@@ -274,28 +277,25 @@ bool initialize(OpenControlSessionFn open_control_session,
   yukizygisk::plt_lifecycle::Operation operation;
   if (!operation)
     return false;
-  try {
-    auto images = yukiplt::find_images(
-        {yukiplt::ImageMatch::kMainExecutable, nullptr, 0});
-    if (!images || images.value().size() != 1)
-      return false;
-    char executable[512];
-    const ssize_t length =
-        readlink("/proc/self/exe", executable, sizeof(executable));
-    if (length <= 0 || static_cast<size_t>(length) >= sizeof(executable) ||
-        std::string_view(executable, static_cast<size_t>(length)) !=
-            kSpawnerPath)
-      return false;
-    g_target_image = std::move(images.value().front());
-    g_available = true;
-    g_registration_open = true;
-    ZLOGI("HyperOS Rust Runtime detected at %p",
-          reinterpret_cast<void *>(g_target_image.image.load_bias));
-    return true;
-  } catch (...) {
-    ZLOGE("HyperOS discovery failed");
+  // The SDK reports allocation failures in Result. Moving the owned result
+  // into the existing record must not allocate.
+  static_assert(std::is_nothrow_move_assignable_v<yukiplt::NamedImage>);
+  auto images =
+      yukiplt::find_images({yukiplt::ImageMatch::kMainExecutable, nullptr, 0});
+  if (!images || images.value().size() != 1)
     return false;
-  }
+  char executable[512];
+  const ssize_t length =
+      readlink("/proc/self/exe", executable, sizeof(executable));
+  if (length <= 0 || static_cast<size_t>(length) >= sizeof(executable) ||
+      std::string_view(executable, static_cast<size_t>(length)) != kSpawnerPath)
+    return false;
+  g_target_image = std::move(images.value()[0]);
+  g_available = true;
+  g_registration_open = true;
+  ZLOGI("HyperOS Rust Runtime detected at %p",
+        reinterpret_cast<void *>(g_target_image.image.load_bias));
+  return true;
 #endif
 }
 
@@ -310,7 +310,7 @@ bool release_idle_storage() {
   g_report_callback = nullptr;
   g_recover_plt = nullptr;
   end_module_registration();
-  std::vector<RegisteredModule>().swap(g_modules);
+  CheckedVector<RegisteredModule>().swap(g_modules);
   g_target_image = {};
   return true;
 }

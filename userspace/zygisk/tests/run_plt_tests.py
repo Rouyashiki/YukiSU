@@ -6,6 +6,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+EMBEDDED_FLAGS = ('-fno-exceptions', '-fno-rtti', '-DYUKIPLT_EMBEDDED=1')
+
+
+def embedded_plt_sources(vendor):
+    return sorted((vendor / 'src').glob('*.cpp'))
+
 
 def native_source(core):
     source = (core / 'yukizncore.cpp').read_text()
@@ -26,7 +32,8 @@ def build_companion_test(root, build, compiler, flags, runner):
     connector = core.parent.parent / 'third_party/yukiconnector'
     binary = build / 'native_companion_test'
     subprocess.run([*compiler, '-std=c++17', '-O1', '-g', '-pthread',
-                    '-DYUKICONNECTOR_STATIC=1', '-DYUKICONNECTOR_HAS_LINKER=1', *flags,
+                    '-DYUKICONNECTOR_STATIC=1', '-DYUKICONNECTOR_HAS_LINKER=1',
+                    *flags, *EMBEDDED_FLAGS,
                     '-I' + str(core), '-I' + str(build),
                     '-I' + str(connector / 'include'),
                     '-I' + str(connector / 'third_party/yukiihook/include'),
@@ -45,16 +52,17 @@ def build_archive(root, build, compiler, flags, export_lifecycle=False):
     (build / 'plt_batch.inc').write_text(
         adapter[adapter.index('yukiplt::HookResult hook_batch('):
                 adapter.rindex('} // namespace yukizygisk::linker')])
-    common = [*compiler, '-std=c++17', '-O1', '-g', '-fPIC', '-fexceptions',
+    common = [*compiler, '-std=c++17', '-O1', '-g', '-fPIC', *flags, *EMBEDDED_FLAGS,
+              '-fno-builtin-malloc', '-DYUKIZYGISK_REQUIRE_NO_EXCEPTIONS=1',
               '-pthread', '-DYUKICONNECTOR_STATIC=1', '-DYUKICONNECTOR_HAS_LINKER=0',
               '-DYUKICONNECTOR_HAS_PLT=1', '-DYUKICONNECTOR_HAS_IHOOK=0',
-              '-DYUKICONNECTOR_ENABLE_RAW_ATFORK=0', '-DYUKIPLT_STATIC=1', *flags,
+              '-DYUKICONNECTOR_ENABLE_RAW_ATFORK=0', '-DYUKIPLT_STATIC=1',
               '-I' + str(core), '-I' + str(build), '-I' + str(connector / 'include'),
               '-I' + str(connector / 'src'), '-I' + str(vendor / 'include'),
               '-I' + str(connector / 'third_party/yukiihook/include'),
               '-I' + str(connector / 'third_party/yukilinker/include')]
     connector_sources = sorted((connector / 'src').glob('*.cpp'))
-    sources = [*sorted((vendor / 'src').glob('*.cpp')), *connector_sources,
+    sources = [*embedded_plt_sources(vendor), *connector_sources,
                core / 'connector_runtime.cpp', core / 'plt_lifecycle.cpp',
                core / 'process_maps.cpp', core / 'core_bindings.cpp',
                root / 'userspace/zygisk/tests/linker_runtime_stub.cpp']
@@ -103,16 +111,105 @@ extern "C" bool fixture_retire_plt() {
                     '-o', build / 'libyz_plt_backend.so'], check=True)
 
 
-def build_tests(root, build, compiler, flags, runner):
+def build_symbol_table_test(root, build, compiler, flags, runner):
+    connector = root / 'userspace/zygisk/third_party/yukiconnector'
+    test = build / 'zn_symbol_table_test'
+    subprocess.run([*compiler, '-std=c++17', '-O1', '-g', *flags, '-fno-exceptions',
+                    '-fno-rtti', '-UNDEBUG', '-DYUKICONNECTOR_HAS_LINKER=0',
+                    '-DYUKICONNECTOR_HAS_PLT=0', '-DYUKICONNECTOR_HAS_IHOOK=1',
+                    '-I' + str(root), '-I' + str(connector / 'include'),
+                    '-I' + str(connector / 'third_party/yukiihook/include'),
+                    root / 'userspace/zygisk/tests/zn_symbol_table_test.cpp',
+                    '-o', test], check=True)
+    subprocess.run([*runner, test], check=True, timeout=15)
+
+
+def build_plt_results_test(root, build, compiler, flags, runner):
+    core = root / 'userspace/zygisk/core/src'
+    plt_include = root / 'userspace/zygisk/third_party/yukiconnector/third_party/yukiplt/include'
+    for mode, options in (
+            ('embedded', EMBEDDED_FLAGS),
+            ('sdk', ['-fno-exceptions', '-fno-rtti']),
+            ('host_exceptions', ['-fexceptions'])):
+        plt_results = build / ('plt_results_' + mode)
+        subprocess.run([*compiler, '-std=c++17', '-O1', '-g', *flags, *options,
+                        '-UNDEBUG', '-DYUKIPLT_STATIC=1', '-I' + str(root),
+                        '-I' + str(core), '-I' + str(plt_include),
+                        root / 'userspace/zygisk/tests/plt_results_test.cpp',
+                        '-o', plt_results], check=True)
+        subprocess.run([*runner, plt_results], check=True, timeout=15)
+
+
+def build_request_storage_test(root, build, compiler, flags, runner):
+    build.mkdir(parents=True, exist_ok=True)
+    zygisk = root / 'userspace/zygisk'
+    source = (zygisk / 'core/src/core.cpp').read_text()
+    types = source[source.index('struct ModulePltRequest {'):source.index('struct Module {')]
+    same = source.index('bool same_module_image(')
+    (build / 'request_storage_types.inc').write_text(
+        types + source[same:source.index('\n}', same) + 2] + '\n')
+    commit = source.index('bool api_plt_hook_commit()')
+    start = source.index('  yukizygisk::CheckedVector<std::unique_ptr<ModulePltGroup>> groups;',
+                         commit)
+    # Only copy the local preparation up through the final capacity check.
+    prepare = source[start:source.index('  const auto captured =', start)]
+    if not prepare.rstrip().endswith('if (!module->plt_groups.try_reserve_extra(groups.size()))\n'
+                                     '    return false;'):
+        raise ValueError('Unexpected end of request storage preparation')
+    (build / 'request_storage_prepare.inc').write_text(prepare)
+    binary = build / 'request_storage_test'
+    subprocess.run([*compiler, '-std=c++17', '-O1', '-g', *flags, *EMBEDDED_FLAGS,
+                    '-DYUKIPLT_STATIC=1', '-DYUKIZYGISK_REQUIRE_NO_EXCEPTIONS=1',
+                    '-fno-builtin-malloc', '-fno-builtin-free',
+                    '-Wl,--wrap=malloc', '-Wl,--wrap=free',
+                    '-I' + str(root), '-I' + str(build),
+                    '-I' + str(zygisk / 'third_party/yukiconnector/third_party/yukiplt/include'),
+                    zygisk / 'tests/request_storage_test.cpp', '-o', binary], check=True)
+    subprocess.run([*runner, binary], check=True, timeout=15)
+
+
+def build_storage_tests(root, build, compiler, flags, runner):
     build.mkdir(parents=True, exist_ok=True)
     core = root / 'userspace/zygisk/core/src'
+    storage_flags = ['-std=c++17', '-O1', '-g', *flags, '-fno-exceptions',
+                     '-fno-rtti', '-UNDEBUG', '-fno-builtin-malloc', '-Wl,--wrap=malloc']
+    storage_test = build / 'checked_storage_test'
+    subprocess.run([*compiler, *storage_flags, '-I' + str(root), '-pthread',
+                    '-fno-builtin-posix_memalign', '-Wl,--wrap=posix_memalign',
+                    root / 'userspace/zygisk/tests/checked_storage_test.cpp',
+                    '-o', storage_test], check=True)
+    subprocess.run([*runner, storage_test], check=True, timeout=15)
+    bitmap_test = build / 'checked_bitmap_test'
+    subprocess.run([*compiler, *storage_flags, '-I' + str(root),
+                    root / 'userspace/zygisk/tests/checked_bitmap_test.cpp',
+                    '-o', bitmap_test], check=True)
+    subprocess.run([*runner, bitmap_test], check=True, timeout=15)
+    batch_test = build / 'batch_storage_test'
+    subprocess.run([*compiler, *storage_flags, '-I' + str(root),
+                    root / 'userspace/zygisk/tests/batch_storage_test.cpp',
+                    '-o', batch_test], check=True)
+    subprocess.run([*runner, batch_test], check=True, timeout=15)
+    owners_test = build / 'checked_owners_test'
+    plt_include = root / 'userspace/zygisk/third_party/yukiconnector/third_party/yukiplt/include'
+    subprocess.run([*compiler, *storage_flags, '-I' + str(root), '-I' + str(plt_include),
+                    root / 'userspace/zygisk/tests/checked_owners_test.cpp',
+                    '-o', owners_test], check=True)
+    subprocess.run([*runner, owners_test], check=True, timeout=15)
+    build_request_storage_test(root, build, compiler, flags, runner)
+    build_plt_results_test(root, build, compiler, flags, runner)
+    build_symbol_table_test(root, build, compiler, flags, runner)
     maps_test = build / 'process_maps_test'
-    subprocess.run([*compiler, '-std=c++17', '-O1', '-g', *flags,
+    subprocess.run([*compiler, *storage_flags,
                     '-I' + str(core), root / 'userspace/zygisk/tests/process_maps_test.cpp',
                     core / 'process_maps.cpp', '-Wl,--wrap=fopen',
                     '-Wl,--wrap=fopen64', '-o', maps_test], check=True)
     subprocess.run([*runner, maps_test], check=True, timeout=15)
     build_companion_test(root, build, compiler, flags, runner)
+
+
+def build_tests(root, build, compiler, flags, runner):
+    build_storage_tests(root, build, compiler, flags, runner)
+    core = root / 'userspace/zygisk/core/src'
     tests = Path(__file__).parent
     module = (core / 'core.cpp').read_text()
     declarations = module[module.index('struct ModulePltRequest {'):module.index('struct Module {')]
@@ -149,7 +246,7 @@ int main(int n, char **v) {
                 '-Wl,--wrap=pthread_mutex_lock', '-Wl,--wrap=clock_gettime',
                 '-Wl,--wrap=__clock_gettime64',
                 '-Wl,--wrap=pthread_key_create', '-Wl,--wrap=pthread_key_delete',
-                '-Wl,--wrap=' + ('_Znwj' if 'arm-linux' in str(compiler) else '_Znwm')]
+                '-Wl,--wrap=malloc']
     subprocess.run([*common, *wrapping, '-shared', '-Dmain=fixture_main', '-I' + str(build),
                     tests / 'plt_state_test.cpp', build / 'entry.cpp', *objects, *links,
                     '-Wl,-Bsymbolic-functions', '-ldl', '-o', library], check=True)
@@ -173,7 +270,7 @@ int main(int n, char **v) {
             finally:
                 os.close(fd)
         plt_objects = [build / (source.stem + '.o')
-                       for source in sorted((connector / 'third_party/yukiplt/src').glob('*.cpp'))]
+                       for source in embedded_plt_sources(connector / 'third_party/yukiplt')]
         plt_objects.append(build / 'process_maps.o')
         ihook = connector / 'third_party/yukiihook'
         ihook_defs = [
@@ -213,16 +310,21 @@ int main(int n, char **v) {
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--qemu', action='store_true')
+    parser.add_argument('--storage-only', action='store_true',
+                        help='Run the standalone storage, result and symbol table checks only.')
     args = parser.parse_args()
+    suite = build_storage_tests if args.storage_only else build_tests
     root = Path(__file__).resolve().parents[3]
     with tempfile.TemporaryDirectory(prefix='yz-yukiplt-') as temporary:
-        build_tests(root, Path(temporary) / 'host', [os.environ.get('CXX', 'clang++')],
-                    ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'], [])
+        suite(root, Path(temporary) / 'host', [os.environ.get('CXX', 'clang++')],
+              ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'], [])
         if args.qemu:
             for arch, target in [('aarch64', 'aarch64-linux-gnu'), ('arm', 'arm-linux-gnueabihf')]:
-                namespace = ['unshare', '-Urpf', '--mount-proc'] if arch == 'arm' else []
-                build_tests(root, Path(temporary) / arch, [target + '-g++'], [],
-                            [*namespace, 'qemu-' + arch, '-L', '/usr/' + target])
+                namespace = []
+                if arch == 'arm' and not args.storage_only:
+                    namespace = ['unshare', '-Urpf', '--mount-proc']
+                suite(root, Path(temporary) / arch, [target + '-g++'], [],
+                      [*namespace, 'qemu-' + arch, '-L', '/usr/' + target])
 
 
 if __name__ == '__main__':

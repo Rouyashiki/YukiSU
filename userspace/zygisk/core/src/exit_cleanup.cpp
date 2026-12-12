@@ -90,7 +90,12 @@ bool resolve(detail::Services &services, int &error) {
     error = failure.system_error ? failure.system_error : ENOTSUP;
     return false;
   }
-  const auto maps = native_bionic::read_maps();
+  bool out_of_memory = false;
+  const auto maps = native_bionic::read_maps(&out_of_memory);
+  if (out_of_memory) {
+    error = ENOMEM;
+    return false;
+  }
   const File file(context.libc.path.c_str());
   struct stat identity{};
   if (file.get() < 0 || fstat(file.get(), &identity) != 0) {
@@ -151,14 +156,10 @@ Result compact() noexcept {
   const int saved_errno = errno;
   const uint64_t start = monotonic_us();
   Result result;
-  try {
-    detail::Services services;
-    if (resolve(services, result.error)) {
-      const int page = getpagesize();
-      result = detail::run(services, page > 0 ? static_cast<size_t>(page) : 0);
-    }
-  } catch (...) {
-    result.error = ENOMEM;
+  detail::Services services;
+  if (resolve(services, result.error)) {
+    const int page = getpagesize();
+    result = detail::run(services, page > 0 ? static_cast<size_t>(page) : 0);
   }
   const uint64_t finish = monotonic_us();
   if (start && finish >= start)

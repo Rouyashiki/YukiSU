@@ -166,37 +166,49 @@ int collect_libc(dl_phdr_info *info, size_t info_size, void *opaque) {
 
 } // namespace
 
-Maps read_maps() {
+Maps read_maps(bool *out_of_memory) {
   Maps maps;
   FILE *file = fopen("/proc/self/maps", "re");
-  if (file == nullptr)
+  if (file == nullptr) {
+    if (out_of_memory != nullptr)
+      *out_of_memory = errno == ENOMEM;
     return maps;
+  }
   char *line = nullptr;
   size_t capacity = 0;
-  bool valid = true;
-  while (getline(&line, &capacity, file) != -1) {
+  bool valid = false;
+  bool allocation_failed = false;
+  for (;;) {
+    if (getline(&line, &capacity, file) == -1) {
+      const int saved_errno = errno;
+      valid = feof(file) != 0 && ferror(file) == 0;
+      allocation_failed = !valid && saved_errno == ENOMEM;
+      break;
+    }
     unsigned long long start = 0, end = 0, offset = 0, inode = 0;
     unsigned int major_device = 0, minor_device = 0;
     char perms[5]{};
     if (sscanf(line, "%llx-%llx %4s %llx %x:%x %llu", &start, &end, perms,
                &offset, &major_device, &minor_device, &inode) != 7 ||
         start >= end || end > UINTPTR_MAX ||
-        (!maps.empty() && start < maps.back().end)) {
-      valid = false;
+        (!maps.empty() && start < maps.back().end))
+      break;
+    if (!maps.try_push_back(
+            {static_cast<uintptr_t>(start), static_cast<uintptr_t>(end), offset,
+             static_cast<uint64_t>(makedev(major_device, minor_device)), inode,
+             (perms[0] == 'r' ? PROT_READ : 0) |
+                 (perms[1] == 'w' ? PROT_WRITE : 0) |
+                 (perms[2] == 'x' ? PROT_EXEC : 0)})) {
+      allocation_failed = true;
       break;
     }
-    maps.push_back(
-        {static_cast<uintptr_t>(start), static_cast<uintptr_t>(end), offset,
-         static_cast<uint64_t>(makedev(major_device, minor_device)), inode,
-         (perms[0] == 'r' ? PROT_READ : 0) |
-             (perms[1] == 'w' ? PROT_WRITE : 0) |
-             (perms[2] == 'x' ? PROT_EXEC : 0)});
   }
-  const bool read_error = ferror(file) != 0;
+  if (out_of_memory != nullptr)
+    *out_of_memory = allocation_failed;
   free(line);
   const bool close_error = fclose(file) != 0;
-  if (!valid || read_error || close_error)
-    maps.clear();
+  if (!valid || close_error)
+    return {};
   return maps;
 }
 
@@ -223,10 +235,16 @@ bool find_caller(const LoaderApi &api, const Maps &maps,
   if (!S_ISREG(st.st_mode) || st.st_size <= 0)
     return fail(failure, Error::IdentityMismatch);
   const std::string_view name(provider.dli_fname, path_size);
-  if (name.substr(name.find_last_of('/') + 1) != "libc.so")
+  auto basename = name;
+  const size_t slash = name.find_last_of('/');
+  if (slash != std::string_view::npos)
+    basename.remove_prefix(slash + 1);
+  if (basename != "libc.so")
     return fail(failure, Error::IdentityMismatch);
-  const Object expected{identity_of(st), std::string(name), 0,
-                        reinterpret_cast<uintptr_t>(provider.dli_fbase)};
+  Object expected{
+      identity_of(st), {}, 0, reinterpret_cast<uintptr_t>(provider.dli_fbase)};
+  if (!expected.path.try_assign(name))
+    return fail(failure, Error::AnchorUnavailable, ENOMEM);
   context.reference = code_address(reinterpret_cast<uintptr_t>(libc_symbol));
   bool found_reference = false;
   for (const auto &map : maps) {
@@ -299,14 +317,20 @@ bool validate_context(const CallerContext &context, const Maps &maps,
 }
 
 bool prepare_caller(CallerContext &context, Failure &failure) {
-  const auto maps = read_maps();
+  bool out_of_memory = false;
+  const auto maps = read_maps(&out_of_memory);
   if (maps.empty())
-    return fail(failure, Error::MapsUnavailable);
+    return fail(failure, Error::MapsUnavailable, out_of_memory ? ENOMEM : 0);
   LoaderApi api;
-  return resolve_loader(maps, api, failure) &&
-         find_caller(api, maps, reinterpret_cast<const void *>(getpid), context,
-                     failure) &&
-         validate_context(context, read_maps(), failure);
+  if (!resolve_loader(maps, api, failure) ||
+      !find_caller(api, maps, reinterpret_cast<const void *>(getpid), context,
+                   failure))
+    return false;
+  const bool valid =
+      validate_context(context, read_maps(&out_of_memory), failure);
+  if (out_of_memory)
+    failure.system_error = ENOMEM;
+  return valid;
 }
 
 LoadResult load(const char *path, int flags, const android_dlextinfo &ext) {
@@ -321,8 +345,9 @@ LoadResult load(const char *path, int flags, const android_dlextinfo &ext) {
   if (result.handle == nullptr) {
     const int saved_errno = errno;
     const char *error = dlerror();
-    result.loader_error = error != nullptr ? error : "no linker error";
-    fail(result.failure, Error::LoaderFailure, saved_errno);
+    const bool copied = result.loader_error.try_assign(
+        error != nullptr ? error : "no linker error");
+    fail(result.failure, Error::LoaderFailure, copied ? saved_errno : ENOMEM);
   }
   return result;
 }

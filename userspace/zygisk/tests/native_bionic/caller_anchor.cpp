@@ -435,8 +435,8 @@ int main() {
   CHECK(result.failure.error == Error::LoaderFailure &&
         result.failure.system_error == ENOENT);
   dlerror();
-  CHECK(result.loader_error.find("yz-deliberately-absent") !=
-        std::string::npos);
+  CHECK(result.loader_error.view().find("yz-deliberately-absent") !=
+        std::string_view::npos);
   CHECK(wrapper_calls == 0);
   loader_error = false;
   wrong_provider = true;

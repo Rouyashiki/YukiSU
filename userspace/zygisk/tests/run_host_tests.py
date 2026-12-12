@@ -173,6 +173,10 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-') as temporary:
     note_start = daemon_src.index('void note_reported_zygote_module(')
     note_fn = daemon_src[note_start:daemon_src.index('\n}', note_start) + 2]
     (build / 'note_reported.inc').write_text(note_fn)
+    core_src = (root / 'userspace/zygisk/core/src/core.cpp').read_text()
+    record_start = core_src.index('void record_module_outcome(')
+    (build / 'record_outcome.inc').write_text(
+        core_src[record_start:core_src.index('\n}', record_start) + 2])
 
     child_fast_path_test = build / 'child_fast_path_test.cpp'
     child_fast_path_test.write_text(r'''
@@ -181,8 +185,10 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-') as temporary:
 #include <cerrno>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "uapi/yukizygisk.h"
+#include "userspace/zygisk/core/src/checked_storage.hpp"
 #include "userspace/zygisk/core/src/log.hpp"
 #include "userspace/zygisk/daemon/zygiskd.hpp"
 #include "userspace/zygisk/endpoint.hpp"
@@ -212,8 +218,30 @@ static uint64_t g_reported_success_mask_low64 = 0;
 static uint64_t g_reported_catalog_cookie = 0;
 #include "note_reported.inc"
 
+using Outcomes = yukizygisk::CheckedVector<zygiskd::ZygoteModuleOutcome>;
+static Outcomes g_pending_module_outcomes;
+static uint32_t g_monitor_zygote_generation = 9;
+static unsigned fallback_count = 0;
+static bool fail_next_allocation = false;
+
+extern "C" void *__real_malloc(std::size_t) noexcept;
+extern "C" void *__wrap_malloc(std::size_t size) noexcept {
+  if (fail_next_allocation) {
+    fail_next_allocation = false;
+    return nullptr;
+  }
+  return __real_malloc(size);
+}
+
+static void zd_report_zygote_module(const char *module_id, uint8_t state) {
+  assert(std::string_view(module_id) == "m2");
+  assert(state == YZ_RUNTIME_STATE_INJECTED);
+  ++fallback_count;
+}
+#include "record_outcome.inc"
+
 static bool should_skip_finish_batch(
-    const std::vector<zygiskd::ZygoteModuleOutcome> &outcomes, bool restore,
+    const Outcomes &outcomes, bool restore,
     uint32_t gen, uint64_t cookie, const yz_child_snapshot &snap) {
   if (restore || gen == 0 || cookie == 0)
     return false;
@@ -254,10 +282,21 @@ int main() {
   snap.catalog_cookie = 0xabcULL;
   snap.reported_zygote_generation = 9;
   snap.reported_success_mask_low64 = (1ULL << 0) | (1ULL << 2);
-  std::vector<zygiskd::ZygoteModuleOutcome> outcomes{
-      {0, YZ_RUNTIME_STATE_INJECTED, {}, "m0"},
-      {2, YZ_RUNTIME_STATE_INJECTED, {}, "m2"},
-  };
+  assert(g_pending_module_outcomes.try_reserve(1));
+  record_module_outcome(0, "m0", YZ_RUNTIME_STATE_INJECTED);
+  assert(g_pending_module_outcomes.size() == 1 && fallback_count == 0);
+  fail_next_allocation = true;
+  record_module_outcome(2, "m2", YZ_RUNTIME_STATE_INJECTED);
+  assert(!fail_next_allocation && fallback_count == 1);
+  assert(g_pending_module_outcomes.size() == 1);
+  assert(g_pending_module_outcomes[0].id == 0);
+  assert(std::string_view(g_pending_module_outcomes[0].module_id) == "m0");
+  record_module_outcome(2, "m2", YZ_RUNTIME_STATE_INJECTED);
+  Outcomes outcomes;
+  outcomes.swap(g_pending_module_outcomes);
+  assert(g_pending_module_outcomes.empty() && fallback_count == 1);
+  assert(outcomes.size() == 2 && outcomes[1].id == 2);
+  assert(std::string_view(outcomes[1].module_id) == "m2");
   assert(should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
   assert(!should_skip_finish_batch(outcomes, true, 9, 0xabcULL, snap));
   assert(!should_skip_finish_batch(outcomes, false, 8, 0xabcULL, snap));
@@ -292,6 +331,7 @@ int main() {
     run(compiler, *flags, '-I' + str(build),
         '-I' + str(root / 'userspace/zygisk/core/src'),
         '-DYUKIZYGISK_RUNTIME_LOG=1', '-DYUKIZYGISK_LOG_SOURCE=1',
+        '-fno-builtin-malloc', '-Wl,--wrap=malloc',
         str(child_fast_path_test),
         str(root / 'userspace/zygisk/core/src/runtime_log.cpp'),
         '-o', str(child_fast_path_bin))
