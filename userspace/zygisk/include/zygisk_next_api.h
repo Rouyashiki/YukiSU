@@ -31,6 +31,8 @@ struct ZygiskNextAPI {
                  void **original);
   int (*inlineHook)(void *target, void *addr, void **original);
   int (*inlineUnhook)(void *target);
+  // Resolves loader-owned images, including the process-lifetime linker.
+  // An unmatched address retries path. Plain file mappings return ENOENT.
   struct ZnSymbolResolver *(*newSymbolResolver)(const char *path,
                                                 void *base_addr);
   void (*freeSymbolResolver)(struct ZnSymbolResolver *resolver);

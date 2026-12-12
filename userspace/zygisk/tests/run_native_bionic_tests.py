@@ -16,7 +16,7 @@ def main():
     parser.add_argument('--cmake', default='cmake')
     parser.add_argument('--ninja', default='ninja')
     parser.add_argument('--linker-source', type=Path)
-    parser.add_argument('--mode', type=int, choices=range(14))
+    parser.add_argument('--mode', type=int, choices=range(15))
     parser.add_argument('--abi', choices=('32', '64', 'all'), default='all')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--ndk', type=Path)

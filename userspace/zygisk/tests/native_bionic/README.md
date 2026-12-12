@@ -62,6 +62,10 @@ unload through the production module lifecycle.
 The emulated-TLS fixture advertises an unsupported CFI slowpath to exercise a
 pre-execution compatibility refusal and one SYSTEM retry independently of the
 SDK's emulated-TLS support. Retained and failed-close states keep their ownership records.
+Mode 14 loads that fixture through the native ZN entry and requires a completion
+counter for system symbol resolution by address, path and fallback, owned results
+after unload, and concurrent unload. It also rejects an ELF with only its first
+page mapped while retaining lookup of the process-lifetime linker.
 Production module fallbacks must be collected separately during device tests.
 
 Exception fixtures use separately compiled exception-enabled SYSTEM modules.

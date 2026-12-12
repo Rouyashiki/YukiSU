@@ -431,6 +431,12 @@ void run(const char *directory, const char *core_name, bool native,
            "retains published state");
       return;
     }
+    if (strcmp(module_name, "emutls") == 0) {
+      assert(control.system_symbols_completed == 1);
+      puts("PASS native SYSTEM symbols, partial ELF rejection and concurrent "
+           "unload");
+      return;
+    }
     assert(control.module_probe && control.module_probe());
     if (native) {
       unsigned active = 1;
@@ -469,7 +475,7 @@ void run(const char *directory, const char *core_name, bool native,
 int main(int argc, char **argv) {
   assert(argc == 2 || argc == 3);
   const char *selected = getenv("YUKIZYGISK_INTEGRATION_MODE");
-  const int modes = 14;
+  const int modes = 15;
   for (int mode = 0; mode < modes; ++mode) {
     if (selected && mode != atoi(selected))
       continue;
@@ -485,7 +491,8 @@ int main(int argc, char **argv) {
       else
         snprintf(core, sizeof(core), "lib%s%zu.so",
                  mode == 1 ? "zygisk" : "yukizncore", sizeof(void *) * 8);
-      const char *module_name = mode == 12   ? "exception"
+      const char *module_name = mode == 14   ? "emutls"
+                                : mode == 12 ? "exception"
                                 : mode == 11 ? "private_ifunc"
                                 : mode == 3 || mode == 8 || mode == 10
                                     ? "private"

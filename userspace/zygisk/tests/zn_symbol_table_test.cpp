@@ -1,3 +1,4 @@
+#include "userspace/zygisk/core/src/zn_image_scope.hpp"
 #include "userspace/zygisk/core/src/zn_symbol_table.hpp"
 
 #include <array>
@@ -8,6 +9,8 @@
 #include <cstring>
 #include <new>
 #include <string_view>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <utility>
 
 extern "C" bool zn_throw_symbol_bad_alloc(const char *, void *, size_t, void *);
@@ -232,6 +235,60 @@ void test_no_valid_rows() {
   api_for_each_symbols(nullptr, verify_row, &none);
   api_free_symbol_resolver(nullptr);
 }
+
+void test_image_scope() {
+  const auto bytes = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  void *image = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  check(image != MAP_FAILED);
+  std::memcpy(image, "borrowed-dynamic-symbol", 24);
+  bool inside = false;
+  auto iterate = [&](int (*visit)(dl_phdr_info *, size_t, void *),
+                     void *data) noexcept {
+    inside = true;
+    const int result = visit(nullptr, 0, data);
+    inside = false;
+    // Model an unload immediately after the system loader drops its lock.
+    check(munmap(image, bytes) == 0);
+    return result;
+  };
+  yukiconnector_c_error_info error{};
+  std::unique_ptr<ZnSymbolResolver> result;
+  auto materialize = [&]() noexcept {
+    check(inside);
+    result = create_symbol_table(
+        {}, 0, {},
+        [&](const yukiihook_c_image_view &, uint32_t,
+            yukiihook_c_symbol_visit_fn visit, void *data,
+            yukiconnector_c_error_info &) noexcept -> int32_t {
+          check(inside);
+          yukiihook_c_symbol_info symbol{};
+          symbol.struct_size = sizeof(symbol);
+          symbol.address = values.data();
+          visit(&symbol, static_cast<const char *>(image), nullptr, data);
+          return YUKICONNECTOR_C_OK;
+        },
+        error);
+    return result ? 0 : ENOMEM;
+  };
+  allocations = {};
+  check(yukizygisk::zn::with_system_image_scope(iterate, materialize) == 0);
+  check(!inside && result);
+  check(api_symbol_lookup(result.get(), "borrowed-dynamic-symbol", false,
+                          nullptr) == values.data());
+  auto empty = [](auto, void *) noexcept { return 0; };
+  check(yukizygisk::zn::with_system_image_scope(empty, materialize) == ENOENT);
+  auto failed = [](auto, void *) noexcept {
+    errno = EIO;
+    return -1;
+  };
+  check(yukizygisk::zn::with_system_image_scope(failed, materialize) == EIO);
+  auto invoke = [](auto callback, void *data) noexcept {
+    return callback(nullptr, 0, data);
+  };
+  check(yukizygisk::zn::with_system_image_scope(
+            invoke, []() noexcept { return ENOMEM; }) == ENOMEM);
+}
 } // namespace
 
 void *operator new(std::size_t size, const std::nothrow_t &) noexcept {
@@ -247,4 +304,5 @@ int main() {
   test_table();
   test_discard_partial_result();
   test_no_valid_rows();
+  test_image_scope();
 }

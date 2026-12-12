@@ -6,10 +6,15 @@
 #include "zygisk_next_api.h"
 #include <assert.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <link.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -113,8 +118,129 @@ void *module_thread(void *opaque) {
 }
 
 #if !MISSING_ENTRY
+#if FORCE_SYSTEM_FALLBACK
+struct SymbolUnloadRace {
+  unsigned running;
+  unsigned ready;
+  unsigned closes;
+};
+static void *race_system_unload(void *opaque) {
+  auto *race = static_cast<SymbolUnloadRace *>(opaque);
+  do {
+    void *handle =
+        dlopen("libintegration_dependency.so", RTLD_NOW | RTLD_LOCAL);
+    assert(handle);
+    assert(dlclose(handle) == 0);
+    __atomic_add_fetch(&race->closes, 1U, __ATOMIC_RELAXED);
+    __atomic_store_n(&race->ready, 1U, __ATOMIC_RELEASE);
+    sched_yield();
+  } while (__atomic_load_n(&race->running, __ATOMIC_ACQUIRE));
+  return nullptr;
+}
+static void test_partial_mapping(const ZygiskNextAPI *api, const char *path,
+                                 int fd) {
+  const size_t page = static_cast<size_t>(getpagesize());
+  const size_t span = 1U << 20;
+  void *mapping =
+      mmap(nullptr, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(mapping != MAP_FAILED);
+  assert(mmap(mapping, page, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0) ==
+         mapping);
+  const auto *eh = static_cast<const ElfW(Ehdr) *>(mapping);
+  assert(eh->e_phoff + eh->e_phnum * sizeof(ElfW(Phdr)) <= page);
+  const auto *phdr = reinterpret_cast<const ElfW(Phdr) *>(
+      static_cast<const char *>(mapping) + eh->e_phoff);
+  bool guarded_dynamic = false;
+  for (size_t i = 0; i < eh->e_phnum; ++i) {
+    if (phdr[i].p_type == PT_DYNAMIC) {
+      assert(phdr[i].p_vaddr >= page &&
+             phdr[i].p_vaddr + phdr[i].p_memsz <= span);
+      guarded_dynamic = true;
+    }
+  }
+  assert(guarded_dynamic);
+  errno = 0;
+  assert(api->newSymbolResolver(nullptr, mapping) == nullptr &&
+         errno == ENOENT);
+  errno = 0;
+  assert(api->newSymbolResolver(path, nullptr) == nullptr && errno == ENOENT);
+  assert(munmap(mapping, span) == 0);
+}
+static void test_system_symbols(const struct ZygiskNextAPI *api) {
+  void *handle = dlopen("libintegration_dependency.so", RTLD_NOW | RTLD_LOCAL);
+  assert(handle);
+  void *address = dlsym(handle, "integration_dependency_value");
+  assert(address);
+  Dl_info info{};
+  assert(dladdr(address, &info) && info.dli_fname);
+  char *path = strdup(info.dli_fname);
+  assert(path);
+  const int fd = open(path, O_RDONLY | O_CLOEXEC);
+  assert(fd >= 0);
+  auto *by_address = api->newSymbolResolver(nullptr, address);
+  auto *by_path =
+      api->newSymbolResolver("libintegration_dependency.so", nullptr);
+  auto *fallback =
+      api->newSymbolResolver("libintegration_dependency.so", (void *)1);
+  assert(by_address && by_path && fallback);
+  assert(api->symbolLookup(by_address, "integration_dependency_value", false,
+                           nullptr) == address);
+  assert(api->symbolLookup(by_path, "integration_dependency_value", false,
+                           nullptr) == address);
+  assert(api->symbolLookup(fallback, "integration_dependency_value", false,
+                           nullptr) == address);
+  assert(dlclose(handle) == 0);
+  // Tables own their names and records after the defining DSO has unloaded.
+  assert(api->symbolLookup(by_address, "integration_dependency_value", false,
+                           nullptr) == address);
+  api->freeSymbolResolver(by_address);
+  api->freeSymbolResolver(by_path);
+  api->freeSymbolResolver(fallback);
+  test_partial_mapping(api, path, fd);
+  assert(close(fd) == 0);
+  free(path);
+  const char *linker_name = sizeof(void *) == 8 ? "linker64" : "linker";
+  const char *other_linker_name = sizeof(void *) == 8 ? "linker" : "linker64";
+  const char *system_linker_path =
+      sizeof(void *) == 8 ? "/system/bin/linker64" : "/system/bin/linker";
+  auto *linker = api->newSymbolResolver(linker_name, nullptr);
+  assert(linker && api->getBaseAddress(linker) == (void *)getauxval(AT_BASE));
+  api->freeSymbolResolver(linker);
+  auto *linker_by_path = api->newSymbolResolver(system_linker_path, nullptr);
+  assert(linker_by_path &&
+         api->getBaseAddress(linker_by_path) == (void *)getauxval(AT_BASE));
+  api->freeSymbolResolver(linker_by_path);
+  errno = 0;
+  assert(api->newSymbolResolver(other_linker_name, nullptr) == nullptr &&
+         errno == ENOENT);
+  SymbolUnloadRace race{1, 0, 0};
+  pthread_t worker;
+  assert(pthread_create(&worker, nullptr, race_system_unload, &race) == 0);
+  while (!__atomic_load_n(&race.ready, __ATOMIC_ACQUIRE))
+    sched_yield();
+  for (unsigned i = 0; i != 64; ++i) {
+    auto *table = api->newSymbolResolver("libintegration_dependency.so",
+                                         i % 2 ? address : nullptr);
+    if (table) {
+      assert(api->symbolLookup(table, "integration_dependency_value", false,
+                               nullptr));
+      api->freeSymbolResolver(table);
+    }
+  }
+  __atomic_store_n(&race.running, 0U, __ATOMIC_RELEASE);
+  assert(pthread_join(worker, nullptr) == 0);
+  assert(race.closes != 0);
+  assert(dlopen("libintegration_dependency.so", RTLD_NOW | RTLD_NOLOAD) ==
+         nullptr);
+}
+#endif
 static void loaded(void *self, const struct ZygiskNextAPI *api) {
   assert(self && api && api->getRuntime);
+#if FORCE_SYSTEM_FALLBACK
+  test_system_symbols(api);
+  assert(control);
+  ++control->system_symbols_completed;
+#endif
   if (control) {
     ++control->native_entries;
     control->module_probe = module_probe;

@@ -18,6 +18,7 @@ struct IntegrationControl {
   unsigned thread_destructors;
   unsigned native_policy;
   unsigned native_ifunc;
+  unsigned system_symbols_completed;
   unsigned exception_phase;
   unsigned exception_cleanups;
   unsigned exception_objects;

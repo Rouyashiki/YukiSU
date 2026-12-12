@@ -12,6 +12,7 @@
 #include "solist.hpp"
 #include "text_cow_discard.hpp"
 #include "userspace/zygisk/endpoint.hpp"
+#include "zn_image_scope.hpp"
 #include "zn_symbol_table.hpp"
 #include "zygiskd.hpp"
 #include <yukiconnector.hpp>
@@ -506,21 +507,38 @@ bool map_from_base(void *base_addr, yukizygisk::MapInfo *out, int &error) {
     }
     return false;
   }
-  for (const auto &m : maps) {
-    uintptr_t load_base = m.start - m.offset;
-    if ((base >= m.start && base < m.end) || base == m.start ||
-        base == load_base) {
-      if (m.inode == 0)
-        continue;
-      for (const auto &h : maps) {
-        if (h.inode == m.inode && h.dev == m.dev && h.offset == 0) {
-          *out = h;
-          return true;
-        }
-      }
+  auto select_header = [&](const yukizygisk::MapInfo &m) -> bool {
+    if (m.offset == 0) {
       *out = m;
       return true;
     }
+    const bool has_load_base = m.start >= m.offset;
+    const uintptr_t load_base = has_load_base ? m.start - m.offset : 0;
+    const yukizygisk::MapInfo *best_preceding = nullptr;
+    for (const auto &h : maps) {
+      if (h.inode == m.inode && h.dev == m.dev && h.offset == 0) {
+        if (has_load_base && h.start == load_base) {
+          *out = h;
+          return true;
+        }
+        if (h.start <= m.start &&
+            (best_preceding == nullptr || h.start > best_preceding->start))
+          best_preceding = &h;
+      }
+    }
+    *out = best_preceding != nullptr ? *best_preceding : m;
+    return true;
+  };
+  for (const auto &m : maps) {
+    if (base >= m.start && base < m.end) {
+      if (m.inode == 0)
+        return false;
+      return select_header(m);
+    }
+  }
+  for (const auto &m : maps) {
+    if (m.inode != 0 && m.start >= m.offset && m.start - m.offset == base)
+      return select_header(m);
   }
   return false;
 }
@@ -577,16 +595,7 @@ bool same_native_image(const yukiplt::NamedImage &left,
          left.path == right.path;
 }
 
-yukiplt::Result<yukiplt::NamedImage>
-native_plt_image(void *address, yukizygisk::linker::PrivateImagePtr &pin) {
-  if (address) {
-    auto result = yukizygisk::linker::private_image(address);
-    if (!result)
-      return result.error();
-    pin = std::move(result.value());
-    if (pin)
-      return yukizygisk::copy_plt_image(pin->named);
-  }
+yukiplt::Result<yukiplt::NamedImage> system_plt_image(void *address) {
   if (address != nullptr) {
     auto containing = yukiplt::find_image_containing(address);
     if (containing ||
@@ -602,6 +611,19 @@ native_plt_image(void *address, yukizygisk::linker::PrivateImagePtr &pin) {
   if (images.value().size() != 1)
     return yukiplt::Error::Make(yukiplt::ErrorCode::kAmbiguousImage);
   return std::move(images.value()[0]);
+}
+
+yukiplt::Result<yukiplt::NamedImage>
+native_plt_image(void *address, yukizygisk::linker::PrivateImagePtr &pin) {
+  if (address) {
+    auto result = yukizygisk::linker::private_image(address);
+    if (!result)
+      return result.error();
+    pin = std::move(result.value());
+    if (pin)
+      return yukizygisk::copy_plt_image(pin->named);
+  }
+  return system_plt_image(address);
 }
 
 int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
@@ -821,8 +843,13 @@ uintptr_t image_base_from_phdrs(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
   return load_bias + (min_vaddr & ~(ps - 1U));
 }
 
-int build_view_from_mapped_map(const yukizygisk::MapInfo &m,
+int build_view_from_linker_map(const yukizygisk::MapInfo &m,
                                ResolvedImageView *out) {
+  // AT_BASE identifies the process-lifetime interpreter. Other file mappings
+  // have neither loaded segment layout nor loader-protected ownership.
+  const uintptr_t linker_base = getauxval(AT_BASE);
+  if (linker_base == 0 || m.start != linker_base)
+    return ENOENT;
   if ((m.perms & PROT_READ) == 0 || m.end <= m.start)
     return ENOENT;
   const uintptr_t map_base = m.start - m.offset;
@@ -855,6 +882,8 @@ int build_view_from_mapped_map(const yukizygisk::MapInfo &m,
   }
   if (!out->resolved_path.try_assign(clean_map_path(m.path)))
     return ENOMEM;
+  out->pin = {};
+  out->view = {};
   out->view.struct_size = sizeof(out->view);
   out->view.flags = YUKIIHOOK_C_IMAGE_FLAG_SYSTEM;
   out->view.load_bias = load_bias;
@@ -915,10 +944,11 @@ int image_resource_error(yukiplt::Error error) noexcept {
   return ENOENT;
 }
 
-int resolve_image_from_base_addr(void *base_addr, const char *fallback_hint,
-                                 ResolvedImageView *out) {
+int resolve_system_image_from_base_addr(void *base_addr,
+                                        const char *fallback_hint,
+                                        ResolvedImageView *out) {
   yukizygisk::linker::PrivateImagePtr pin;
-  auto img = native_plt_image(base_addr, pin);
+  auto img = system_plt_image(base_addr);
   std::string_view fallback = fallback_hint != nullptr
                                   ? clean_map_path(fallback_hint)
                                   : std::string_view{};
@@ -939,33 +969,24 @@ int resolve_image_from_base_addr(void *base_addr, const char *fallback_hint,
     if (error != ENOENT)
       return error;
   }
+  if (reinterpret_cast<uintptr_t>(base_addr) != getauxval(AT_BASE))
+    return ENOENT;
   if (map_from_base(base_addr, &info, error))
-    return build_view_from_mapped_map(info, out);
+    return build_view_from_linker_map(info, out);
   return error ? error : ENOENT;
 }
 
-int resolve_image_from_path(const char *path, ResolvedImageView *out) {
+bool path_ends_with_basename(std::string_view candidate,
+                             std::string_view basename) noexcept {
+  return candidate.size() > basename.size() &&
+         candidate[candidate.size() - basename.size() - 1] == '/' &&
+         std::char_traits<char>::compare(candidate.data() + candidate.size() -
+                                             basename.size(),
+                                         basename.data(), basename.size()) == 0;
+}
+
+int resolve_system_image_from_path(const char *path, ResolvedImageView *out) {
   const std::string_view want = path;
-  if (want == "linker" || want == "linker64") {
-    void *linker_base = reinterpret_cast<void *>(getauxval(AT_BASE));
-    if (linker_base != nullptr) {
-      const int error = resolve_image_from_base_addr(linker_base, path, out);
-      if (error != ENOENT)
-        return error;
-    }
-  }
-
-  auto snapshot = yukizygisk::linker::private_images();
-  if (!snapshot)
-    return image_resource_error(snapshot.error());
-  for (const auto &priv : snapshot.value()) {
-    if (!priv || !path_matches_map(want, priv->named.path))
-      continue;
-    const int error = build_view_from_plt_image(priv->named, priv, {}, out);
-    if (error != ENOENT)
-      return error;
-  }
-
   struct PhdrMatchCtx {
     std::string_view want;
     ElfW(Phdr) *phdrs = nullptr;
@@ -999,6 +1020,8 @@ int resolve_image_from_path(const char *path, ResolvedImageView *out) {
   if (phdr_ctx.error)
     return phdr_ctx.error;
   if (phdr_ctx.matched) {
+    out->pin = {};
+    out->view = {};
     out->resolved_path = std::move(phdr_ctx.name);
     out->view.struct_size = sizeof(out->view);
     out->view.flags = YUKIIHOOK_C_IMAGE_FLAG_SYSTEM;
@@ -1010,54 +1033,112 @@ int resolve_image_from_path(const char *path, ResolvedImageView *out) {
                                       phdr_ctx.phnum);
     return 0;
   }
-  int scan_error = 0;
-  const auto maps = yukizygisk::MapInfo::Scan(&scan_error);
-  if (scan_error)
-    return scan_error;
-  for (const auto &m : maps) {
-    if (m.inode == 0 || m.offset != 0)
-      continue;
-    if (!path_matches_map(want, m.path))
-      continue;
-    const int error = build_view_from_mapped_map(m, out);
-    if (error != ENOENT)
-      return error;
+
+  constexpr std::string_view kLinkerName =
+      sizeof(void *) == 8 ? "linker64" : "linker";
+  constexpr std::string_view kSystemLinkerPath =
+      sizeof(void *) == 8 ? "/system/bin/linker64" : "/system/bin/linker";
+  void *linker_base = reinterpret_cast<void *>(getauxval(AT_BASE));
+  if (linker_base != nullptr) {
+    if (want == kLinkerName) {
+      const int error =
+          resolve_system_image_from_base_addr(linker_base, path, out);
+      if (error != ENOENT)
+        return error;
+    } else if (path_ends_with_basename(want, kLinkerName)) {
+      yukizygisk::MapInfo info{};
+      int error = 0;
+      if (map_from_base(linker_base, &info, error)) {
+        if (path_matches_map(want, info.path) ||
+            (want == kSystemLinkerPath &&
+             path_matches_map(kLinkerName, info.path)))
+          return build_view_from_linker_map(info, out);
+        return ENOENT;
+      }
+      if (error)
+        return error;
+    }
   }
   return ENOENT;
 }
 
 ZnSymbolResolver *api_new_symbol_resolver(const char *path, void *base_addr) {
   ResolvedImageView target{};
+  yukiconnector_c_error_info error{};
+  std::unique_ptr<ZnSymbolResolver> resolver;
+  auto reset_target = [&]() noexcept {
+    target.pin = {};
+    target.resolved_path.clear();
+    target.view = {};
+    target.base = 0;
+  };
+  auto collect = [&]() noexcept -> int {
+    resolver = yukizygisk::zn::create_symbol_table(
+        target.resolved_path, target.base, target.view,
+        yukizygisk::connector::enumerate_image_symbols, error);
+    if (resolver)
+      return 0;
+    if (error.status == YUKICONNECTOR_C_OUT_OF_MEMORY)
+      return ENOMEM;
+    if (error.status == YUKICONNECTOR_C_BUFFER_TOO_SMALL)
+      return EOVERFLOW;
+    return error.sys_errno ? error.sys_errno : EIO;
+  };
   const int status = yukizygisk::zn::resolve_target(
       path, base_addr,
-      [&](void *address, const char *hint) noexcept {
-        return resolve_image_from_base_addr(address, hint, &target);
+      [&](void *address, const char *hint) noexcept -> int {
+        reset_target();
+        auto pinned = yukizygisk::linker::private_image(address);
+        if (!pinned)
+          return image_resource_error(pinned.error());
+        if (pinned.value()) {
+          const auto &pin = pinned.value();
+          const int result = build_view_from_plt_image(
+              pin->named, pin, hint ? clean_map_path(hint) : std::string_view{},
+              &target);
+          if (result != ENOENT)
+            return result ? result : collect();
+        }
+        reset_target();
+        return yukizygisk::zn::with_system_image_scope(
+            core_system_iterate_phdr, [&]() noexcept {
+              const int result =
+                  resolve_system_image_from_base_addr(address, hint, &target);
+              return result ? result : collect();
+            });
       },
-      [&](const char *name) noexcept {
-        return resolve_image_from_path(name, &target);
+      [&](const char *name) noexcept -> int {
+        reset_target();
+        auto snapshot = yukizygisk::linker::private_images();
+        if (!snapshot)
+          return image_resource_error(snapshot.error());
+        for (const auto &pin : snapshot.value()) {
+          if (!pin || !path_matches_map(name, pin->named.path))
+            continue;
+          const int result =
+              build_view_from_plt_image(pin->named, pin, {}, &target);
+          if (result != ENOENT)
+            return result ? result : collect();
+        }
+        reset_target();
+        return yukizygisk::zn::with_system_image_scope(
+            core_system_iterate_phdr, [&]() noexcept {
+              const int result = resolve_system_image_from_path(name, &target);
+              return result ? result : collect();
+            });
       });
   if (status) {
-    LOGE("symbol resolver: path=%s base=%p errno=%d",
-         path != nullptr ? path : "(none)", base_addr, status);
+    LOGE("symbol resolver: path=%s base=%p errno=%d status=%d source=%u "
+         "raw=%d stage=%u",
+         path != nullptr ? path : "(none)", base_addr, status, error.status,
+         error.source, error.raw_code, error.stage);
     errno = status;
     return nullptr;
   }
-
-  yukiconnector_c_error_info error{};
-  auto r = yukizygisk::zn::create_symbol_table(
-      target.resolved_path, target.base, target.view,
-      yukizygisk::connector::enumerate_image_symbols, error);
-  if (!r) {
-    LOGE("symbol resolver: path=%s base=0x%lx status=%d source=%u raw=%d "
-         "errno=%d stage=%u",
-         target.resolved_path.c_str(), static_cast<unsigned long>(target.base),
-         error.status, error.source, error.raw_code, error.sys_errno,
-         error.stage);
-    return nullptr;
-  }
-  LOGI("symbol resolver: path=%s base=0x%lx symbols=%zu", r->path.c_str(),
-       static_cast<unsigned long>(r->base), r->symbol_count);
-  return r.release();
+  LOGI("symbol resolver: path=%s base=0x%lx symbols=%zu",
+       resolver->path.c_str(), static_cast<unsigned long>(resolver->base),
+       resolver->symbol_count);
+  return resolver.release();
 }
 
 using yukizygisk::zn::api_for_each_symbols;
