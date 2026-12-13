@@ -232,10 +232,11 @@ try {
         'android14-6.1',
         'android15-6.6',
         'android16-6.12',
-        'android17-6.18'
+        'android17-6.18-kg5',
+        'android17-6.18-kg6'
     )
     $kmiTargets = @($supportedKmis)
-    $ddkRelease = '20260828'
+    $ddkRelease = '20261202'
     $script:AndroidAbi = 'arm64-v8a'
     $script:CleanBuild = $false
     $skipLkm = $false

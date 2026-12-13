@@ -63,8 +63,7 @@ bool ends_with(std::string_view str, std::string_view suffix);
 void append_hex(std::string* out, uint64_t value, bool prefix = true, size_t min_digits = 0);
 void append_uint(std::string* out, uint64_t value);
 void append_int(std::string* out, int64_t value);
-/** Parse `<major>.<minor>...android<level>` from a kernel release string and
- *  return the canonical `android<level>-<major>.<minor>` KMI. */
+/** Return the embedded KMI name, including `-kg<N>` for generation-specific builds. */
 std::optional<std::string> parse_kmi_string(std::string_view text);
 
 /** Pop the next whitespace-delimited token from `rest`, advancing it past that

@@ -37,7 +37,7 @@ object BootKernelVersion {
         4L to 1584L,
     )
 
-    private val kmiRegex = Regex("""(\d+\.\d+)(?:\S+)?(android\d+)""")
+    private val kmiRegex = Regex("""(\d+\.\d+)(?:\S+)?(android\d+)(?:-([0-9]+)(?=[-\s]|$))?""")
 
     private val gzipMagic = byteArrayOf(0x1F, 0x8B.toByte())
     private val xzMagic = byteArrayOf(0xFD.toByte(), 0x37, 0x7A, 0x58, 0x5A, 0x00)
@@ -177,12 +177,18 @@ object BootKernelVersion {
             if (b0 != '5'.code || b3 < '0'.code || b3 > '9'.code) {
                 if (b0 < '6'.code || b0 > '9'.code) continue
             }
-            val end = minOf(buffer.size, i + 100)
-            val nul = (i until end).firstOrNull { buffer[it] == 0.toByte() } ?: end
+            val limit = minOf(end, i + 100)
+            val nul = (i until limit).firstOrNull { buffer[it] == 0.toByte() } ?: limit
             val text = String(buffer, i, nul - i, StandardCharsets.UTF_8)
-            kmiRegex.find(text)?.let { match ->
-                return "${match.groupValues[2]}-${match.groupValues[1]}"
-            }
+            val match = kmiRegex.find(text) ?: continue
+            // A partial boot probe can end within the Android tag or generation.
+            if (nul == limit && match.groupValues[1] == "6.18" &&
+                (match.range.last == text.lastIndex || text.endsWith("android17-"))
+            ) return null
+            val kmi = "${match.groupValues[2]}-${match.groupValues[1]}"
+            if (kmi != "android17-6.18") return kmi
+            val generation = match.groupValues[3].toIntOrNull()
+            return if (generation != null && generation < 6) "$kmi-kg5" else "$kmi-kg6"
         }
         return null
     }

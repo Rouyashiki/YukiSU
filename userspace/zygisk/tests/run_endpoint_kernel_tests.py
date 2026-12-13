@@ -10,7 +10,7 @@ import subprocess
 
 KMIS = ['android12-5.10', 'android13-5.10', 'android13-5.15',
         'android14-5.15', 'android14-6.1', 'android15-6.6',
-        'android16-6.12', 'android17-6.18']
+        'android16-6.12', 'android17-6.18-kg5', 'android17-6.18-kg6']
 root = Path(__file__).resolve().parents[3]
 tests = Path(__file__).resolve().parent
 
@@ -71,7 +71,7 @@ endif
     if kmi in KMIS[:4]:
         modpost += ' -m -e -i $KDIR/Module.symvers -o /probe/Module.symvers'
     command = ('bash /probe/prepare_modpost.sh && make -C "$KDIR" M=/probe '
-               + ('MO=/probe ' if kmi == KMIS[-1] else '')
+               + ('MO=/probe ' if kmi.startswith('android17-6.18-kg') else '')
                + f'ARCH=arm64 LLVM=1 CC=clang MODPOST="{modpost}" modules '
                + '&& cp "$KDIR/arch/arm64/boot/Image" /probe/Image')
     invoke(['docker', 'run', '--rm', '--pull=never', '--entrypoint', 'bash',
@@ -108,7 +108,7 @@ endif
 parser = argparse.ArgumentParser(description='Test the production endpoint backend in isolated GKI guests.')
 parser.add_argument('--out', required=True)
 parser.add_argument('--kmi', choices=KMIS, action='append')
-parser.add_argument('--ddk-release', default='20260828')
+parser.add_argument('--ddk-release', default='20261202')
 parser.add_argument('--wsl-distribution', default='Ubuntu')
 args = parser.parse_args()
 for kmi in args.kmi or KMIS:

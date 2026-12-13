@@ -514,6 +514,16 @@ std::optional<std::string> parse_kmi_string(std::string_view text) {
         std::string kmi(text.substr(android_begin, android_end - android_begin));
         kmi += '-';
         kmi.append(text.substr(begin, version_end - begin));
+        if (kmi == "android17-6.18") {
+            // Generation 6 changed the ABI. Unknown releases use the newest build.
+            uint32_t generation = 0;
+            bool known = false;
+            if (android_end < cursor && text[android_end] == '-') {
+                const auto suffix = text.substr(android_end + 1, cursor - android_end - 1);
+                known = parse_uint32(suffix.substr(0, suffix.find('-')), &generation);
+            }
+            kmi += known && generation < 6 ? "-kg5" : "-kg6";
+        }
         return kmi;
     }
     return std::nullopt;

@@ -19,13 +19,14 @@ SUPPORTED_KMIS=(
 	android14-6.1
 	android15-6.6
 	android16-6.12
-	android17-6.18
+	android17-6.18-kg5
+	android17-6.18-kg6
 )
 KMI_TARGETS=("${SUPPORTED_KMIS[@]}")
 ANDROID_ABI="arm64-v8a"
 CLEAN_BUILD=false
 SKIP_LKM=false
-DDK_RELEASE="20260828"
+DDK_RELEASE="20261202"
 DO_INSTALL=false
 ENABLE_YUKIZYGISK=true
 

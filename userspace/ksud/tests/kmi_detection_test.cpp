@@ -65,6 +65,18 @@ extern "C" int __wrap_uname(utsname* value) {
 
 int main() {
     using namespace ksud;
+    assert(parse_kmi_string("Linux version 6.18.32-android17-5-g0123456789ab-4k (build)") ==
+           "android17-6.18-kg5");
+    assert(parse_kmi_string("Linux version 6.18.65-android17-6-gabcdef012345 (build)") ==
+           "android17-6.18-kg6");
+    assert(parse_kmi_string("6.18.32-android17-0") == "android17-6.18-kg5");
+    assert(parse_kmi_string("6.18.65-android17-10") == "android17-6.18-kg6");
+    assert(parse_kmi_string("6.18.65-android17") == "android17-6.18-kg6");
+    assert(parse_kmi_string("6.18.65-android17-custom") == "android17-6.18-kg6");
+    assert(parse_kmi_string("6.18.65-android17-4k-gabcdef") == "android17-6.18-kg6");
+    assert(parse_kmi_string("6.18.65-android17-5rc1") == "android17-6.18-kg6");
+    assert(parse_kmi_string("6.18.32-android17-4-4k") == "android17-6.18-kg5");
+
     char directory[] = "/tmp/yukisu-kmi-XXXXXX";
     assert(mkdtemp(directory));
     root = directory;
@@ -79,6 +91,8 @@ int main() {
     std::ofstream(root / "modules" / "vendor.ko");
     modinfo = "name: vendor\nvermagic: 6.6.118-android15-8 SMP preempt mod_unload aarch64\n";
     assert(get_bootstrap_kmi() == "android15-6.6" && probes == 0 && commands == 1);
+    modinfo = "vermagic: 6.18.32-android17-5-g0123456789ab SMP preempt mod_unload aarch64\n";
+    assert(get_bootstrap_kmi() == "android17-6.18-kg5" && probes == 0 && commands == 2);
     modinfo = "vermagic: 6.6.118-custom SMP\n";
     assert(get_bootstrap_kmi().empty());
     modinfo.clear();

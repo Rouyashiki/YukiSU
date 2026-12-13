@@ -2011,7 +2011,7 @@ fun rootAvailable(): Boolean {
 }
 
 
-private val kmiPattern = Regex("""(?:android\d+-)?\d+\.\d+""")
+private val kmiPattern = Regex("""(?:android\d+-)?\d+\.\d+(?:-kg\d+)?""")
 
 internal fun parseDetectedKmi(lines: List<String>): String =
     lines.filter { it.matches(kmiPattern) }.singleOrNull().orEmpty()
