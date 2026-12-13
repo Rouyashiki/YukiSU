@@ -222,7 +222,16 @@ struct yz_child_snapshot_publish_cmd {
 #define YZ_PRCTL_SUBOP_INSTALL_CLEAN_MNT_NS 1U
 #define YZ_PRCTL_SUBOP_QUERY_UID_FLAGS 2U
 #define YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE 3U
+#define YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA 4U
 #define YZ_PRCTL_UID_FLAGS_TAG 0x100U
+
+#define YZ_REMAP_MADV_HUGEPAGE (1U << 0)
+#define YZ_REMAP_MADV_NOHUGEPAGE (1U << 1)
+#define YZ_REMAP_MADV_SEQUENTIAL (1U << 2)
+#define YZ_REMAP_MADV_RANDOM (1U << 3)
+#define YZ_REMAP_MADV_DONTDUMP (1U << 4)
+#define YZ_REMAP_MADV_DONTFORK (1U << 5)
+#define YZ_REMAP_MADV_WIPEONFORK (1U << 6)
 
 struct yz_prctl_verify_text_cmd {
   __aligned_u64 addr;
@@ -230,6 +239,18 @@ struct yz_prctl_verify_text_cmd {
   __u32 page_size;
   __u8 patched[YZ_PATCH_TEXT_MAX];
   __u8 saved[YZ_PATCH_TEXT_MAX];
+};
+
+struct yz_prctl_remap_text_cmd {
+  __aligned_u64 addr;
+  __u32 len;
+  __u32 page_size;
+  __u8 patched[YZ_PATCH_TEXT_MAX];
+  __u8 saved[YZ_PATCH_TEXT_MAX];
+  __aligned_u64 vma_start;
+  __aligned_u64 vma_len;
+  __u32 restore_madvise;
+  __u32 reserved;
 };
 
 #define YZ_PATCH_V2_REJECTED 0

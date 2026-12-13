@@ -1,3 +1,5 @@
+#include <asm/mman.h>
+#include <asm/ptrace.h>
 #include <linux/cred.h>
 #include <linux/errno.h>
 #include <linux/file.h>
@@ -6,7 +8,10 @@
 #include <linux/limits.h>
 #include <linux/magic.h>
 #include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/module.h>
+#include <linux/page-flags.h>
+#include <linux/pgtable.h>
 #include <linux/pid.h>
 #include <linux/printk.h>
 #include <linux/rcupdate.h>
@@ -14,6 +19,7 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/sched/task_stack.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -355,6 +361,518 @@ static struct ksu_lsm_hook yz_mount_ns_prctl_lsm_hook =
     KSU_LSM_HOOK_INIT(task_prctl, "cap_task_prctl", yz_task_prctl_hook, 0);
 static bool yz_mount_ns_prctl_hooked;
 
+static ssize_t yz_read_file_exact(struct file *file, u8 *buf, size_t want,
+				  loff_t file_off)
+{
+	size_t done = 0;
+	loff_t pos = file_off;
+
+	while (done < want) {
+		ssize_t nread =
+		    kernel_read(file, buf + done, want - done, &pos);
+
+		if (nread < 0)
+			return nread;
+		if (nread == 0)
+			return -EIO;
+		done += (size_t)nread;
+	}
+	return (ssize_t)done;
+}
+
+static int yz_verify_text_page_against_file(struct file *file,
+					    unsigned long page_addr,
+					    loff_t file_off, unsigned int off,
+					    const u8 *patched, const u8 *saved,
+					    u32 len)
+{
+	const struct cred *old_cred;
+	loff_t file_size;
+	u8 *scratch;
+	u8 *live;
+	u8 *backing;
+	size_t want;
+	ssize_t nread;
+	int ret = 0;
+
+	scratch = kvmalloc(PAGE_SIZE * 2, GFP_KERNEL);
+	if (!scratch)
+		return -ENOMEM;
+	live = scratch;
+	backing = scratch + PAGE_SIZE;
+
+	if (access_process_vm(current, page_addr, live, PAGE_SIZE,
+			      FOLL_FORCE) != (int)PAGE_SIZE) {
+		ret = -EFAULT;
+		goto out;
+	}
+	if (memcmp(live + off, patched, len) != 0) {
+		ret = -EBADE;
+		goto out;
+	}
+	memcpy(live + off, saved, len);
+
+	file_size = i_size_read(file_inode(file));
+	if (file_off < 0 || file_off >= file_size) {
+		ret = -EINVAL;
+		goto out;
+	}
+	want = (file_size - file_off) < (loff_t)PAGE_SIZE
+		   ? (size_t)(file_size - file_off)
+		   : (size_t)PAGE_SIZE;
+	if (want < (size_t)off + len) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	memset(backing, 0, PAGE_SIZE);
+	nread = yz_read_file_exact(file, backing, want, file_off);
+	if (nread == -EACCES || nread == -EPERM) {
+		old_cred = ksu_cred ? override_creds(ksu_cred) : NULL;
+		if (old_cred) {
+			memset(backing, 0, PAGE_SIZE);
+			nread =
+			    yz_read_file_exact(file, backing, want, file_off);
+			revert_creds(old_cred);
+		}
+	}
+	if (nread != (ssize_t)want) {
+		ret = nread < 0 ? (int)nread : -EIO;
+		goto out;
+	}
+
+	ret = memcmp(live, backing, PAGE_SIZE) == 0 ? 0 : -EBADE;
+out:
+	kvfree(scratch);
+	return ret;
+}
+
+static bool yz_vma_has_other_anon_pages(struct mm_struct *mm,
+					unsigned long start, unsigned long end,
+					unsigned long skip_page)
+{
+	unsigned long addr = start;
+	unsigned long next;
+	bool found = false;
+
+	rcu_read_lock();
+	while (addr < end) {
+		pgd_t *pgdp = pgd_offset(mm, addr);
+		pgd_t pgd = READ_ONCE(*pgdp);
+		unsigned long p4d_addr;
+		unsigned long p4d_next;
+
+		next = pgd_addr_end(addr, end);
+		if (pgd_none(pgd)) {
+			addr = next;
+			continue;
+		}
+		if (unlikely(pgd_bad(pgd))) {
+			found = true;
+			goto out;
+		}
+
+		for (p4d_addr = addr; p4d_addr < next; p4d_addr = p4d_next) {
+			p4d_t *p4dp = p4d_offset(pgdp, p4d_addr);
+			p4d_t p4d = READ_ONCE(*p4dp);
+			unsigned long pud_addr;
+			unsigned long pud_next;
+
+			p4d_next = p4d_addr_end(p4d_addr, next);
+			if (p4d_none(p4d))
+				continue;
+			if (unlikely(p4d_leaf(p4d) || p4d_bad(p4d))) {
+				found = true;
+				goto out;
+			}
+
+			for (pud_addr = p4d_addr; pud_addr < p4d_next;
+			     pud_addr = pud_next) {
+				pud_t *pudp = pud_offset(p4dp, pud_addr);
+				pud_t pud = READ_ONCE(*pudp);
+				unsigned long pmd_addr;
+				unsigned long pmd_next;
+
+				pud_next = pud_addr_end(pud_addr, p4d_next);
+				if (pud_none(pud))
+					continue;
+				if (unlikely(pud_leaf(pud) ||
+					     !pud_present(pud) ||
+					     pud_bad(pud))) {
+					found = true;
+					goto out;
+				}
+
+				for (pmd_addr = pud_addr; pmd_addr < pud_next;
+				     pmd_addr = pmd_next) {
+					pmd_t *pmdp =
+					    pmd_offset(pudp, pmd_addr);
+					pmd_t pmd = READ_ONCE(*pmdp);
+					spinlock_t *ptl;
+					unsigned long cur;
+					pte_t *ptep;
+
+					pmd_next =
+					    pmd_addr_end(pmd_addr, pud_next);
+					if (pmd_none(pmd))
+						continue;
+					if (pmd_leaf(pmd)) {
+						ptl = pmd_lock(mm, pmdp);
+						pmd = READ_ONCE(*pmdp);
+						if (!pmd_none(pmd)) {
+							unsigned long pfn;
+
+							if (!pmd_leaf(pmd) ||
+							    !pmd_present(pmd) ||
+							    (pmd_addr <=
+								 skip_page &&
+							     skip_page <
+								 pmd_next)) {
+								spin_unlock(
+								    ptl);
+								found = true;
+								goto out;
+							}
+							pfn = pmd_pfn(pmd);
+							if (!pfn_valid(pfn) ||
+							    PageAnon(
+								pfn_to_page(
+								    pfn))) {
+								spin_unlock(
+								    ptl);
+								found = true;
+								goto out;
+							}
+						}
+						spin_unlock(ptl);
+						continue;
+					}
+					if (unlikely(!pmd_present(pmd) ||
+						     pmd_bad(pmd))) {
+						found = true;
+						goto out;
+					}
+
+					ptl = pte_lockptr(mm, &pmd);
+					spin_lock(ptl);
+					if (unlikely(!pmd_same(READ_ONCE(*pmdp),
+							       pmd))) {
+						spin_unlock(ptl);
+						found = true;
+						goto out;
+					}
+					ptep =
+					    pte_offset_kernel(&pmd, pmd_addr);
+					if (unlikely(!ptep)) {
+						spin_unlock(ptl);
+						found = true;
+						goto out;
+					}
+					for (cur = pmd_addr; cur < pmd_next;
+					     cur += PAGE_SIZE, ptep++) {
+						pte_t pte;
+						unsigned long pfn;
+
+						if (cur == skip_page)
+							continue;
+						pte = READ_ONCE(*ptep);
+						if (pte_none(pte))
+							continue;
+						if (!pte_present(pte) ||
+						    pte_special(pte)) {
+							spin_unlock(ptl);
+							found = true;
+							goto out;
+						}
+						pfn = pte_pfn(pte);
+						if (!pfn_valid(pfn) ||
+						    PageAnon(
+							pfn_to_page(pfn))) {
+							spin_unlock(ptl);
+							found = true;
+							goto out;
+						}
+					}
+					spin_unlock(ptl);
+				}
+			}
+		}
+		addr = next;
+	}
+out:
+	rcu_read_unlock();
+	return found;
+}
+
+static bool yz_vma_eligible_for_clean_remap(struct mm_struct *mm,
+					    struct vm_area_struct *vma,
+					    unsigned long page_addr,
+					    unsigned long caller_ip)
+{
+	vm_flags_t allowed = VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYWRITE |
+			     VM_MAYEXEC | VM_HUGEPAGE | VM_NOHUGEPAGE |
+			     VM_SEQ_READ | VM_RAND_READ | VM_DONTDUMP |
+			     VM_DONTCOPY;
+
+#if defined(VM_ARM64_BTI) && defined(PROT_BTI)
+	allowed |= VM_ARM64_BTI;
+#endif
+#ifdef VM_SOFTDIRTY
+	allowed |= VM_SOFTDIRTY;
+#endif
+
+	if (!vma || vma->vm_start > page_addr ||
+	    vma->vm_end < page_addr + PAGE_SIZE || !vma->vm_file)
+		return false;
+	if ((vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)) !=
+	    (VM_READ | VM_EXEC))
+		return false;
+	if ((vma->vm_flags & (VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC)) !=
+	    (VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC))
+		return false;
+	if (vma->vm_flags & ~allowed)
+		return false;
+	if (mm->def_flags & VM_LOCKED)
+		return false;
+#ifdef CONFIG_USERFAULTFD
+	if (rcu_access_pointer(vma->vm_userfaultfd_ctx.ctx) != NULL)
+		return false;
+#endif
+	if (caller_ip >= vma->vm_start && caller_ip < vma->vm_end)
+		return false;
+	if (!S_ISREG(file_inode(vma->vm_file)->i_mode))
+		return false;
+	return true;
+}
+
+static u32 yz_vma_flags_to_restore_madvise(vm_flags_t vm_flags)
+{
+	u32 mask = 0;
+
+	if (vm_flags & VM_HUGEPAGE)
+		mask |= YZ_REMAP_MADV_HUGEPAGE;
+	else if (vm_flags & VM_NOHUGEPAGE)
+		mask |= YZ_REMAP_MADV_NOHUGEPAGE;
+	if (vm_flags & VM_SEQ_READ)
+		mask |= YZ_REMAP_MADV_SEQUENTIAL;
+	else if (vm_flags & VM_RAND_READ)
+		mask |= YZ_REMAP_MADV_RANDOM;
+	if (vm_flags & VM_DONTDUMP)
+		mask |= YZ_REMAP_MADV_DONTDUMP;
+	if (vm_flags & VM_DONTCOPY)
+		mask |= YZ_REMAP_MADV_DONTFORK;
+	return mask;
+}
+
+static bool yz_adj_vma_blocks_clean_remap(struct vm_area_struct *adj,
+					  struct file *file,
+					  unsigned long expected_pgoff)
+{
+	if (!adj || adj->vm_file != file || !adj->anon_vma)
+		return false;
+	if ((adj->vm_flags & (VM_READ | VM_WRITE | VM_EXEC | VM_SHARED)) !=
+	    (VM_READ | VM_EXEC))
+		return false;
+	return adj->vm_pgoff == expected_pgoff;
+}
+
+static int yz_remap_clean_text_vma_current(unsigned long ucmd)
+{
+	struct yz_prctl_remap_text_cmd cmd;
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+	struct vm_area_struct *prev;
+	struct vm_area_struct *next;
+	struct file *file = NULL;
+	void __user *user_ptr;
+	unsigned long page_addr;
+	unsigned long caller_ip;
+	unsigned long vma_start, vma_end, vma_len, vma_pgoff;
+	unsigned long prot = PROT_READ | PROT_EXEC;
+	unsigned long mapped;
+	vm_flags_t old_vm_flags;
+	unsigned int off;
+	u64 delta, base_off;
+	loff_t file_off;
+	u32 restore_madvise;
+	const struct cred *old_cred;
+	bool vma_intact;
+	int ret;
+
+	BUILD_BUG_ON(sizeof(cmd) != 40 + 2 * YZ_PATCH_TEXT_MAX);
+
+	if (!ucmd)
+		return -EINVAL;
+#ifdef CONFIG_COMPAT
+	user_ptr = is_compat_task() ? compat_ptr((compat_uptr_t)ucmd)
+				    : (void __user *)ucmd;
+#else
+	user_ptr = (void __user *)ucmd;
+#endif
+	if (copy_from_user(&cmd, user_ptr, sizeof(cmd)))
+		return -EFAULT;
+	if (cmd.reserved != 0 || !cmd.len || cmd.len > YZ_PATCH_TEXT_MAX ||
+	    cmd.page_size != PAGE_SIZE)
+		return -EINVAL;
+	if (!cmd.addr || cmd.addr >= TASK_SIZE ||
+	    cmd.addr > TASK_SIZE - cmd.len)
+		return -EINVAL;
+
+	page_addr = (unsigned long)(cmd.addr & PAGE_MASK);
+	off = (unsigned int)(cmd.addr - page_addr);
+	if (off >= PAGE_SIZE || cmd.len > PAGE_SIZE - off)
+		return -EINVAL;
+
+	if (!mm || get_nr_threads(current) != 1 ||
+	    atomic_read(&mm->mm_users) != 1)
+		return -EBUSY;
+
+	caller_ip = instruction_pointer(current_pt_regs());
+
+	mmap_read_lock(mm);
+	vma = find_vma(mm, page_addr);
+	if (!yz_vma_eligible_for_clean_remap(mm, vma, page_addr, caller_ip)) {
+		mmap_read_unlock(mm);
+		return -EXDEV;
+	}
+	vma_start = vma->vm_start;
+	vma_end = vma->vm_end;
+	vma_pgoff = vma->vm_pgoff;
+	old_vm_flags = vma->vm_flags;
+	if (vma_end <= vma_start || vma_pgoff > (ULONG_MAX >> PAGE_SHIFT)) {
+		mmap_read_unlock(mm);
+		return -EXDEV;
+	}
+	delta = (u64)(page_addr - vma_start);
+	base_off = (u64)vma_pgoff << PAGE_SHIFT;
+	if (base_off > (u64)LLONG_MAX || delta > (u64)LLONG_MAX - base_off) {
+		mmap_read_unlock(mm);
+		return -EXDEV;
+	}
+	vma_len = vma_end - vma_start;
+	file_off = (loff_t)(base_off + delta);
+	file = get_file(vma->vm_file);
+	mmap_read_unlock(mm);
+
+	ret = yz_verify_text_page_against_file(file, page_addr, file_off, off,
+					       cmd.patched, cmd.saved, cmd.len);
+	if (ret) {
+		fput(file);
+		return ret == -EIO ? -EXDEV : ret;
+	}
+
+#if defined(VM_ARM64_BTI) && defined(PROT_BTI)
+	if (old_vm_flags & VM_ARM64_BTI)
+		prot |= PROT_BTI;
+#endif
+	restore_madvise = yz_vma_flags_to_restore_madvise(old_vm_flags);
+
+	cmd.vma_start = (u64)vma_start;
+	cmd.vma_len = (u64)vma_len;
+	cmd.restore_madvise = restore_madvise;
+	/* Validate userspace output buffer writability before final
+	 * verification and VMA replacement. */
+	if (copy_to_user(user_ptr, &cmd, sizeof(cmd))) {
+		fput(file);
+		return -EFAULT;
+	}
+
+	mmap_read_lock(mm);
+	if (get_nr_threads(current) != 1 || atomic_read(&mm->mm_users) != 1) {
+		mmap_read_unlock(mm);
+		fput(file);
+		return -EBUSY;
+	}
+	vma = find_vma(mm, page_addr);
+	if (!vma || vma->vm_start != vma_start || vma->vm_end != vma_end ||
+	    vma->vm_file != file || vma->vm_pgoff != vma_pgoff ||
+	    vma->vm_flags != old_vm_flags ||
+	    !yz_vma_eligible_for_clean_remap(mm, vma, page_addr, caller_ip)) {
+		mmap_read_unlock(mm);
+		fput(file);
+		return -EXDEV;
+	}
+	if (!vma->anon_vma && memcmp(cmd.patched, cmd.saved, cmd.len) == 0) {
+		mmap_read_unlock(mm);
+		fput(file);
+		cmd.vma_start = 0;
+		cmd.vma_len = 0;
+		cmd.restore_madvise = 0;
+		if (copy_to_user(user_ptr, &cmd, sizeof(cmd)))
+			return -EFAULT;
+		return 0;
+	}
+	if (vma_start > 0) {
+		unsigned long prev_pages;
+
+		prev = find_vma(mm, vma_start - 1);
+		if (prev && prev->vm_end == vma_start) {
+			prev_pages = vma_pages(prev);
+			if (prev_pages <= vma_pgoff &&
+			    yz_adj_vma_blocks_clean_remap(
+				prev, file, vma_pgoff - prev_pages)) {
+				mmap_read_unlock(mm);
+				fput(file);
+				return -EXDEV;
+			}
+		}
+	}
+	if (vma_end < TASK_SIZE) {
+		unsigned long cur_pages = vma_len >> PAGE_SHIFT;
+
+		next = find_vma(mm, vma_end);
+		if (next && next->vm_start == vma_end &&
+		    vma_pgoff <= ULONG_MAX - cur_pages &&
+		    yz_adj_vma_blocks_clean_remap(next, file,
+						  vma_pgoff + cur_pages)) {
+			mmap_read_unlock(mm);
+			fput(file);
+			return -EXDEV;
+		}
+	}
+	if (yz_vma_has_other_anon_pages(mm, vma_start, vma_end, page_addr)) {
+		mmap_read_unlock(mm);
+		fput(file);
+		return -EXDEV;
+	}
+	mmap_read_unlock(mm);
+
+	mapped = vm_mmap(file, vma_start, vma_len, prot,
+			 MAP_PRIVATE | MAP_FIXED, (unsigned long)base_off);
+	if (mapped == (unsigned long)-EACCES ||
+	    mapped == (unsigned long)-EPERM) {
+		mmap_read_lock(mm);
+		vma = find_vma(mm, vma_start);
+		vma_intact = vma && vma->vm_start == vma_start &&
+			     vma->vm_end == vma_end && vma->vm_file == file &&
+			     vma->vm_pgoff == vma_pgoff;
+		mmap_read_unlock(mm);
+		if (vma_intact) {
+			old_cred = ksu_cred ? override_creds(ksu_cred) : NULL;
+			if (old_cred) {
+				mapped = vm_mmap(file, vma_start, vma_len, prot,
+						 MAP_PRIVATE | MAP_FIXED,
+						 (unsigned long)base_off);
+				revert_creds(old_cred);
+			}
+		}
+	}
+
+	if (IS_ERR_VALUE(mapped) || mapped != vma_start) {
+		mmap_read_lock(mm);
+		vma = find_vma(mm, vma_start);
+		vma_intact = vma && vma->vm_start == vma_start &&
+			     vma->vm_end == vma_end && vma->vm_file == file &&
+			     vma->vm_pgoff == vma_pgoff;
+		mmap_read_unlock(mm);
+		fput(file);
+		return vma_intact ? -EXDEV : -EIO;
+	}
+
+	fput(file);
+	return 0;
+}
+
 static int yz_verify_text_page_current(unsigned long ucmd)
 {
 	struct yz_prctl_verify_text_cmd cmd;
@@ -363,15 +881,9 @@ static int yz_verify_text_page_current(unsigned long ucmd)
 	const void __user *user_ptr;
 	unsigned long page_addr;
 	unsigned int off;
-	loff_t file_off, file_size, pos;
+	loff_t file_off;
 	u64 delta, base_off;
-	const struct cred *old_cred;
-	u8 *scratch;
-	u8 *live;
-	u8 *backing;
-	size_t want;
-	ssize_t nread;
-	int ret = 0;
+	int ret;
 
 	BUILD_BUG_ON(sizeof(cmd) != 16 + 2 * YZ_PATCH_TEXT_MAX);
 
@@ -415,7 +927,7 @@ static int yz_verify_text_page_current(unsigned long ucmd)
 	}
 	delta = (u64)(page_addr - vma->vm_start);
 	base_off = (u64)vma->vm_pgoff << PAGE_SHIFT;
-	if (delta > (u64)LLONG_MAX - base_off) {
+	if (base_off > (u64)LLONG_MAX || delta > (u64)LLONG_MAX - base_off) {
 		mmap_read_unlock(current->mm);
 		return -EINVAL;
 	}
@@ -428,52 +940,8 @@ static int yz_verify_text_page_current(unsigned long ucmd)
 		return -EINVAL;
 	}
 
-	scratch = kvmalloc(PAGE_SIZE * 2, GFP_KERNEL);
-	if (!scratch) {
-		fput(file);
-		return -ENOMEM;
-	}
-	live = scratch;
-	backing = scratch + PAGE_SIZE;
-
-	if (access_process_vm(current, page_addr, live, PAGE_SIZE,
-			      FOLL_FORCE) != (int)PAGE_SIZE) {
-		ret = -EFAULT;
-		goto out;
-	}
-	if (memcmp(live + off, cmd.patched, cmd.len) != 0) {
-		ret = -EBADE;
-		goto out;
-	}
-	memcpy(live + off, cmd.saved, cmd.len);
-
-	file_size = i_size_read(file_inode(file));
-	if (file_off < 0 || file_off >= file_size) {
-		ret = -EINVAL;
-		goto out;
-	}
-	want = (file_size - file_off) < (loff_t)PAGE_SIZE
-		   ? (size_t)(file_size - file_off)
-		   : (size_t)PAGE_SIZE;
-	if (want < (size_t)off + cmd.len) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	memset(backing, 0, PAGE_SIZE);
-	pos = file_off;
-	old_cred = ksu_cred ? override_creds(ksu_cred) : NULL;
-	nread = kernel_read(file, backing, want, &pos);
-	if (old_cred)
-		revert_creds(old_cred);
-	if (nread != (ssize_t)want) {
-		ret = nread < 0 ? (int)nread : -EIO;
-		goto out;
-	}
-
-	ret = memcmp(live, backing, PAGE_SIZE) == 0 ? 0 : -EBADE;
-out:
-	kvfree(scratch);
+	ret = yz_verify_text_page_against_file(file, page_addr, file_off, off,
+					       cmd.patched, cmd.saved, cmd.len);
 	fput(file);
 	return ret;
 }
@@ -501,10 +969,13 @@ static int __nocfi yz_task_prctl_hook_impl(int option, unsigned long arg2,
 
 	subop = (u32)arg4 >> 16;
 	abi = (u32)arg4 & 0xffffU;
-	if (subop == YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE) {
+	if (subop == YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE ||
+	    subop == YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA) {
 		if (!yz_clean_mnt_ns_valid_abi(abi) ||
 		    yz_runtime_task_abi(current) != abi)
 			return -EPERM;
+		if (subop == YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA)
+			return yz_remap_clean_text_vma_current(arg5);
 		return yz_verify_text_page_current(arg5);
 	}
 
