@@ -40,7 +40,7 @@ exifinterface = "1.4.2"
 transition = "1.7.2"
 okhttp = "5.5.1"
 commons-compress = "1.28.0"
-xz = "1.12"
+xz = "1.13"
 
 [plugins]
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
