@@ -1,6 +1,7 @@
 #include <asm/mman.h>
 #include <asm/ptrace.h>
 #include <linux/cred.h>
+#include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -21,6 +22,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -33,6 +35,11 @@
 #include <linux/compat.h>
 #endif
 #include <uapi/linux/sched.h>
+#if defined(__has_include)
+#if __has_include(<linux/pgsize_migration_inline.h>)
+#include <linux/pgsize_migration_inline.h>
+#endif
+#endif
 
 #include "api.h"
 #include "feature/kernel_umount.h"
@@ -651,6 +658,59 @@ out:
 	return found;
 }
 
+#if defined(VM_PAD_MASK) && defined(VM_PAD_SHIFT) && defined(CONFIG_64BIT) &&  \
+    defined(SZ_4K) && PAGE_SIZE == SZ_4K
+#define YZ_HAS_VMA_PAD_FLAGS 1
+
+static inline vm_flags_t yz_vma_pad_flags(vm_flags_t vm_flags)
+{
+	return vm_flags & VM_PAD_MASK;
+}
+
+static inline unsigned long yz_vma_pad_pages(vm_flags_t vm_flags)
+{
+	return (unsigned long)((vm_flags & VM_PAD_MASK) >> VM_PAD_SHIFT);
+}
+
+static inline void yz_vma_set_pad_flags_locked(struct vm_area_struct *vma,
+					       vm_flags_t pad_flags)
+{
+#ifdef YZ_HAS_VM_FLAGS_SET
+	vm_flags_set(vma, pad_flags);
+#else
+	vma->vm_flags |= pad_flags;
+#endif
+}
+#else
+static inline vm_flags_t yz_vma_pad_flags(vm_flags_t vm_flags)
+{
+	(void)vm_flags;
+	return 0;
+}
+#endif
+
+static inline bool yz_vma_pad_range_valid(struct vm_area_struct *vma,
+					  unsigned long page_addr)
+{
+#ifdef YZ_HAS_VMA_PAD_FLAGS
+	unsigned long pad_pages = yz_vma_pad_pages(vma->vm_flags);
+
+	if (pad_pages) {
+		unsigned long data_end;
+
+		if (pad_pages >= vma_pages(vma))
+			return false;
+		data_end = vma->vm_end - (pad_pages << PAGE_SHIFT);
+		if (page_addr > data_end - PAGE_SIZE)
+			return false;
+	}
+#else
+	(void)vma;
+	(void)page_addr;
+#endif
+	return true;
+}
+
 static bool yz_vma_eligible_for_clean_remap(struct mm_struct *mm,
 					    struct vm_area_struct *vma,
 					    unsigned long page_addr,
@@ -667,6 +727,12 @@ static bool yz_vma_eligible_for_clean_remap(struct mm_struct *mm,
 #ifdef VM_SOFTDIRTY
 	allowed |= VM_SOFTDIRTY;
 #endif
+#ifdef YZ_HAS_VMA_PAD_FLAGS
+	allowed |= VM_PAD_MASK;
+#endif
+#ifdef VM_MTE_ALLOWED
+	allowed |= VM_MTE_ALLOWED;
+#endif
 
 	if (!vma || vma->vm_start > page_addr ||
 	    vma->vm_end < page_addr + PAGE_SIZE || !vma->vm_file)
@@ -678,6 +744,8 @@ static bool yz_vma_eligible_for_clean_remap(struct mm_struct *mm,
 	    (VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC))
 		return false;
 	if (vma->vm_flags & ~allowed)
+		return false;
+	if (!yz_vma_pad_range_valid(vma, page_addr))
 		return false;
 	if (mm->def_flags & VM_LOCKED)
 		return false;
@@ -713,14 +781,44 @@ static u32 yz_vma_flags_to_restore_madvise(vm_flags_t vm_flags)
 
 static bool yz_adj_vma_blocks_clean_remap(struct vm_area_struct *adj,
 					  struct file *file,
-					  unsigned long expected_pgoff)
+					  unsigned long expected_pgoff,
+					  bool has_pad)
 {
-	if (!adj || adj->vm_file != file || !adj->anon_vma)
+	if (!adj || adj->vm_file != file)
+		return false;
+	if (yz_vma_pad_flags(adj->vm_flags))
+		return false;
+	if (!has_pad && !adj->anon_vma)
 		return false;
 	if ((adj->vm_flags & (VM_READ | VM_WRITE | VM_EXEC | VM_SHARED |
 			      VM_MAYSHARE)) != (VM_READ | VM_EXEC))
 		return false;
 	return adj->vm_pgoff == expected_pgoff;
+}
+
+static int yz_lock_exclusive_mm_for_remap(struct mm_struct *mm, u32 abi,
+					  u64 endpoint_addr, bool check_auth)
+{
+	int tries = 0;
+
+	for (;;) {
+		mmap_read_lock(mm);
+		if (check_auth &&
+		    !yz_endpoint_verify_vma_locked(mm, abi, endpoint_addr)) {
+			mmap_read_unlock(mm);
+			return -ENOSYS;
+		}
+		if (get_nr_threads(current) != 1) {
+			mmap_read_unlock(mm);
+			return -EBUSY;
+		}
+		if (likely(atomic_read(&mm->mm_users) == 1))
+			return 0;
+		mmap_read_unlock(mm);
+		if (++tries > 5 || fatal_signal_pending(current))
+			return -EXDEV;
+		usleep_range(20, 50);
+	}
 }
 
 static int yz_remap_clean_text_vma_current(u32 abi, unsigned long ucmd)
@@ -738,6 +836,7 @@ static int yz_remap_clean_text_vma_current(u32 abi, unsigned long ucmd)
 	unsigned long prot = PROT_READ | PROT_EXEC;
 	unsigned long mapped;
 	vm_flags_t old_vm_flags;
+	vm_flags_t pad_flags;
 	unsigned int off;
 	u64 delta, base_off;
 	loff_t file_off;
@@ -763,15 +862,9 @@ static int yz_remap_clean_text_vma_current(u32 abi, unsigned long ucmd)
 
 	caller_ip = instruction_pointer(current_pt_regs());
 
-	mmap_read_lock(mm);
-	if (!yz_endpoint_verify_vma_locked(mm, abi, cmd.endpoint_addr)) {
-		mmap_read_unlock(mm);
-		return -ENOSYS;
-	}
-	if (get_nr_threads(current) != 1 || atomic_read(&mm->mm_users) != 1) {
-		mmap_read_unlock(mm);
-		return -EBUSY;
-	}
+	ret = yz_lock_exclusive_mm_for_remap(mm, abi, cmd.endpoint_addr, true);
+	if (ret)
+		return ret;
 	if (cmd.reserved != 0 || !cmd.len || cmd.len > YZ_PATCH_TEXT_MAX ||
 	    cmd.page_size != PAGE_SIZE) {
 		mmap_read_unlock(mm);
@@ -799,6 +892,7 @@ static int yz_remap_clean_text_vma_current(u32 abi, unsigned long ucmd)
 	vma_end = vma->vm_end;
 	vma_pgoff = vma->vm_pgoff;
 	old_vm_flags = vma->vm_flags;
+	pad_flags = yz_vma_pad_flags(old_vm_flags);
 	if (vma_end <= vma_start || vma_pgoff > (ULONG_MAX >> PAGE_SHIFT)) {
 		mmap_read_unlock(mm);
 		return -EXDEV;
@@ -837,11 +931,10 @@ static int yz_remap_clean_text_vma_current(u32 abi, unsigned long ucmd)
 		return -EFAULT;
 	}
 
-	mmap_read_lock(mm);
-	if (get_nr_threads(current) != 1 || atomic_read(&mm->mm_users) != 1) {
-		mmap_read_unlock(mm);
+	ret = yz_lock_exclusive_mm_for_remap(mm, abi, 0, false);
+	if (ret) {
 		fput(file);
-		return -EBUSY;
+		return ret;
 	}
 	vma = find_vma(mm, page_addr);
 	if (!vma || vma->vm_start != vma_start || vma->vm_end != vma_end ||
@@ -870,7 +963,8 @@ static int yz_remap_clean_text_vma_current(u32 abi, unsigned long ucmd)
 			prev_pages = vma_pages(prev);
 			if (prev_pages <= vma_pgoff &&
 			    yz_adj_vma_blocks_clean_remap(
-				prev, file, vma_pgoff - prev_pages)) {
+				prev, file, vma_pgoff - prev_pages,
+				pad_flags != 0)) {
 				mmap_read_unlock(mm);
 				fput(file);
 				return -EXDEV;
@@ -883,8 +977,8 @@ static int yz_remap_clean_text_vma_current(u32 abi, unsigned long ucmd)
 		next = find_vma(mm, vma_end);
 		if (next && next->vm_start == vma_end &&
 		    vma_pgoff <= ULONG_MAX - cur_pages &&
-		    yz_adj_vma_blocks_clean_remap(next, file,
-						  vma_pgoff + cur_pages)) {
+		    yz_adj_vma_blocks_clean_remap(
+			next, file, vma_pgoff + cur_pages, pad_flags != 0)) {
 			mmap_read_unlock(mm);
 			fput(file);
 			return -EXDEV;
@@ -928,6 +1022,27 @@ static int yz_remap_clean_text_vma_current(u32 abi, unsigned long ucmd)
 		fput(file);
 		return vma_intact ? -EXDEV : -EIO;
 	}
+
+#ifdef YZ_HAS_VMA_PAD_FLAGS
+	if (pad_flags) {
+		bool pad_restored = false;
+
+		mmap_write_lock(mm);
+		vma = find_vma(mm, vma_start);
+		if (vma && vma->vm_start == vma_start &&
+		    vma->vm_end == vma_end && vma->vm_file == file &&
+		    vma->vm_pgoff == vma_pgoff &&
+		    !yz_vma_pad_flags(vma->vm_flags) &&
+		    yz_vma_pad_pages(pad_flags) < vma_pages(vma)) {
+			yz_vma_set_pad_flags_locked(vma, pad_flags);
+			pad_restored = true;
+		}
+		mmap_write_unlock(mm);
+		if (unlikely(!pad_restored))
+			pr_warn_once(
+			    "yukizygisk: clean remap skipped pad restore\n");
+	}
+#endif
 
 	fput(file);
 	return 0;
@@ -992,7 +1107,8 @@ static int yz_verify_text_page_current(u32 abi, unsigned long ucmd)
 	if (!vma || vma->vm_start > page_addr ||
 	    vma->vm_end < page_addr + PAGE_SIZE ||
 	    (vma->vm_flags & (VM_READ | VM_EXEC)) != (VM_READ | VM_EXEC) ||
-	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) || !vma->vm_file) {
+	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) || !vma->vm_file ||
+	    !yz_vma_pad_range_valid(vma, page_addr)) {
 		mmap_read_unlock(mm);
 		return -EINVAL;
 	}

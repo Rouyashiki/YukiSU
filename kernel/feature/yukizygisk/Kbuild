@@ -20,6 +20,10 @@ ifneq ($(shell grep -A3 'sched_process_exit,' $(srctree)/include/trace/events/sc
 ccflags-y += -DYZ_EXIT_HAS_GROUP_DEAD
 endif
 
+ifeq ($(shell grep -wq "vm_flags_set" $(srctree)/include/linux/mm.h 2>/dev/null; echo $$?),0)
+ccflags-y += -DYZ_HAS_VM_FLAGS_SET
+endif
+
 yz-endpoint-symvers := $(firstword $(wildcard $(objtree)/Module.symvers $(KDIR)/Module.symvers $(KERNEL_SRC)/Module.symvers))
 yz-endpoint-vfs-ns := $(if $(yz-endpoint-symvers),$(shell awk '$$2 == "dentry_open" {print $$5; exit}' $(yz-endpoint-symvers)))
 ifneq ($(strip $(yz-endpoint-vfs-ns)),)
