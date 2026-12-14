@@ -133,8 +133,11 @@ bool Mapping::read(yz_endpoint_state &state) const {
   return fail(EAGAIN);
 }
 
-bool Mapping::read_snapshot(yz_child_snapshot &snapshot) const {
+bool Mapping::read_snapshot(yz_child_snapshot &snapshot,
+                            uintptr_t *out_page_addr) const {
   snapshot = {};
+  if (out_page_addr != nullptr)
+    *out_page_addr = 0;
   if (!page_)
     return fail(ENOTCONN);
   if (length_ < YZ_CHILD_SNAPSHOT_OFFSET + sizeof(yz_child_snapshot))
@@ -158,11 +161,16 @@ bool Mapping::read_snapshot(yz_child_snapshot &snapshot) const {
     memcpy(&candidate, header_words.data(), sizeof(header_words));
     if (candidate.version != YZ_CHILD_SNAPSHOT_VERSION ||
         candidate.size != sizeof(yz_child_snapshot)) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
       if (__atomic_load_n(&snap_ptr->sequence, __ATOMIC_RELAXED) != sequence)
         continue;
       return fail(EPROTONOSUPPORT);
     }
-    if (candidate.entry_count > YZ_UID_POLICY_SNAP_MAX) {
+    if (candidate.entry_count > YZ_UID_POLICY_SNAP_MAX ||
+        candidate.prctl_reserved != 0 ||
+        (candidate.prctl_option & 0x80000000U) != 0 ||
+        ((candidate.prctl_option == 0) != (candidate.prctl_cookie == 0))) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
       if (__atomic_load_n(&snap_ptr->sequence, __ATOMIC_RELAXED) != sequence)
         continue;
       return fail(EPROTO);
@@ -178,13 +186,15 @@ bool Mapping::read_snapshot(yz_child_snapshot &snapshot) const {
     if (__atomic_load_n(&snap_ptr->sequence, __ATOMIC_RELAXED) != sequence)
       continue;
     snapshot = candidate;
+    if (out_page_addr != nullptr)
+      *out_page_addr = reinterpret_cast<uintptr_t>(page_);
     return true;
   }
   return fail(EAGAIN);
 }
 
-bool read_snapshot(yz_child_snapshot &snapshot) {
-  return runtime.read_snapshot(snapshot);
+bool read_snapshot(yz_child_snapshot &snapshot, uintptr_t *out_page_addr) {
+  return runtime.read_snapshot(snapshot, out_page_addr);
 }
 
 bool lookup_uid_flags(const yz_child_snapshot &snapshot, uint32_t uid,

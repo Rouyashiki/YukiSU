@@ -14,6 +14,7 @@
 #include <linux/pgtable.h>
 #include <linux/pid.h>
 #include <linux/printk.h>
+#include <linux/random.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
@@ -359,7 +360,53 @@ static int yz_task_prctl_hook(int option, unsigned long arg2,
 
 static struct ksu_lsm_hook yz_mount_ns_prctl_lsm_hook =
     KSU_LSM_HOOK_INIT(task_prctl, "cap_task_prctl", yz_task_prctl_hook, 0);
+struct yz_mount_prctl_auth {
+	u64 cookie;
+	u32 option;
+	u32 disabled;
+} __aligned(16);
+static struct yz_mount_prctl_auth yz_mount_prctl_auth = {
+    .disabled = 1U,
+};
 static bool yz_mount_ns_prctl_hooked;
+
+static u32 yz_random_prctl_option(void)
+{
+	u32 opt;
+
+	/* Positive 32-bit int >= 0x10000000 with at least one non-ASCII byte
+	 * to stay disjoint from sequential PR_* values and ASCII fourccs. */
+	do {
+		opt = get_random_u32() & 0x7fffffffU;
+	} while (opt < 0x10000000U || (opt & 0x00808080U) == 0);
+	return opt;
+}
+
+static void yz_mount_prctl_arm(void)
+{
+	u32 opt = yz_random_prctl_option();
+	u64 cookie = 0;
+
+	while (!cookie)
+		cookie = get_random_u64();
+
+	WRITE_ONCE(yz_mount_prctl_auth.cookie, cookie);
+	WRITE_ONCE(yz_mount_prctl_auth.option, opt);
+	smp_store_release(&yz_mount_prctl_auth.disabled, 0U);
+	yz_endpoint_set_prctl_auth(opt, cookie);
+}
+
+static void yz_mount_prctl_disarm(void)
+{
+	yz_endpoint_set_prctl_auth(0, 0);
+	WRITE_ONCE(yz_mount_prctl_auth.disabled, 1U);
+}
+
+static void yz_mount_prctl_clear(void)
+{
+	WRITE_ONCE(yz_mount_prctl_auth.option, 0U);
+	WRITE_ONCE(yz_mount_prctl_auth.cookie, 0ULL);
+}
 
 static ssize_t yz_read_file_exact(struct file *file, u8 *buf, size_t want,
 				  loff_t file_off)
@@ -670,13 +717,13 @@ static bool yz_adj_vma_blocks_clean_remap(struct vm_area_struct *adj,
 {
 	if (!adj || adj->vm_file != file || !adj->anon_vma)
 		return false;
-	if ((adj->vm_flags & (VM_READ | VM_WRITE | VM_EXEC | VM_SHARED)) !=
-	    (VM_READ | VM_EXEC))
+	if ((adj->vm_flags & (VM_READ | VM_WRITE | VM_EXEC | VM_SHARED |
+			      VM_MAYSHARE)) != (VM_READ | VM_EXEC))
 		return false;
 	return adj->vm_pgoff == expected_pgoff;
 }
 
-static int yz_remap_clean_text_vma_current(unsigned long ucmd)
+static int yz_remap_clean_text_vma_current(u32 abi, unsigned long ucmd)
 {
 	struct yz_prctl_remap_text_cmd cmd;
 	struct mm_struct *mm = current->mm;
@@ -699,10 +746,10 @@ static int yz_remap_clean_text_vma_current(unsigned long ucmd)
 	bool vma_intact;
 	int ret;
 
-	BUILD_BUG_ON(sizeof(cmd) != 40 + 2 * YZ_PATCH_TEXT_MAX);
+	BUILD_BUG_ON(sizeof(cmd) != 48 + 2 * YZ_PATCH_TEXT_MAX);
 
 	if (!ucmd)
-		return -EINVAL;
+		return -ENOSYS;
 #ifdef CONFIG_COMPAT
 	user_ptr = is_compat_task() ? compat_ptr((compat_uptr_t)ucmd)
 				    : (void __user *)ucmd;
@@ -710,26 +757,39 @@ static int yz_remap_clean_text_vma_current(unsigned long ucmd)
 	user_ptr = (void __user *)ucmd;
 #endif
 	if (copy_from_user(&cmd, user_ptr, sizeof(cmd)))
-		return -EFAULT;
-	if (cmd.reserved != 0 || !cmd.len || cmd.len > YZ_PATCH_TEXT_MAX ||
-	    cmd.page_size != PAGE_SIZE)
-		return -EINVAL;
-	if (!cmd.addr || cmd.addr >= TASK_SIZE ||
-	    cmd.addr > TASK_SIZE - cmd.len)
-		return -EINVAL;
-
-	page_addr = (unsigned long)(cmd.addr & PAGE_MASK);
-	off = (unsigned int)(cmd.addr - page_addr);
-	if (off >= PAGE_SIZE || cmd.len > PAGE_SIZE - off)
-		return -EINVAL;
-
-	if (!mm || get_nr_threads(current) != 1 ||
-	    atomic_read(&mm->mm_users) != 1)
-		return -EBUSY;
+		return -ENOSYS;
+	if (!mm)
+		return -ENOSYS;
 
 	caller_ip = instruction_pointer(current_pt_regs());
 
 	mmap_read_lock(mm);
+	if (!yz_endpoint_verify_vma_locked(mm, abi, cmd.endpoint_addr)) {
+		mmap_read_unlock(mm);
+		return -ENOSYS;
+	}
+	if (get_nr_threads(current) != 1 || atomic_read(&mm->mm_users) != 1) {
+		mmap_read_unlock(mm);
+		return -EBUSY;
+	}
+	if (cmd.reserved != 0 || !cmd.len || cmd.len > YZ_PATCH_TEXT_MAX ||
+	    cmd.page_size != PAGE_SIZE) {
+		mmap_read_unlock(mm);
+		return -EINVAL;
+	}
+	if (!cmd.addr || cmd.addr >= TASK_SIZE ||
+	    cmd.addr > TASK_SIZE - cmd.len) {
+		mmap_read_unlock(mm);
+		return -EINVAL;
+	}
+
+	page_addr = (unsigned long)(cmd.addr & PAGE_MASK);
+	off = (unsigned int)(cmd.addr - page_addr);
+	if (off >= PAGE_SIZE || cmd.len > PAGE_SIZE - off) {
+		mmap_read_unlock(mm);
+		return -EINVAL;
+	}
+
 	vma = find_vma(mm, page_addr);
 	if (!yz_vma_eligible_for_clean_remap(mm, vma, page_addr, caller_ip)) {
 		mmap_read_unlock(mm);
@@ -873,9 +933,10 @@ static int yz_remap_clean_text_vma_current(unsigned long ucmd)
 	return 0;
 }
 
-static int yz_verify_text_page_current(unsigned long ucmd)
+static int yz_verify_text_page_current(u32 abi, unsigned long ucmd)
 {
 	struct yz_prctl_verify_text_cmd cmd;
+	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
 	struct file *file = NULL;
 	const void __user *user_ptr;
@@ -885,10 +946,10 @@ static int yz_verify_text_page_current(unsigned long ucmd)
 	u64 delta, base_off;
 	int ret;
 
-	BUILD_BUG_ON(sizeof(cmd) != 16 + 2 * YZ_PATCH_TEXT_MAX);
+	BUILD_BUG_ON(sizeof(cmd) != 24 + 2 * YZ_PATCH_TEXT_MAX);
 
 	if (!ucmd)
-		return -EINVAL;
+		return -ENOSYS;
 #ifdef CONFIG_COMPAT
 	user_ptr = is_compat_task() ? compat_ptr((compat_uptr_t)ucmd)
 				    : (const void __user *)ucmd;
@@ -896,44 +957,58 @@ static int yz_verify_text_page_current(unsigned long ucmd)
 	user_ptr = (const void __user *)ucmd;
 #endif
 	if (copy_from_user(&cmd, user_ptr, sizeof(cmd)))
-		return -EFAULT;
+		return -ENOSYS;
+	if (!mm)
+		return -ENOSYS;
+
+	mmap_read_lock(mm);
+	if (!yz_endpoint_verify_vma_locked(mm, abi, cmd.endpoint_addr)) {
+		mmap_read_unlock(mm);
+		return -ENOSYS;
+	}
+	if (get_nr_threads(current) != 1) {
+		mmap_read_unlock(mm);
+		return -EBUSY;
+	}
 	if (!cmd.len || cmd.len > YZ_PATCH_TEXT_MAX ||
-	    cmd.page_size != PAGE_SIZE)
+	    cmd.page_size != PAGE_SIZE) {
+		mmap_read_unlock(mm);
 		return -EINVAL;
+	}
 	if (!cmd.addr || cmd.addr >= TASK_SIZE ||
-	    cmd.addr > TASK_SIZE - cmd.len)
+	    cmd.addr > TASK_SIZE - cmd.len) {
+		mmap_read_unlock(mm);
 		return -EINVAL;
+	}
 
 	page_addr = (unsigned long)(cmd.addr & PAGE_MASK);
 	off = (unsigned int)(cmd.addr - page_addr);
-	if (off >= PAGE_SIZE || cmd.len > PAGE_SIZE - off)
+	if (off >= PAGE_SIZE || cmd.len > PAGE_SIZE - off) {
+		mmap_read_unlock(mm);
 		return -EINVAL;
+	}
 
-	if (!current->mm || get_nr_threads(current) != 1)
-		return -EBUSY;
-
-	mmap_read_lock(current->mm);
-	vma = find_vma(current->mm, page_addr);
+	vma = find_vma(mm, page_addr);
 	if (!vma || vma->vm_start > page_addr ||
 	    vma->vm_end < page_addr + PAGE_SIZE ||
 	    (vma->vm_flags & (VM_READ | VM_EXEC)) != (VM_READ | VM_EXEC) ||
-	    (vma->vm_flags & VM_SHARED) || !vma->vm_file) {
-		mmap_read_unlock(current->mm);
+	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) || !vma->vm_file) {
+		mmap_read_unlock(mm);
 		return -EINVAL;
 	}
 	if (vma->vm_pgoff > (ULLONG_MAX >> PAGE_SHIFT)) {
-		mmap_read_unlock(current->mm);
+		mmap_read_unlock(mm);
 		return -EINVAL;
 	}
 	delta = (u64)(page_addr - vma->vm_start);
 	base_off = (u64)vma->vm_pgoff << PAGE_SHIFT;
 	if (base_off > (u64)LLONG_MAX || delta > (u64)LLONG_MAX - base_off) {
-		mmap_read_unlock(current->mm);
+		mmap_read_unlock(mm);
 		return -EINVAL;
 	}
 	file_off = (loff_t)(base_off + delta);
 	file = get_file(vma->vm_file);
-	mmap_read_unlock(current->mm);
+	mmap_read_unlock(mm);
 
 	if (!S_ISREG(file_inode(file)->i_mode)) {
 		fput(file);
@@ -953,40 +1028,41 @@ static int __nocfi yz_task_prctl_hook_impl(int option, unsigned long arg2,
 {
 	yz_task_prctl_fn orig =
 	    (yz_task_prctl_fn)READ_ONCE(yz_mount_ns_prctl_lsm_hook.original);
-	u64 cookie;
-	u64 provided;
+	u32 disabled = smp_load_acquire(&yz_mount_prctl_auth.disabled);
+	u32 expected_opt = READ_ONCE(yz_mount_prctl_auth.option);
+	u64 cookie = READ_ONCE(yz_mount_prctl_auth.cookie);
+	u32 feature_off = !READ_ONCE(yukizygisk_enabled);
+	u64 provided = ((u64)(u32)arg3 << 32) | (u32)arg2;
+	u64 mismatch = (u64)((u32)option ^ expected_opt) | (provided ^ cookie) |
+		       (u64)(disabled | feature_off);
 	u32 subop;
 	u32 abi;
 
-	if (likely((u32)option != YZ_PRCTL_CHILD_OPTION) ||
-	    !READ_ONCE(yukizygisk_enabled))
-		return orig ? orig(option, arg2, arg3, arg4, arg5) : -ENOSYS;
-
-	cookie = yz_endpoint_prctl_cookie();
-	provided = ((u64)(u32)arg3 << 32) | (u32)arg2;
-	if (!cookie || provided != cookie)
+	if (likely(mismatch != 0))
 		return orig ? orig(option, arg2, arg3, arg4, arg5) : -ENOSYS;
 
 	subop = (u32)arg4 >> 16;
 	abi = (u32)arg4 & 0xffffU;
+	if (!yz_clean_mnt_ns_valid_abi(abi) ||
+	    yz_runtime_task_abi(current) != abi)
+		return orig ? orig(option, arg2, arg3, arg4, arg5) : -ENOSYS;
+
 	if (subop == YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE ||
 	    subop == YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA) {
-		if (!yz_clean_mnt_ns_valid_abi(abi) ||
-		    yz_runtime_task_abi(current) != abi)
-			return -EPERM;
-		if (subop == YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA)
-			return yz_remap_clean_text_vma_current(arg5);
-		return yz_verify_text_page_current(arg5);
+		int ret = subop == YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA
+			      ? yz_remap_clean_text_vma_current(abi, arg5)
+			      : yz_verify_text_page_current(abi, arg5);
+
+		if (ret == -ENOSYS)
+			return orig ? orig(option, arg2, arg3, arg4, arg5)
+				    : -ENOSYS;
+		return ret;
 	}
 
 	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
 	    !uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
 	    !is_zygote(current_cred()))
 		return orig ? orig(option, arg2, arg3, arg4, arg5) : -ENOSYS;
-
-	if (!yz_clean_mnt_ns_valid_abi(abi) ||
-	    yz_runtime_task_abi(current) != abi)
-		return -EPERM;
 
 	if (subop == YZ_PRCTL_SUBOP_INSTALL_CLEAN_MNT_NS) {
 		u32 generation = (u32)arg5;
@@ -1005,7 +1081,7 @@ static int __nocfi yz_task_prctl_hook_impl(int option, unsigned long arg2,
 			flags |= YZ_UID_POLICY_F_SHOULD_UMOUNT;
 		return (int)(YZ_PRCTL_UID_FLAGS_TAG | (flags & 0x3U));
 	}
-	return -EINVAL;
+	return orig ? orig(option, arg2, arg3, arg4, arg5) : -ENOSYS;
 }
 
 static int __nocfi yz_task_prctl_hook(int option, unsigned long arg2,
@@ -1023,8 +1099,11 @@ int yz_mount_ns_enable(void)
 {
 	int ret;
 
-	if (yz_mount_ns_prctl_hooked)
+	if (yz_mount_ns_prctl_hooked) {
+		if (READ_ONCE(yz_mount_prctl_auth.disabled))
+			yz_mount_prctl_arm();
 		return 0;
+	}
 	ret = ksu_register_lsm_hook(&yz_mount_ns_prctl_lsm_hook);
 	if (ret) {
 		pr_warn("yukizygisk: task_prctl hook unavailable: %d; using "
@@ -1032,16 +1111,21 @@ int yz_mount_ns_enable(void)
 			ret);
 		return ret;
 	}
+	yz_mount_prctl_arm();
 	yz_mount_ns_prctl_hooked = true;
 	return 0;
 }
 
 void yz_mount_ns_disable(void)
 {
+	yz_mount_prctl_disarm();
+	if (yz_mount_ns_prctl_hooked) {
+		ksu_unregister_lsm_hook(&yz_mount_ns_prctl_lsm_hook);
+		if (!READ_ONCE(yz_mount_ns_prctl_lsm_hook.entry))
+			yz_mount_ns_prctl_hooked = false;
+	}
 	if (!yz_mount_ns_prctl_hooked)
-		return;
-	ksu_unregister_lsm_hook(&yz_mount_ns_prctl_lsm_hook);
-	yz_mount_ns_prctl_hooked = false;
+		yz_mount_prctl_clear();
 }
 
 struct yz_install_ns_tw {

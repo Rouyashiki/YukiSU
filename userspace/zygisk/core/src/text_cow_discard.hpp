@@ -166,7 +166,9 @@ inline uint8_t
 discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
                       size_t len, TextCowFallbackFn fallback = nullptr,
                       void *fallback_user_data = nullptr) noexcept {
-  static_assert(sizeof(yz_prctl_remap_text_cmd) == 40 + 2 * YZ_PATCH_TEXT_MAX,
+  static_assert(sizeof(yz_prctl_verify_text_cmd) == 24 + 2 * YZ_PATCH_TEXT_MAX,
+                "yz_prctl_verify_text_cmd layout mismatch");
+  static_assert(sizeof(yz_prctl_remap_text_cmd) == 48 + 2 * YZ_PATCH_TEXT_MAX,
                 "yz_prctl_remap_text_cmd layout mismatch");
 
   const int saved_errno = errno;
@@ -200,12 +202,14 @@ discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
   }
 
   yz_child_snapshot snap{};
-  const bool has_prctl_cookie = endpoint::read_snapshot(snap) &&
-                                (snap.flags & YZ_SNAP_F_VALID) != 0 &&
-                                snap.prctl_cookie != 0;
+  uintptr_t endpoint_addr = 0;
+  const bool has_prctl_fastpath =
+      endpoint::read_snapshot(snap, &endpoint_addr) &&
+      (snap.flags & YZ_SNAP_F_VALID) != 0 && snap.prctl_option != 0 &&
+      snap.prctl_cookie != 0 && endpoint_addr != 0;
   errno = saved_errno;
 
-  if (has_prctl_cookie) {
+  if (has_prctl_fastpath) {
     const auto cookie_lo =
         static_cast<uintptr_t>(static_cast<uint32_t>(snap.prctl_cookie));
     const auto cookie_hi =
@@ -213,13 +217,14 @@ discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
 
     yz_prctl_remap_text_cmd remap_cmd{};
     remap_cmd.addr = static_cast<uint64_t>(addr);
+    remap_cmd.endpoint_addr = static_cast<uint64_t>(endpoint_addr);
     remap_cmd.len = static_cast<uint32_t>(len);
     remap_cmd.page_size = static_cast<uint32_t>(page_size);
     std::memcpy(remap_cmd.patched, patched, len);
     std::memcpy(remap_cmd.saved, saved, len);
 
     const long remap_ret = detail::raw_prctl(
-        YZ_PRCTL_CHILD_OPTION, cookie_lo, cookie_hi,
+        static_cast<int>(snap.prctl_option), cookie_lo, cookie_hi,
         static_cast<uintptr_t>((YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA << 16) |
                                endpoint::kAbi),
         reinterpret_cast<uintptr_t>(&remap_cmd));
@@ -240,12 +245,13 @@ discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
 
     yz_prctl_verify_text_cmd cmd{};
     cmd.addr = static_cast<uint64_t>(addr);
+    cmd.endpoint_addr = static_cast<uint64_t>(endpoint_addr);
     cmd.len = static_cast<uint32_t>(len);
     cmd.page_size = static_cast<uint32_t>(page_size);
     std::memcpy(cmd.patched, patched, len);
     std::memcpy(cmd.saved, saved, len);
     const long verify_ret = detail::raw_prctl(
-        YZ_PRCTL_CHILD_OPTION, cookie_lo, cookie_hi,
+        static_cast<int>(snap.prctl_option), cookie_lo, cookie_hi,
         static_cast<uintptr_t>((YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE << 16) |
                                endpoint::kAbi),
         reinterpret_cast<uintptr_t>(&cmd));

@@ -1050,10 +1050,11 @@ bool zd_get_flags(int uid, uint32_t *out_flags);
 
 bool try_prctl_query_uid_flags(const yz_child_snapshot &snap, int uid,
                                uint32_t *out_flags) {
-  if (out_flags == nullptr || snap.prctl_cookie == 0 || uid < 0)
+  if (out_flags == nullptr || snap.prctl_option == 0 ||
+      snap.prctl_cookie == 0 || uid < 0)
     return false;
   const long ret = prctl(
-      YZ_PRCTL_CHILD_OPTION,
+      static_cast<int>(snap.prctl_option),
       static_cast<unsigned long>(static_cast<uint32_t>(snap.prctl_cookie)),
       static_cast<unsigned long>(
           static_cast<uint32_t>(snap.prctl_cookie >> 32)),
@@ -2153,11 +2154,11 @@ bool zygisk_enter_clean_mount_ns() {
     if ((snap.flags & YZ_SNAP_F_KERNEL_UMOUNT_ENABLED) == 0 ||
         (snap.flags & YZ_SNAP_F_MODULE_MOUNTED) == 0)
       return false;
-    if (snap.prctl_cookie != 0 &&
+    if (snap.prctl_option != 0 && snap.prctl_cookie != 0 &&
         snap.clean_mnt_ns_generation == g_monitor_zygote_generation) {
       errno = 0;
       const long ret = prctl(
-          YZ_PRCTL_CHILD_OPTION,
+          static_cast<int>(snap.prctl_option),
           static_cast<unsigned long>(static_cast<uint32_t>(snap.prctl_cookie)),
           static_cast<unsigned long>(
               static_cast<uint32_t>(snap.prctl_cookie >> 32)),

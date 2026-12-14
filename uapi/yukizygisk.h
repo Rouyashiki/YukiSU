@@ -156,7 +156,7 @@ struct yz_endpoint_fd_cmd {
 };
 
 #define YZ_CHILD_SNAPSHOT_OFFSET 128U
-#define YZ_CHILD_SNAPSHOT_VERSION 1U
+#define YZ_CHILD_SNAPSHOT_VERSION 2U
 #define YZ_UID_POLICY_SNAP_MAX 480U
 
 #define YZ_SNAP_F_VALID (1U << 0)
@@ -196,6 +196,8 @@ struct yz_child_snapshot {
   __u32 clean_mnt_ns_generation;
   __u32 manager_appid;
   __u32 entry_count;
+  __u32 prctl_option;
+  __u32 prctl_reserved;
   __aligned_u64 prctl_cookie;
   struct yz_uid_policy_entry entries[YZ_UID_POLICY_SNAP_MAX];
 };
@@ -218,7 +220,6 @@ struct yz_child_snapshot_publish_cmd {
   __u32 manager_appid;
 };
 
-#define YZ_PRCTL_CHILD_OPTION 0x595a0004U
 #define YZ_PRCTL_SUBOP_INSTALL_CLEAN_MNT_NS 1U
 #define YZ_PRCTL_SUBOP_QUERY_UID_FLAGS 2U
 #define YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE 3U
@@ -235,6 +236,7 @@ struct yz_child_snapshot_publish_cmd {
 
 struct yz_prctl_verify_text_cmd {
   __aligned_u64 addr;
+  __aligned_u64 endpoint_addr;
   __u32 len;
   __u32 page_size;
   __u8 patched[YZ_PATCH_TEXT_MAX];
@@ -243,6 +245,7 @@ struct yz_prctl_verify_text_cmd {
 
 struct yz_prctl_remap_text_cmd {
   __aligned_u64 addr;
+  __aligned_u64 endpoint_addr;
   __u32 len;
   __u32 page_size;
   __u8 patched[YZ_PATCH_TEXT_MAX];

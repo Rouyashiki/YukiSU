@@ -3,13 +3,13 @@
 #include <linux/file.h>
 #include <linux/fcntl.h>
 #include <linux/highmem.h>
+#include <linux/mm.h>
 #include <linux/net.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/version.h>
 #include <linux/pid.h>
 #include <linux/pagemap.h>
-#include <linux/random.h>
 #include <linux/sched/signal.h>
 #include <linux/shmem_fs.h>
 #include <linux/spinlock.h>
@@ -56,6 +56,7 @@ static bool yz_cached_policy_complete;
 static u32 yz_cached_policy_manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
 static bool yz_cached_kernel_umount = true;
 static bool yz_cached_module_mounted;
+static u32 yz_prctl_option;
 static u64 yz_prctl_cookie;
 static struct tracepoint *yz_endpoint_exit_tp;
 static struct tracepoint *yz_endpoint_exec_tp;
@@ -112,6 +113,8 @@ static void yz_endpoint_publish_snapshot_locked(struct yz_endpoint_slot *slot)
 		snap->clean_mnt_ns_generation = slot->clean_mnt_ns_generation;
 		snap->manager_appid = yz_cached_policy_manager_appid;
 		snap->entry_count = yz_cached_policy_count;
+		snap->prctl_option = yz_prctl_option;
+		snap->prctl_reserved = 0;
 		snap->prctl_cookie = yz_prctl_cookie;
 		for (i = 0; i < yz_cached_policy_count; ++i) {
 			snap->entries[i].uid = yz_cached_policy[i].uid;
@@ -127,7 +130,9 @@ static void yz_endpoint_publish_snapshot_locked(struct yz_endpoint_slot *slot)
 		snap->clean_mnt_ns_generation = 0;
 		snap->manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
 		snap->entry_count = 0;
-		snap->prctl_cookie = yz_prctl_cookie;
+		snap->prctl_option = 0;
+		snap->prctl_reserved = 0;
+		snap->prctl_cookie = 0;
 	}
 	smp_wmb();
 	WRITE_ONCE(snap->sequence, seq + 2);
@@ -262,7 +267,7 @@ static void yz_endpoint_find_tp(struct tracepoint *tp, void *data)
 
 bool yz_endpoint_supported(void)
 {
-	return READ_ONCE(yz_endpoint_ready);
+	return smp_load_acquire(&yz_endpoint_ready);
 }
 
 int yz_endpoint_install_fd(u32 abi)
@@ -498,9 +503,56 @@ void yz_endpoint_set_clean_mnt_ns_gen(u32 abi, u32 generation)
 	spin_unlock_irqrestore(&yz_endpoint_lock, flags);
 }
 
-u64 yz_endpoint_prctl_cookie(void)
+void yz_endpoint_set_prctl_auth(u32 option, u64 cookie)
 {
-	return READ_ONCE(yz_prctl_cookie);
+	unsigned long flags;
+	unsigned int i;
+
+	if ((option == 0) != (cookie == 0)) {
+		option = 0;
+		cookie = 0;
+	}
+
+	spin_lock_irqsave(&yz_endpoint_lock, flags);
+	yz_prctl_option = option;
+	yz_prctl_cookie = cookie;
+	if (smp_load_acquire(&yz_endpoint_ready)) {
+		for (i = 0; i < ARRAY_SIZE(yz_endpoints); ++i)
+			yz_endpoint_publish_snapshot_locked(&yz_endpoints[i]);
+	}
+	spin_unlock_irqrestore(&yz_endpoint_lock, flags);
+}
+
+bool yz_endpoint_verify_vma_locked(struct mm_struct *mm, u32 abi,
+				   u64 endpoint_addr)
+{
+	struct yz_endpoint_slot *slot = yz_endpoint_slot(abi);
+	struct vm_area_struct *vma;
+	struct inode *slot_inode;
+	unsigned long flags;
+	unsigned long addr;
+
+	if (!mm || !slot || !smp_load_acquire(&yz_endpoint_ready))
+		return false;
+	if (!endpoint_addr || endpoint_addr >= TASK_SIZE ||
+	    (endpoint_addr & ~PAGE_MASK) != 0)
+		return false;
+	addr = (unsigned long)endpoint_addr;
+	vma = find_vma(mm, addr);
+	if (!vma || vma->vm_start != addr ||
+	    vma->vm_end - vma->vm_start != PAGE_SIZE || vma->vm_pgoff != 0 ||
+	    !vma->vm_file)
+		return false;
+	if ((vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC | VM_SHARED |
+			      VM_MAYWRITE | VM_MAYSHARE)) !=
+	    (VM_READ | VM_MAYSHARE))
+		return false;
+
+	spin_lock_irqsave(&yz_endpoint_lock, flags);
+	slot_inode =
+	    (yz_endpoint_ready && slot->file) ? file_inode(slot->file) : NULL;
+	spin_unlock_irqrestore(&yz_endpoint_lock, flags);
+	return slot_inode && file_inode(vma->vm_file) == slot_inode;
 }
 
 static void yz_endpoint_free(void)
@@ -527,14 +579,14 @@ int yz_endpoint_init(void)
 	int ret;
 
 	BUILD_BUG_ON(sizeof(struct yz_uid_policy_entry) != 8);
-	BUILD_BUG_ON(offsetof(struct yz_child_snapshot, entries) != 72);
-	BUILD_BUG_ON(sizeof(struct yz_child_snapshot) != 3912);
+	BUILD_BUG_ON(offsetof(struct yz_child_snapshot, entries) != 80);
+	BUILD_BUG_ON(sizeof(struct yz_child_snapshot) != 3920);
 	BUILD_BUG_ON(
 	    YZ_CHILD_SNAPSHOT_OFFSET + sizeof(struct yz_child_snapshot) > 4096);
 	BUILD_BUG_ON(sizeof(struct yz_child_snapshot) % sizeof(u32) != 0);
 
-	while (!yz_prctl_cookie)
-		yz_prctl_cookie = get_random_u64();
+	yz_prctl_option = 0;
+	yz_prctl_cookie = 0;
 
 	for (i = 0; i < ARRAY_SIZE(yz_endpoints); ++i) {
 		struct yz_endpoint_slot *slot = &yz_endpoints[i];
@@ -586,7 +638,9 @@ int yz_endpoint_init(void)
 		slot->snapshot->version = YZ_CHILD_SNAPSHOT_VERSION;
 		slot->snapshot->size = sizeof(*slot->snapshot);
 		slot->snapshot->manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
-		slot->snapshot->prctl_cookie = yz_prctl_cookie;
+		slot->snapshot->prctl_option = 0;
+		slot->snapshot->prctl_reserved = 0;
+		slot->snapshot->prctl_cookie = 0;
 	}
 	for_each_kernel_tracepoint(yz_endpoint_find_tp, NULL);
 	if (!yz_endpoint_exit_tp || !yz_endpoint_exec_tp) {
@@ -608,7 +662,7 @@ int yz_endpoint_init(void)
 		goto fail;
 	}
 	yz_endpoint_enable();
-	WRITE_ONCE(yz_endpoint_ready, true);
+	smp_store_release(&yz_endpoint_ready, true);
 	return 0;
 fail:
 	yz_endpoint_free();
@@ -619,7 +673,8 @@ void yz_endpoint_exit(void)
 {
 	if (!yz_endpoint_supported())
 		return;
-	WRITE_ONCE(yz_endpoint_ready, false);
+	smp_store_release(&yz_endpoint_ready, false);
+	yz_endpoint_set_prctl_auth(0, 0);
 	tracepoint_probe_unregister(yz_endpoint_exit_tp,
 				    (void *)yz_endpoint_on_exit, NULL);
 	tracepoint_probe_unregister(yz_endpoint_exec_tp,

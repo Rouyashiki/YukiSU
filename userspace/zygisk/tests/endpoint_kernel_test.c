@@ -37,6 +37,19 @@ static void finish(int passed, const char *reason, int line) {
       finish(0, #expression, __LINE__);                                        \
   } while (0)
 
+struct endpoint_verify_vma_query {
+  uint32_t abi;
+  uint32_t reserved;
+  uint64_t addr;
+};
+
+static int verify_endpoint_vma(int ctl, uint32_t abi, uintptr_t addr) {
+  struct endpoint_verify_vma_query query = {
+      .abi = abi, .reserved = 0, .addr = (uint64_t)addr};
+
+  return ioctl(ctl, _IOW('E', 2, struct endpoint_verify_vma_query), &query);
+}
+
 static int control(void) {
   FILE *file = fopen("/proc/misc", "r");
   unsigned minor = 0, value;
@@ -212,6 +225,26 @@ int main(int argc, char **argv) {
     CHECK(private != MAP_FAILED);
     private->available = 9;
     CHECK(!states[i]->available);
+    void *private_ro =
+        mmap(NULL, getpagesize(), PROT_READ, MAP_PRIVATE, query.fd, 0);
+    CHECK(private_ro != MAP_FAILED);
+    void *anon_ro = mmap(NULL, getpagesize(), PROT_READ,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(anon_ro != MAP_FAILED);
+    CHECK(!verify_endpoint_vma(ctl, i + 1, (uintptr_t)states[i]));
+    CHECK(verify_endpoint_vma(ctl, i == 0 ? 2 : 1, (uintptr_t)states[i]) ==
+              -1 &&
+          errno == EACCES);
+    CHECK(verify_endpoint_vma(ctl, i + 1, (uintptr_t)states[i] + 4) == -1 &&
+          errno == EACCES);
+    CHECK(verify_endpoint_vma(ctl, i + 1, (uintptr_t)private) == -1 &&
+          errno == EACCES);
+    CHECK(verify_endpoint_vma(ctl, i + 1, (uintptr_t)private_ro) == -1 &&
+          errno == EACCES);
+    CHECK(verify_endpoint_vma(ctl, i + 1, (uintptr_t)anon_ro) == -1 &&
+          errno == EACCES);
+    munmap(anon_ro, getpagesize());
+    munmap(private_ro, getpagesize());
     munmap(private, getpagesize());
   }
   struct yz_endpoint_register_cmd invalid = {.abi = 0, .listener_fd = pages[0]};

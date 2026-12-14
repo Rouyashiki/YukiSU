@@ -5,6 +5,7 @@
 
 struct cred;
 struct file;
+struct mm_struct;
 struct pt_regs;
 struct task_struct;
 struct yz_native_mode_cmd;
@@ -59,6 +60,8 @@ int yz_endpoint_unregister(void __user *arg);
 int yz_endpoint_publish_snapshot(void __user *arg);
 void yz_endpoint_refresh_policy(void);
 void yz_endpoint_set_clean_mnt_ns_gen(u32 abi, u32 generation);
-u64 yz_endpoint_prctl_cookie(void);
+void yz_endpoint_set_prctl_auth(u32 option, u64 cookie);
+bool yz_endpoint_verify_vma_locked(struct mm_struct *mm, u32 abi,
+				   u64 endpoint_addr);
 
 #endif

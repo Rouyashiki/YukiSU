@@ -234,7 +234,7 @@ static bool yz_tango_exec_address(unsigned long addr, const char *leaf)
 	mmap_read_lock(current->mm);
 	vma = find_vma(current->mm, addr);
 	valid = vma && vma->vm_start <= addr && (vma->vm_flags & VM_EXEC) &&
-		!(vma->vm_flags & VM_SHARED) &&
+		!(vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) &&
 		yz_tango_leaf(vma->vm_file, leaf);
 	mmap_read_unlock(current->mm);
 	return valid;

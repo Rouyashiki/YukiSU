@@ -460,13 +460,18 @@ static void child_snapshot_and_policy() {
   sample.clean_mnt_ns_generation = 17;
   sample.manager_appid = 10500;
   sample.entry_count = 3;
+  sample.prctl_option = 0x3580a4c1U;
   sample.prctl_cookie = 0x9988776655443322ULL;
   sample.entries[0] = {10123U, YZ_UID_POLICY_F_GRANTED_ROOT};
   sample.entries[1] = {10500U, YZ_UID_POLICY_F_SHOULD_UMOUNT};
   sample.entries[2] = {1010124U, YZ_UID_POLICY_F_SHOULD_UMOUNT};
   page.publish_snapshot(sample);
-  assert(mapping.read_snapshot(out));
+  uintptr_t page_addr = 0;
+  assert(mapping.read_snapshot(out, &page_addr));
+  assert(page_addr != 0 &&
+         (page_addr & (static_cast<uintptr_t>(getpagesize()) - 1U)) == 0);
   assert(out.catalog_cookie == sample.catalog_cookie);
+  assert(out.prctl_option == sample.prctl_option);
   assert(out.prctl_cookie == sample.prctl_cookie);
   assert(out.entry_count == 3);
 
@@ -490,6 +495,34 @@ static void child_snapshot_and_policy() {
   assert(ep::lookup_uid_flags(out, 10123U, &flags) &&
          flags == YZ_UID_POLICY_F_GRANTED_ROOT);
 
+  uintptr_t rejected_addr = 123;
+  yz_child_snapshot malformed = sample;
+  malformed.prctl_reserved = 1U;
+  page.publish_snapshot(malformed);
+  assert(!mapping.read_snapshot(out, &rejected_addr) && errno == EPROTO &&
+         rejected_addr == 0);
+
+  malformed = sample;
+  malformed.prctl_option = 0x80000001U;
+  page.publish_snapshot(malformed);
+  assert(!mapping.read_snapshot(out) && errno == EPROTO);
+
+  malformed = sample;
+  malformed.prctl_cookie = 0;
+  page.publish_snapshot(malformed);
+  assert(!mapping.read_snapshot(out) && errno == EPROTO);
+
+  malformed = sample;
+  malformed.prctl_option = 0;
+  page.publish_snapshot(malformed);
+  assert(!mapping.read_snapshot(out) && errno == EPROTO);
+
+  malformed.prctl_cookie = 0;
+  page.publish_snapshot(malformed);
+  page_addr = 0;
+  assert(mapping.read_snapshot(out, &page_addr) && out.prctl_option == 0 &&
+         out.prctl_cookie == 0 && page_addr != 0);
+
   yz_child_snapshot cur = sample;
   cur.total_modules = 0;
   cur.catalog_cookie = 0x10000000ULL;
@@ -502,6 +535,13 @@ static void child_snapshot_and_policy() {
     for (uint32_t iter = 1; iter <= 10000; ++iter) {
       cur.total_modules = iter;
       cur.catalog_cookie = 0x10000000ULL + iter;
+      if (iter & 1U) {
+        cur.prctl_option = 0U;
+        cur.prctl_cookie = 0ULL;
+      } else {
+        cur.prctl_option = sample.prctl_option;
+        cur.prctl_cookie = sample.prctl_cookie;
+      }
       cur.entry_count = 1;
       cur.entries[0] = {10000U + iter, iter & 1U};
       page.publish_snapshot(cur);
@@ -514,6 +554,12 @@ static void child_snapshot_and_policy() {
     if (mapping.read_snapshot(snap)) {
       assert(snap.entry_count == 1);
       assert(snap.catalog_cookie == 0x10000000ULL + snap.total_modules);
+      if (snap.total_modules & 1U) {
+        assert(snap.prctl_option == 0U && snap.prctl_cookie == 0ULL);
+      } else {
+        assert(snap.prctl_option == sample.prctl_option &&
+               snap.prctl_cookie == sample.prctl_cookie);
+      }
       assert(snap.entries[0].uid == 10000U + snap.total_modules);
       assert(snap.entries[0].flags == (snap.total_modules & 1U));
       ++ok_reads;

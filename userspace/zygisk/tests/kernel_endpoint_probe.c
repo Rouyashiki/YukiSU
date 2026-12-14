@@ -39,6 +39,12 @@ bool yz_collect_uid_policy_snapshot(struct yz_uid_policy_entry *entries,
   return true;
 }
 
+struct endpoint_verify_vma_query {
+  u32 abi;
+  u32 reserved;
+  u64 addr;
+};
+
 static long endpoint_ioctl(struct file *file, unsigned int command,
                            unsigned long argument) {
   if (!uid_eq(current_euid(), GLOBAL_ROOT_UID))
@@ -58,6 +64,19 @@ static long endpoint_ioctl(struct file *file, unsigned int command,
   case _IO('E', 1):
     yz_endpoint_enable();
     return 0;
+  case _IOW('E', 2, struct endpoint_verify_vma_query): {
+    struct endpoint_verify_vma_query query;
+    bool ok;
+
+    if (copy_from_user(&query, (const void __user *)argument, sizeof(query)))
+      return -EFAULT;
+    if (query.reserved || !current->mm)
+      return -EINVAL;
+    mmap_read_lock(current->mm);
+    ok = yz_endpoint_verify_vma_locked(current->mm, query.abi, query.addr);
+    mmap_read_unlock(current->mm);
+    return ok ? 0 : -EACCES;
+  }
   default:
     return -ENOTTY;
   }
