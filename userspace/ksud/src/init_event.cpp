@@ -128,19 +128,18 @@ DaemonizeResult daemonize_soft_reboot(int& ready_fd) {
     return DaemonizeResult::Daemon;
 }
 
-bool set_boot_completed(const char* value) {
-    LOGI("Setting sys.boot_completed to %s", value);
+bool set_boot_property(const char* name, const char* value) {
+    LOGI("Setting %s to %s", name, value);
 #if defined(RESETPROP_ALONE_AVAILABLE) && RESETPROP_ALONE_AVAILABLE
     std::array<char*, 4> argv = {
         const_cast<char*>("resetprop"),
-        const_cast<char*>("sys.boot_completed"),
+        const_cast<char*>(name),
         const_cast<char*>(value),
         nullptr,
     };
     return resetprop_main(3, argv.data()) == 0;
 #else
-    return exec_command({RESETPROP_PATH, "sys.boot_completed", value}, std::chrono::seconds(5))
-               .exit_code == 0;
+    return exec_command({RESETPROP_PATH, name, value}, std::chrono::seconds(5)).exit_code == 0;
 #endif
 }
 
@@ -596,7 +595,8 @@ int run_boot_completed_stage() {
 
 bool recover_soft_reboot(const std::string& phase, std::string& error) {
     const bool before_stop = phase == "reset_boot" || phase == "scripts";
-    if (!(before_stop ? set_boot_completed("1") : run_soft_reboot_command("start"))) {
+    if (!(before_stop ? set_boot_property("sys.boot_completed", "1")
+                      : run_soft_reboot_command("start"))) {
         error = before_stop ? "cannot restore boot-completed property"
                             : "Android recovery start failed";
         return false;
@@ -711,7 +711,13 @@ int soft_reboot() {
         case SoftRebootStage::PrepareWaiter:
             return waiter.prepare();
         case SoftRebootStage::ResetBoot:
-            return set_boot_completed("0") && getprop("sys.boot_completed") == "0";
+            for (const auto* property : {"sys.boot_completed", "crashrecovery.rescue_boot_count"}) {
+                if (!set_boot_property(property, "0") || getprop(property) != "0") {
+                    error = std::string("cannot reset ") + property;
+                    return false;
+                }
+            }
+            return true;
         case SoftRebootStage::Stop:
             return run_soft_reboot_command("stop");
         case SoftRebootStage::WaitStopped:
@@ -770,7 +776,7 @@ int soft_reboot() {
         return recovered;
     };
     actions.restore_boot_flag = [&] {
-        if (!set_boot_completed("1"))
+        if (!set_boot_property("sys.boot_completed", "1"))
             error += "; cannot restore boot-completed property";
     };
     const auto result = run_soft_reboot_flow(actions);
