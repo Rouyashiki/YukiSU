@@ -10,11 +10,10 @@
 
 #include "linux/printk.h"
 #include <asm/syscall.h>
+#include <linux/compat.h>
 #include <linux/mutex.h>
 #include <linux/ptrace.h>
 #include <linux/sched/task_stack.h>
-#include <linux/tracepoint.h>
-#include <trace/events/syscalls.h>
 
 #include "arch.h"
 #include "hook/syscall_event_bridge.h"
@@ -29,10 +28,13 @@
 // Tracepoint redirect handler
 // ---------------------------------------------------------------
 
-#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 {
 	struct pt_regs *current_regs;
+
+	if (!ksu_task_marked(current))
+		return;
 
 #ifdef CONFIG_COMPAT
 	/* arm64-only: do not redirect 32-bit compat syscalls. */
@@ -50,7 +52,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 	PT_REGS_ORIG_SYSCALL(current_regs) = id;
 	current_regs->syscallno = ksu_dispatcher_nr;
 }
-#endif /* CONFIG_HAVE_SYSCALL_TRACEPOINTS */
+#endif
 
 // ---------------------------------------------------------------
 // Init / Exit
@@ -96,9 +98,6 @@ void ksu_syscall_hook_manager_init(void)
 
 	pr_info("hook_manager: initializing TSR hook manager\n");
 
-	/* Initialize tracepoint marker (kretprobes + process marking) */
-	ksu_tp_marker_init();
-
 	/* Register individual syscall hooks via dispatcher */
 	ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
 	ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
@@ -108,17 +107,9 @@ void ksu_syscall_hook_manager_init(void)
 		pr_err("hook_manager: failed to register legacy sucompat path "
 		       "hooks: %d\n",
 		       ret);
-#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
-	ret =
-	    register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
-	if (ret) {
-		pr_err("hook_manager: failed to register sys_enter tracepoint: "
-		       "%d\n",
-		       ret);
-	} else {
-		pr_info("hook_manager: sys_enter tracepoint registered\n");
-	}
-#endif // #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+	ksu_tp_marker_init(ksu_sys_enter_handler);
+#endif
 	ksu_setuid_hook_init();
 	ksu_sucompat_init();
 }
@@ -132,12 +123,9 @@ void ksu_syscall_hook_manager_exit(void)
 	 */
 	ksu_sucompat_exit();
 
-#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
-	unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
-	tracepoint_synchronize_unregister();
-#endif // #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
-
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
 	ksu_tp_marker_exit();
+#endif
 
 	/* Unregister dispatcher routes before restoring the syscall table. */
 	ksu_unregister_syscall_hook(__NR_setresuid);
@@ -147,5 +135,7 @@ void ksu_syscall_hook_manager_exit(void)
 	/* Restore the syscall table after every dispatcher route has drained.
 	 */
 	ksu_syscall_hook_exit();
+	/* Wait for dispatchers that can still mark tasks. */
+	ksu_unmark_all_process();
 	ksu_setuid_hook_exit();
 }

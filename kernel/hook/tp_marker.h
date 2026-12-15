@@ -4,40 +4,24 @@
 
 #include <linux/sched.h>
 #include <linux/thread_info.h>
-#include <linux/version.h>
 
-static inline void ksu_set_task_tracepoint_flag(struct task_struct *t)
+/* ARM64 thread flags, next to TIF_KSU_DISABLE_ESCAPE_WITH_ROOT. */
+#define TIF_KSU_SYSCALL_TRACEPOINT_REDIRECT 62
+
+static inline bool ksu_task_marked(struct task_struct *t)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
-	set_task_syscall_work(t, SYSCALL_TRACEPOINT);
-#else
-	set_tsk_thread_flag(t, TIF_SYSCALL_TRACEPOINT);
-#endif // #if LINUX_VERSION_CODE >= KERNEL_VERSIO...
+	return test_tsk_thread_flag(t, TIF_KSU_SYSCALL_TRACEPOINT_REDIRECT);
 }
 
-static inline void ksu_clear_task_tracepoint_flag(struct task_struct *t)
-{
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
-	clear_task_syscall_work(t, SYSCALL_TRACEPOINT);
-#else
-	clear_tsk_thread_flag(t, TIF_SYSCALL_TRACEPOINT);
-#endif // #if LINUX_VERSION_CODE >= KERNEL_VERSIO...
-}
-
-/* Tracepoint marker management */
-void ksu_tp_marker_init(void);
+typedef void (*ksu_sys_enter_fn)(void *, struct pt_regs *, long);
+void ksu_tp_marker_init(ksu_sys_enter_fn handler);
 void ksu_tp_marker_exit(void);
 
-/* Process marking */
+void ksu_mark_task(struct task_struct *t, bool mark);
 void ksu_mark_all_process(void);
 void ksu_unmark_all_process(void);
 void ksu_mark_running_process(void);
-
-/* Per-task mark operations */
 int ksu_get_task_mark(pid_t pid);
 int ksu_set_task_mark(pid_t pid, bool mark);
-
-/* Clear flag only if no other tracepoint user */
-void ksu_clear_task_tracepoint_flag_if_needed(struct task_struct *t);
 
 #endif /* __KSU_TP_MARKER_H */

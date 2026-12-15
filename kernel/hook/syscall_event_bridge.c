@@ -75,7 +75,7 @@ static void ksu_handle_init_mark_tracker(const char __user *filename_user)
 	} else if (likely(strstr(path, "/app_process") == NULL &&
 			  strstr(path, "/adbd") == NULL &&
 			  strstr(path, "/stub_zygote") == NULL)) {
-		ksu_clear_task_tracepoint_flag_if_needed(current);
+		ksu_mark_task(current, false);
 	}
 }
 

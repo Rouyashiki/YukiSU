@@ -292,10 +292,12 @@ ksu_finalize_root_profile_common(const struct ksu_root_profile_state *state,
 		return -ENOMEM;
 	if (state->profile.flags & FLAG_KSU_NO_NEW_PRIVS)
 		set_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
+	rcu_read_lock();
 	for_each_thread(p, t)
 	{
-		ksu_set_task_tracepoint_flag(t);
+		ksu_mark_task(t, true);
 	}
+	rcu_read_unlock();
 	setup_mount_ns(state->profile.namespaces);
 	return 0;
 }
