@@ -179,8 +179,7 @@ static void KASUMI_NOCFI statmount_propagate_from(struct kstatmount *s)
 
 	s->sm.mask |= STATMOUNT_PROPAGATE_FROM;
 	if (IS_MNT_SLAVE(m))
-		s->sm.propagate_from =
-		    kasumi_query_dominating_id(m, &current->fs->root);
+		s->sm.propagate_from = kasumi_query_dominating_id(m, &s->root);
 }
 
 static int KASUMI_NOCFI statmount_mnt_root(struct kstatmount *s,
@@ -742,6 +741,22 @@ static void kasumi_query_parent(struct statmount *result,
 	}
 }
 
+static int kasumi_query_normalize_group(const struct kasumi_mount_view *view,
+					__u64 *id)
+{
+	u32 mapped;
+
+	if (!*id)
+		return 0;
+	if (*id > U32_MAX)
+		return -EAGAIN;
+	mapped = kasumi_mount_view_group_id(view, (u32)*id);
+	if (!mapped)
+		return -EAGAIN;
+	*id = mapped;
+	return 0;
+}
+
 static KASUMI_NOCFI int kasumi_query_statmount_fill(
     struct kstatmount *state, const struct mnt_id_req *request,
     struct mnt_namespace *ns, const struct kasumi_mount_view *view)
@@ -791,14 +806,21 @@ static KASUMI_NOCFI int kasumi_query_statmount_fill(
 		statmount_mnt_ns_id(state, ns);
 	if (kasumi_mount_groups_active()) {
 		if (state->sm.mask & STATMOUNT_MNT_BASIC) {
-			state->sm.mnt_peer_group = kasumi_mount_view_group_id(
-			    view, state->sm.mnt_peer_group);
-			state->sm.mnt_master = kasumi_mount_view_group_id(
-			    view, state->sm.mnt_master);
+			ret = kasumi_query_normalize_group(
+			    view, &state->sm.mnt_peer_group);
+			if (ret)
+				return ret;
+			ret = kasumi_query_normalize_group(
+			    view, &state->sm.mnt_master);
+			if (ret)
+				return ret;
 		}
-		if (state->sm.mask & STATMOUNT_PROPAGATE_FROM)
-			state->sm.propagate_from = kasumi_mount_view_group_id(
-			    view, state->sm.propagate_from);
+		if (state->sm.mask & STATMOUNT_PROPAGATE_FROM) {
+			ret = kasumi_query_normalize_group(
+			    view, &state->sm.propagate_from);
+			if (ret)
+				return ret;
+		}
 	}
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 	if (state->mask & STATMOUNT_SUPPORTED_MASK) {
@@ -813,7 +835,8 @@ static KASUMI_NOCFI int kasumi_query_statmount_fill(
 	return 0;
 }
 
-static long kasumi_query_native(const struct pt_regs *regs, bool list)
+static KASUMI_NOCFI long kasumi_query_native(const struct pt_regs *regs,
+					     bool list)
 {
 	struct kasumi_internal_vfs_guard guard;
 	long ret;
@@ -838,7 +861,7 @@ static long kasumi_query_statmount(const struct pt_regs *regs)
 	struct kstatmount *state;
 	struct path root = {};
 	unsigned int attempt = 0;
-	bool grow;
+	bool grow, fallback = false;
 	int ret;
 
 	if (flags)
@@ -897,15 +920,37 @@ static long kasumi_query_statmount(const struct pt_regs *regs)
 		grow = ret == -EAGAIN && state->seq.buf &&
 		       seq_has_overflowed(&state->seq);
 		kvfree(state->seq.buf);
-		if (!grow || check_mul_overflow(seq_size, 2, &seq_size) ||
-		    seq_size > MAX_RW_COUNT)
-			break;
+		if (grow) {
+			if (check_mul_overflow(seq_size, 2, &seq_size) ||
+			    seq_size > MAX_RW_COUNT) {
+				ret = -EOVERFLOW;
+				break;
+			}
+			continue;
+		}
+		if (ret == -EAGAIN && view &&
+		    attempt < KASUMI_MOUNT_VIEW_ATTEMPTS) {
+			kasumi_mount_view_invalidate(view);
+			kasumi_mount_view_put(view);
+			view = NULL;
+			path_put(&root);
+			memset(&root, 0, sizeof(root));
+			cond_resched();
+			continue;
+		}
+		break;
 	}
+	if (ret == -EAGAIN)
+		fallback = true;
 	kasumi_mount_view_put(view);
 	path_put(&root);
 	kfree(state);
 put_ns:
 	kasumi_query_put_ns(ns);
+	if (fallback)
+		return fatal_signal_pending(current)
+			   ? -EINTR
+			   : kasumi_query_native(regs, false);
 	return ret;
 }
 
@@ -995,6 +1040,7 @@ static long kasumi_query_listmount(const struct pt_regs *regs)
 	struct path root = {};
 	u64 *ids;
 	unsigned int attempt = 0;
+	bool fallback = false;
 	long ret;
 
 	if (flags & ~LISTMOUNT_REVERSE)
@@ -1027,6 +1073,8 @@ static long kasumi_query_listmount(const struct pt_regs *regs)
 		goto out;
 	}
 	ret = kasumi_query_view_lock(ns, &root, &view, &attempt);
+	if (ret == -EAGAIN)
+		fallback = true;
 	if (!ret) {
 		ret = kasumi_query_listmount_fill(ns, &root, view, &request,
 						  ids, capacity,
@@ -1040,6 +1088,10 @@ out:
 	path_put(&root);
 	kasumi_query_put_ns(ns);
 	kvfree(ids);
+	if (fallback)
+		return fatal_signal_pending(current)
+			   ? -EINTR
+			   : kasumi_query_native(regs, true);
 	return ret;
 }
 
