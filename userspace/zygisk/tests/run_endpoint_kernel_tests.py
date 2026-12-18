@@ -79,6 +79,10 @@ endif
             '--mount', f'type=bind,source={root},target=/production,readonly',
             f'ghcr.io/ylarod/ddk:{kmi}-{args.ddk_release}', '-lc', command], build / 'build.log')
     backend_hash = hashlib.sha256((build / 'endpoint_impl.c').read_bytes()).hexdigest()
+    cmdline = 'console=ttyAMA0 rdinit=/init panic=-1 panic_on_warn=1 loglevel=6 kaslr.disabled=1'
+    if (kmi, args.ddk_release) == ('android17-6.18-kg6', '20261202'):
+        # DDK 6.18.65 warns on writable ICC debugfs strings before /init.
+        cmdline += ' initcall_blacklist=icc_init'
     results = []
     for abi, compiler in [('64', 'aarch64-linux-gnu-gcc'), ('32', 'arm-linux-gnueabihf-gcc')]:
         init = build / ('init' + abi)
@@ -92,8 +96,7 @@ endif
                 '-cpu', 'max', '-accel', 'tcg', '-smp', '4', '-m', '1536',
                 '-nodefaults', '-nographic', '-serial', 'stdio', '-monitor', 'none',
                 '-nic', 'none', '-no-reboot', '-kernel', linux_path(build / 'Image'),
-                '-initrd', linux_path(cpio), '-append',
-                'console=ttyAMA0 rdinit=/init panic=-1 panic_on_warn=1 loglevel=6 kaslr.disabled=1'],
+                '-initrd', linux_path(cpio), '-append', cmdline],
                log, linux=True)
         text = log.read_text(errors='replace')
         if ('ENDPOINT_GUEST_PASS' not in text or

@@ -44,6 +44,7 @@ def cpio(files):
 parser = argparse.ArgumentParser()
 parser.add_argument('--out', required=True)
 parser.add_argument('--kmi', default='android16-6.12')
+parser.add_argument('--ddk-release', default='20261202')
 parser.add_argument('--secilc', default='secilc')
 parser.add_argument('--standalone', type=Path)
 parser.add_argument('--build-only', action='store_true')
@@ -164,7 +165,7 @@ cp "$KDIR/arch/arm64/boot/Image" /probe/Image
 ''', newline='\n')
 run(['docker', 'run', '--rm', '--pull=never', '--entrypoint', 'bash',
      '--mount', f'type=bind,source={out},target=/probe',
-     f'ghcr.io/ylarod/ddk:{args.kmi}-20260828', '/probe/build.sh'], out / 'build.log')
+     f'ghcr.io/ylarod/ddk:{args.kmi}-{args.ddk_release}', '/probe/build.sh'], out / 'build.log')
 if args.build_only:
     raise SystemExit(0)
 (out / 'init.c').write_text('''#define _GNU_SOURCE
@@ -185,11 +186,14 @@ int main(void) {
 ''', newline='\n')
 run(wsl(['aarch64-linux-gnu-gcc', '-static', '-O2', linux(out / 'init.c'), '-o', linux(out / 'init')]), out / 'init.log')
 (out / 'init.cpio').write_bytes(cpio([('init', out / 'init'), ('probe.ko', out / 'policydb_test.ko')]))
+cmdline = 'console=ttyAMA0 rdinit=/init panic=-1 panic_on_warn=1 kasan=on kaslr.disabled=1'
+if (args.kmi, args.ddk_release) == ('android17-6.18-kg6', '20261202'):
+    # DDK 6.18.65 warns on writable ICC debugfs strings before /init.
+    cmdline += ' initcall_blacklist=icc_init'
 run(wsl(['timeout', '180', 'qemu-system-aarch64', '-machine', 'virt,gic-version=3,mte=on',
          '-cpu', 'max', '-accel', 'tcg', '-smp', '2', '-m', '1536', '-nodefaults',
          '-nographic', '-serial', 'stdio', '-monitor', 'none', '-nic', 'none', '-no-reboot',
-         '-kernel', linux(out / 'Image'), '-initrd', linux(out / 'init.cpio'), '-append',
-         'console=ttyAMA0 rdinit=/init panic=-1 panic_on_warn=1 kasan=on kaslr.disabled=1']), out / 'guest.log')
+         '-kernel', linux(out / 'Image'), '-initrd', linux(out / 'init.cpio'), '-append', cmdline]), out / 'guest.log')
 text = (out / 'guest.log').read_text(errors='replace')
 passes = ['POLICYDB_TEST_PASS', 'POLICYDB_GUEST_PASS']
 if initial_snapshot:
