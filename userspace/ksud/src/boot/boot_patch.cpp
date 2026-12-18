@@ -833,6 +833,11 @@ int boot_patch_impl(const std::vector<std::string>& args) {
         LOGE("Inactive-slot install requires a valid current slot suffix (_a or _b)");
         return 1;
     }
+#ifdef __ANDROID__
+    if (parsed.boot_image.empty() && !ensure_gki_kernel()) {
+        return 1;
+    }
+#endif
     ksu_uts_template boot_uts_config{};
     const bool have_boot_uts_config = !parsed.uts_config.empty();
 
@@ -1988,21 +1993,97 @@ std::string read_effective_kernel_release() {
     return uts.release;
 }
 
+struct KernelReleaseVersion {
+    uint32_t major = 0;
+    uint32_t minor = 0;
+    uint32_t patch = 0;
+};
+
+std::optional<KernelReleaseVersion> parse_kernel_release_version(std::string_view text) {
+    const auto is_digit = [](char ch) { return ch >= '0' && ch <= '9'; };
+    for (size_t begin = 0; begin < text.size(); ++begin) {
+        if (!is_digit(text[begin]))
+            continue;
+        size_t first_dot = begin;
+        while (first_dot < text.size() && is_digit(text[first_dot]))
+            ++first_dot;
+        if (first_dot >= text.size())
+            break;
+        if (text[first_dot] != '.') {
+            begin = first_dot;
+            continue;
+        }
+        const size_t minor_begin = first_dot + 1;
+        size_t second_dot = minor_begin;
+        while (second_dot < text.size() && is_digit(text[second_dot]))
+            ++second_dot;
+        if (second_dot >= text.size())
+            break;
+        if (second_dot == minor_begin || text[second_dot] != '.') {
+            begin = second_dot;
+            continue;
+        }
+        const size_t patch_begin = second_dot + 1;
+        size_t patch_end = patch_begin;
+        while (patch_end < text.size() && is_digit(text[patch_end]))
+            ++patch_end;
+        if (patch_end == patch_begin) {
+            if (patch_end >= text.size())
+                break;
+            begin = patch_end;
+            continue;
+        }
+        KernelReleaseVersion version{};
+        if (parse_uint32(text.substr(begin, first_dot - begin), &version.major) &&
+            parse_uint32(text.substr(minor_begin, second_dot - minor_begin), &version.minor) &&
+            parse_uint32(text.substr(patch_begin, patch_end - patch_begin), &version.patch)) {
+            return version;
+        }
+        begin = first_dot;
+    }
+    return std::nullopt;
+}
+
+std::string read_trusted_kernel_release(const char* action) {
+    std::string full_version;
+    bool uts_view_supported = false;
+    if (!get_uts_view_original_release(&full_version, &uts_view_supported)) {
+        LOGE("UTS View original kernel identity is unavailable; refusing %s", action);
+        return "";
+    }
+    if (!uts_view_supported)
+        full_version = read_effective_kernel_release();
+    return full_version;
+}
+
 }  // namespace
+
+bool is_gki_kernel_release(std::string_view release) {
+    const auto version = parse_kernel_release_version(release);
+    if (!version)
+        return false;
+    return (version->major == 5 && version->minor >= 10) || version->major > 5;
+}
+
+bool ensure_gki_kernel() {
+    const std::string release = read_trusted_kernel_release("GKI kernel check");
+    if (release.empty())
+        return false;
+    if (!is_gki_kernel_release(release)) {
+        LOGE("only support GKI kernel");
+        return false;
+    }
+    return true;
+}
 
 std::string get_bootstrap_kmi() {
     return parse_kmi_from_release(read_effective_kernel_release());
 }
 
 std::string get_current_kmi() {
-    std::string full_version;
-    bool uts_view_supported = false;
-    if (!get_uts_view_original_release(&full_version, &uts_view_supported)) {
-        LOGE("UTS View original kernel identity is unavailable; refusing KMI auto-detection");
+    const std::string full_version = read_trusted_kernel_release("KMI auto-detection");
+    if (full_version.empty())
         return "";
-    }
-    if (!uts_view_supported)
-        full_version = read_effective_kernel_release();
     return parse_kmi_from_release(full_version);
 }
 

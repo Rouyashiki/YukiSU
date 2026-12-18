@@ -108,5 +108,24 @@ int main() {
     std::filesystem::remove(root / "release");
     assert(get_current_kmi() == "android14-6.1" && scans == previous_scans);
     assert(get_bootstrap_kmi() == "android14-6.1" && probes == 3);
+
+    assert(!is_gki_kernel_release("4.19.157-perf+"));
+    assert(!is_gki_kernel_release("5.4.242-qgki"));
+    assert(is_gki_kernel_release("5.10.209-android12-9"));
+    assert(is_gki_kernel_release("6.1.2-android14-4"));
+    assert(is_gki_kernel_release("6.18.65-4k-gc22205f6c5bc"));
+    assert(!is_gki_kernel_release("invalid"));
+
+    uts_supported = true;
+    original_ok = true;
+    original_release = "4.19.157-perf+";
+    assert(!ensure_gki_kernel());
+    original_release = "6.1.2-android14-4";
+    assert(ensure_gki_kernel());
+    original_ok = false;
+    assert(!ensure_gki_kernel());
+    original_ok = true;
+    uts_supported = false;
+    assert(ensure_gki_kernel());
     std::filesystem::remove_all(root);
 }

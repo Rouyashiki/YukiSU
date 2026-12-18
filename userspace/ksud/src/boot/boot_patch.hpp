@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 extern "C" {
@@ -23,6 +24,8 @@ int boot_info_available_partitions();
 int boot_info_slot_suffix(bool ota);
 
 // Internal functions
+bool is_gki_kernel_release(std::string_view release);
+bool ensure_gki_kernel();
 std::string get_current_kmi();
 // Use only while bootstrapping late-load before a KernelSU module exists.
 // This deliberately avoids all KernelSU/UTS ioctls.
