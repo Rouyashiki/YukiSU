@@ -99,12 +99,16 @@ static typeof(&security_validate_transition) security_validate_transition_fn;
 static write_op_fn *context_write, *access_write;
 static write_op_fn orig_context_write, orig_access_write;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+#define ksu_security_sid_to_context_compat(...)                                \
+	security_sid_to_context(__VA_ARGS__)
 #define ksu_security_bounded_transition_compat(...)                            \
 	security_bounded_transition(__VA_ARGS__)
 #define ksu_security_validate_transition_compat(...)                           \
 	security_validate_transition_fn(__VA_ARGS__)
 #else
+#define ksu_security_sid_to_context_compat(...)                                \
+	security_sid_to_context(&selinux_state, __VA_ARGS__)
 #define ksu_security_bounded_transition_compat(...)                            \
 	security_bounded_transition(&selinux_state, __VA_ARGS__)
 #define ksu_security_validate_transition_compat(...)                           \
@@ -124,23 +128,36 @@ static ssize_t my_write_context_impl(struct file *file, char *buf, size_t size)
 		return orig_context_write(file, buf, size);
 	}
 	char *canon = NULL;
-	u32 sid, len;
+	u32 sid = SECSID_NULL, backup_sid = SECSID_NULL, len = 0;
 	ssize_t length;
+	int live_rc = 0;
 
 	length = ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY,
 					 SECCLASS_SECURITY,
 					 SECURITY__CHECK_CONTEXT, NULL);
 	if (length)
 		goto out;
-	length = security_context_to_sid_with_policy(backup_sepolicy, buf, size,
-						     &sid, SECSID_NULL,
-						     GFP_KERNEL, NULL, NULL);
-	if (length) {
-		goto out;
-	}
 
-	length = security_sid_to_context_with_policy(backup_sepolicy, sid,
-						     &canon, &len);
+	/* Share the live sid2str cache with proc/xattr readers after backup
+	 * policy validation. */
+	length = security_context_to_sid_live(buf, size, &sid);
+	if (length == -EAGAIN) {
+		length = security_context_to_sid_with_policy(
+		    backup_sepolicy, buf, size, &backup_sid, SECSID_NULL,
+		    GFP_KERNEL, &sid, &live_rc);
+		if (length)
+			goto out;
+		if (live_rc)
+			length = security_sid_to_context_with_policy(
+			    backup_sepolicy, backup_sid, &canon, &len);
+		else
+			length = ksu_security_sid_to_context_compat(sid, &canon,
+								    &len);
+	} else if (length) {
+		goto out;
+	} else {
+		length = ksu_security_sid_to_context_compat(sid, &canon, &len);
+	}
 	if (length)
 		goto out;
 
@@ -1222,7 +1239,6 @@ static int security_context_to_sid_live(const char *scontext, u32 scontext_len,
 	struct selinux_policy *policy;
 	struct context context;
 	char *scontext2;
-	u32 backup_sid;
 	int rc;
 
 	if (!scontext_len)
@@ -1243,10 +1259,7 @@ retry:
 	if (rc)
 		goto out_unlock;
 
-	rc = sidtab_context_to_sid(backup_sepolicy->sidtab, &context,
-				   &backup_sid);
-	if (!rc)
-		rc = sidtab_context_to_sid(policy->sidtab, &context, sid);
+	rc = sidtab_context_to_sid(policy->sidtab, &context, sid);
 	context_destroy(&context);
 	if (rc == -ESTALE) {
 		/* Reacquire the live policy and reparse after a reload. */
