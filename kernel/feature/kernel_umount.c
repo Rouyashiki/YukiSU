@@ -260,6 +260,9 @@ static int ksu_umount_scan_mountinfo(struct file *f, bool *signature_mismatch)
 	bool complete = false;
 	int ret = 0;
 	int nt = 0, i;
+#if defined(CONFIG_TASK_XACCT) || defined(CONFIG_TASK_IO_ACCOUNTING)
+	struct task_io_accounting saved_ioac;
+#endif
 
 	if (signature_mismatch)
 		*signature_mismatch = false;
@@ -277,6 +280,9 @@ static int ksu_umount_scan_mountinfo(struct file *f, bool *signature_mismatch)
 		return -ENOMEM;
 	}
 
+#if defined(CONFIG_TASK_XACCT) || defined(CONFIG_TASK_IO_ACCOUNTING)
+	saved_ioac = current->ioac;
+#endif
 	while (total < KSU_MOUNTINFO_BUF - 1) {
 		ssize_t n = kernel_read(f, buf + total,
 					KSU_MOUNTINFO_BUF - 1 - total, &pos);
@@ -291,6 +297,9 @@ static int ksu_umount_scan_mountinfo(struct file *f, bool *signature_mismatch)
 		total += n;
 	}
 	filp_close(f, NULL);
+#if defined(CONFIG_TASK_XACCT) || defined(CONFIG_TASK_IO_ACCOUNTING)
+	current->ioac = saved_ioac;
+#endif
 	if (ret)
 		goto out;
 	if (!complete) {
