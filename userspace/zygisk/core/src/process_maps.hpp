@@ -14,7 +14,7 @@ struct MapInfo {
   bool is_private = false;
   uint64_t offset = 0;
   dev_t dev = 0;
-  ino_t inode = 0;
+  uint64_t inode = 0;
   CheckedString path;
 
   static CheckedVector<MapInfo> Scan(int *error = nullptr) noexcept;

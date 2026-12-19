@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <thread>
 #include <unistd.h>
+#include <yukiconnector.hpp>
 
 yukizygisk::linker::Library::~Library() = default;
 
@@ -44,9 +45,9 @@ bool in_specialized_child() {
 }
 } // namespace yukizygisk::hyos
 
-namespace yukizygisk::plt_lifecycle {
-bool dispatch_allowed() { return true; }
-} // namespace yukizygisk::plt_lifecycle
+extern "C" int yukiconnector_c_stealth_dispatch_allowed(void) noexcept {
+  return 1;
+}
 
 namespace {
 bool request_native_module_count(uint32_t *count, bool) {

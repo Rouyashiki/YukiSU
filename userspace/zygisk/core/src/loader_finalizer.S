@@ -5,12 +5,12 @@
 .global zygisk_finalize_loader
 .type zygisk_finalize_loader, %function
 .hidden yz_finalize_native_loader
-.hidden g_yz_ret_ctx
+.hidden yukilinker_ret_ctx
 #if defined(__aarch64__)
 zygisk_finalize_loader:
     hint #34
-    adrp x16, g_yz_ret_ctx
-    add x16, x16, :lo12:g_yz_ret_ctx
+    adrp x16, yukilinker_ret_ctx
+    add x16, x16, :lo12:yukilinker_ret_ctx
     stp x19, x20, [x16, #0]
     stp x21, x22, [x16, #16]
     stp x23, x24, [x16, #32]
@@ -36,6 +36,6 @@ zygisk_finalize_loader:
     vstmia r12, {d8-d15}
     b yz_finalize_native_loader
 .balign 4
-2:  .word g_yz_ret_ctx - (1b + 8)
+2:  .word yukilinker_ret_ctx - (1b + 8)
 #endif
 .size zygisk_finalize_loader, .-zygisk_finalize_loader

@@ -71,11 +71,15 @@ Production module fallbacks must be collected separately during device tests.
 Exception fixtures use separately compiled exception-enabled SYSTEM modules.
 They exercise the real anonymous Core's module entry and all four specialization
 callbacks, destructor cleanup, callback quarantine, requested-unload retention,
-and continuation into a healthy module. Native ZN also throws from onModuleLoaded.
-The registered loader's exception bridge remains resident while callbacks can
-run. Its extra reference is released at Core retirement when no external exception
-was caught; after a catch it remains pinned for static libc++abi thread cleanup.
-The parent no-catch process still checks complete Core and loader retirement.
+`SystemUnwindBridge` unwind-hook attach/detach, and continuation into a healthy
+module. Native ZN also throws from `onModuleLoaded`. `libyloader` is always
+unloaded and its linker counters and CFI shadow are cleaned during bootstrap
+finalization prior to Zygote `fork()`. Core catches exceptions directly through
+its local boundary with thread-scoped `SystemUnwindBridge` unwind lookups and
+stays resident after a catch for static `libc++abi` thread cleanup.
+The parent no-catch process still checks complete Core and loader retirement,
+and the forked child asserts zero `Private_Dirty` COW on the CFI shadow page
+covering the former loader range.
 Use `--mode 12` or `--mode 13` to isolate the native or ordinary exception cases.
 
 Native ZN now takes the generated ARM64/ARM32 AT_ENTRY path. Its fixtures open

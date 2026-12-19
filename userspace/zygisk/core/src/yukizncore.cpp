@@ -1,21 +1,17 @@
 #include "connector_runtime.hpp"
-#include "core_bindings.hpp"
 #include "hyos_runtime.hpp"
 #include "linker_runtime.hpp"
 #include "load_config.hpp"
-#include "loader_handoff.hpp"
 #include "log.hpp"
 #include "module_exceptions.hpp"
-#include "native_bionic.hpp"
 #include "native_module_binding.hpp"
-#include "plt_lifecycle.hpp"
-#include "solist.hpp"
 #include "text_cow_discard.hpp"
 #include "userspace/zygisk/endpoint.hpp"
 #include "zn_image_scope.hpp"
 #include "zn_symbol_table.hpp"
 #include "zygiskd.hpp"
 #include <yukiconnector.hpp>
+#include <yukilinker.hpp>
 
 #include "uapi/yukizygisk.h"
 #include "zygisk_next_api.h"
@@ -448,7 +444,7 @@ uint32_t request_runtime_generation() {
 }
 
 bool report_native_injection(uint32_t idx) {
-  if (!yukizygisk::plt_lifecycle::dispatch_allowed())
+  if (!yukiconnector::stealth::dispatch_allowed())
     return false;
   if (g_runtime_generation == 0)
     g_runtime_generation = request_runtime_generation();
@@ -582,7 +578,7 @@ struct NativePltBinding {
   yukiplt::SlotReport slot;
   yukiplt::OperationDiagnostic install;
   yukiplt::OperationDiagnostic restore;
-  bool recovery = false;
+  int recovery = 0;
 };
 yukizygisk::CheckedVector<std::unique_ptr<NativePltBinding>> g_native_plt;
 
@@ -628,7 +624,7 @@ native_plt_image(void *address, yukizygisk::linker::PrivateImagePtr &pin) {
 
 int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
                  void **original) noexcept {
-  yukizygisk::plt_lifecycle::Operation operation;
+  yukiconnector::stealth::Operation operation;
   if (!operation || symbol == nullptr || *symbol == '\0' ||
       hook_handler == nullptr ||
       (original != nullptr &&
@@ -641,7 +637,7 @@ int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
          image.error().sys_errno);
     return kFailed;
   }
-  const auto captured = yukizygisk::plt_lifecycle::capture_maps();
+  const auto captured = yukiconnector::stealth::capture_maps();
   if (!captured.ok()) {
     LOGE("PLT maps: %s errno=%d", yukiplt::error_name(captured.code),
          captured.sys_errno);
@@ -669,7 +665,7 @@ int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
       if (binding->handle.valid()) {
         yukiplt::SlotReport slot;
         size_t count = 0;
-        if (!yukiplt::query_cached(yukizygisk::plt_lifecycle::maps_cache(),
+        if (!yukiplt::query_cached(yukiconnector::stealth::maps_cache(),
                                    binding->handle, &slot, 1, &count)
                  .ok() ||
             count != 1 || slot.address == reinterpret_cast<uintptr_t>(original))
@@ -681,7 +677,7 @@ int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
     yukiplt::SlotReport current;
     size_t count = 0;
     const auto error =
-        yukiplt::query_cached(yukizygisk::plt_lifecycle::maps_cache(),
+        yukiplt::query_cached(yukiconnector::stealth::maps_cache(),
                               existing->handle, &current, 1, &count);
     if (!error.ok() || count != 1 ||
         current.status != yukiplt::SlotStatus::kInstalled ||
@@ -715,7 +711,7 @@ int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
                                      original != nullptr ? original
                                                          : &binding->original};
   auto result = yukizygisk::linker::hook_batch(
-      yukizygisk::plt_lifecycle::maps_cache(), binding->image, &request, 1,
+      yukiconnector::stealth::maps_cache(), binding->image, &request, 1,
       &binding->slot, &binding->install);
   binding->handle = std::move(result.handle);
   const bool published =
@@ -723,8 +719,8 @@ int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
   if (published && original != nullptr)
     __atomic_store_n(&binding->original, yukiplt::load_original(original),
                      __ATOMIC_RELEASE);
-  yukizygisk::plt_lifecycle::set_recovery(
-      binding->recovery, !result.ok() && binding->handle.valid());
+  yukiconnector::stealth::set_recovery(binding->recovery,
+                                       !result.ok() && binding->handle.valid());
   LOGI("PLT hook: path=%s symbol=%s result=%s cause=%s errno=%d recovery=%d",
        binding->image.path.c_str(), symbol,
        yukiplt::error_name(result.error.code),
@@ -736,26 +732,29 @@ int api_plt_hook(void *base_addr, const char *symbol, void *hook_handler,
 }
 
 void recover_native_plt() {
-  yukizygisk::plt_lifecycle::Operation operation(
-      yukizygisk::plt_lifecycle::Access::Recover);
-  if (!operation)
-    return;
-  for (auto &binding : g_native_plt) {
-    if (!binding->recovery)
-      continue;
-    yukiplt::SlotReport slot;
-    const auto error = yukizygisk::plt_lifecycle::unhook(binding->handle, &slot,
-                                                         1, &binding->restore);
-    yukizygisk::plt_lifecycle::set_recovery(binding->recovery,
-                                            binding->handle.valid());
-    LOGI("native PLT recovery: symbol=%s result=%s errno=%d consumed=%d",
-         binding->symbol.c_str(), yukiplt::error_name(error.code),
-         error.sys_errno, binding->restore.handle_consumed);
+  {
+    yukiconnector::stealth::Operation operation(
+        yukiconnector::stealth::Access::Recover);
+    if (!operation)
+      return;
+    for (auto &binding : g_native_plt) {
+      if (!binding->recovery)
+        continue;
+      yukiplt::SlotReport slot;
+      const auto error = yukiconnector::stealth::unhook(binding->handle, &slot,
+                                                        1, &binding->restore);
+      yukiconnector::stealth::set_recovery(binding->recovery,
+                                           binding->handle.valid());
+      LOGI("native PLT recovery: symbol=%s result=%s errno=%d consumed=%d",
+           binding->symbol.c_str(), yukiplt::error_name(error.code),
+           error.sys_errno, binding->restore.handle_consumed);
+    }
   }
+  (void)yukiconnector::unwind_bridge::recover();
 }
 
 int api_inline_hook(void *target, void *addr, void **original) {
-  yukizygisk::plt_lifecycle::Operation operation;
+  yukiconnector::stealth::Operation operation;
   if (!operation || target == nullptr || addr == nullptr ||
       (original != nullptr &&
        reinterpret_cast<uintptr_t>(original) % alignof(void *) != 0)) {
@@ -796,8 +795,8 @@ int api_inline_hook(void *target, void *addr, void **original) {
 }
 
 int api_inline_unhook(void *target) {
-  yukizygisk::plt_lifecycle::Operation operation(
-      yukizygisk::plt_lifecycle::Access::Recover);
+  yukiconnector::stealth::Operation operation(
+      yukiconnector::stealth::Access::Recover);
   if (!operation || target == nullptr)
     return kFailed;
   yukizygisk::linker::PrivateImagePtr pin;
@@ -996,7 +995,7 @@ int resolve_system_image_from_path(const char *path, ResolvedImageView *out) {
     int error = 0;
     bool matched = false;
   } phdr_ctx{want, out->phdr_storage, 0, 0, {}, 0, false};
-  core_system_iterate_phdr(
+  yukilinker_c_core_system_iterate_phdr(
       [](dl_phdr_info *info, size_t, void *raw) noexcept -> int {
         auto *ctx = static_cast<PhdrMatchCtx *>(raw);
         if (ctx->matched || info == nullptr || info->dlpi_phdr == nullptr ||
@@ -1101,7 +1100,7 @@ ZnSymbolResolver *api_new_symbol_resolver(const char *path, void *base_addr) {
         }
         reset_target();
         return yukizygisk::zn::with_system_image_scope(
-            core_system_iterate_phdr, [&]() noexcept {
+            yukilinker_c_core_system_iterate_phdr, [&]() noexcept {
               const int result =
                   resolve_system_image_from_base_addr(address, hint, &target);
               return result ? result : collect();
@@ -1122,7 +1121,7 @@ ZnSymbolResolver *api_new_symbol_resolver(const char *path, void *base_addr) {
         }
         reset_target();
         return yukizygisk::zn::with_system_image_scope(
-            core_system_iterate_phdr, [&]() noexcept {
+            yukilinker_c_core_system_iterate_phdr, [&]() noexcept {
               const int result = resolve_system_image_from_path(name, &target);
               return result ? result : collect();
             });
@@ -1230,7 +1229,7 @@ auto module_id_of(const zygiskd::NativeModuleInfo &info) noexcept {
 
 bool load_native_module_from_fd(const zygiskd::NativeModuleInfo &info,
                                 uint32_t idx, int lib_fd, bool early) {
-  yukizygisk::plt_lifecycle::ExternalScope external;
+  yukiconnector::stealth::ExternalScope external;
   if (!external) {
     LOGE("native module load barrier: idx=%u errno=%d", idx, external.error());
     if (lib_fd >= 0)
@@ -1306,7 +1305,7 @@ bool load_native_module_from_fd(const zygiskd::NativeModuleInfo &info,
     retire_failed();
     return false;
   }
-  if (!yukizygisk::plt_lifecycle::dispatch_allowed())
+  if (!yukiconnector::stealth::dispatch_allowed())
     return false;
   auto *mod =
       reinterpret_cast<ZygiskNextModule *>(handle->library.symbol("zn_module"));
@@ -1323,7 +1322,7 @@ bool load_native_module_from_fd(const zygiskd::NativeModuleInfo &info,
     return false;
   }
 
-  if (!yukizygisk::plt_lifecycle::dispatch_allowed())
+  if (!yukiconnector::stealth::dispatch_allowed())
     return false;
   LOGI("native module onModuleLoaded: %s early=%u", module_id.c_str(),
        early ? 1U : 0U);
@@ -1338,6 +1337,14 @@ bool load_native_module_from_fd(const zygiskd::NativeModuleInfo &info,
       yukizygisk::hyos::end_module_registration(false);
       return false;
     }
+    if (!handle->library.is_private() &&
+        !yukiconnector::unwind_bridge::attach(
+            reinterpret_cast<const void *>(mod->onModuleLoaded), nullptr)) {
+      LOGE("native module %s system unwind bridge attach failed",
+           module_id.c_str());
+      if (yukiconnector::stealth::recovery_pending())
+        (void)yukiconnector::unwind_bridge::recover();
+    }
     callback_completed = yukizygisk::module_exceptions::on_module_loaded(
         mod->onModuleLoaded, handle, &g_api);
   }
@@ -1350,7 +1357,7 @@ bool load_native_module_from_fd(const zygiskd::NativeModuleInfo &info,
          module_id.c_str(), idx);
     return false;
   }
-  if (!yukizygisk::plt_lifecycle::dispatch_allowed())
+  if (!yukiconnector::stealth::dispatch_allowed())
     return false;
   handle->hyos_registered =
       yukizygisk::hyos::registered_module_count() > registrations_before;
@@ -1436,7 +1443,7 @@ void load_early_modules() {
 }
 
 void load_matching_modules() {
-  if (!yukizygisk::plt_lifecycle::dispatch_allowed())
+  if (!yukiconnector::stealth::dispatch_allowed())
     return;
   yukizygisk::CheckedString exe;
   if (!self_exe_path(exe) || exe.empty())
@@ -1451,7 +1458,7 @@ void load_matching_modules() {
   LOGI("native core: module count=%u", count);
 
   for (uint32_t i = 0; i < count; ++i) {
-    if (!yukizygisk::plt_lifecycle::dispatch_allowed())
+    if (!yukiconnector::stealth::dispatch_allowed())
       break;
     zygiskd::NativeModuleInfo info{};
     if (!request_native_info(i, &info))
@@ -1490,7 +1497,7 @@ void load_matching_modules() {
 }
 
 bool sync_early_native_reports_once() {
-  if (!yukizygisk::plt_lifecycle::dispatch_allowed())
+  if (!yukiconnector::stealth::dispatch_allowed())
     return false;
   if (!has_pending_early_report())
     return true;
@@ -1529,7 +1536,7 @@ void *deferred_native_sync_main(void *) {
   constexpr useconds_t kSleepUs = 100000;
 
   for (int i = 0; i < kAttempts; i++) {
-    if (!yukizygisk::plt_lifecycle::dispatch_allowed()) {
+    if (!yukiconnector::stealth::dispatch_allowed()) {
       restore_native_load_policy();
       return nullptr;
     }
@@ -1545,7 +1552,7 @@ void *deferred_native_sync_main(void *) {
 }
 
 void maybe_start_deferred_native_sync() {
-  if (!yukizygisk::plt_lifecycle::dispatch_allowed())
+  if (!yukiconnector::stealth::dispatch_allowed())
     return;
   if (!has_pending_early_report())
     return;
@@ -1586,6 +1593,7 @@ void core_start() {
     restore_native_load_policy();
     return;
   }
+  (void)yukilinker::bionic::prepare_linker();
   g_runtime_generation = request_runtime_generation();
   load_config();
   (void)yukizygisk::hyos::initialize(open_hyos_control_session,
@@ -1758,17 +1766,17 @@ zygisk_core_entry(const char * /*self_path*/, void *loader_self,
   }
   const auto result =
       g_self_base == 0
-          ? yukizygisk::handoff::verify_loaded(
+          ? yukilinker::handoff::verify_loaded(
                 reinterpret_cast<uintptr_t>(core_start), g_loader_base)
-          : yukizygisk::handoff::verify(g_self_base, g_self_size,
+          : yukilinker::handoff::verify(g_self_base, g_self_size,
                                         g_loader_base);
   if (!result.complete && !result.tls_retained)
     LOGE("native loader verification failed: %s", result.reason);
   g_loader_unmap_safe =
       result.complete &&
       yukizygisk::linker::handoff_ready(g_self_base, g_self_size) &&
-      yukizygisk::handoff::anonymous_image_matches(g_self_base, g_self_size) &&
-      core_runtime_profile_ready(g_self_base, g_self_size);
+      yukilinker::handoff::anonymous_image_matches(g_self_base, g_self_size) &&
+      yukilinker::core::runtime_profile_ready(g_self_base, g_self_size);
   LOGI("native loader handoff: %s; slot=%p target=%p; retain=%d", result.reason,
        reinterpret_cast<void *>(result.slot),
        reinterpret_cast<void *>(result.target), !g_loader_unmap_safe);
@@ -1776,47 +1784,47 @@ zygisk_core_entry(const char * /*self_path*/, void *loader_self,
 
 extern "C" [[gnu::visibility("default")]] bool
 zygisk_bootstrap_handoff_ready() {
-  return yukizygisk::plt_lifecycle::dispatch_allowed() && g_loader_unmap_safe;
+  return yukiconnector::stealth::dispatch_allowed() && g_loader_unmap_safe;
 }
 
 extern "C" [[gnu::visibility("default")]] bool
 zygisk_bootstrap_handoff_complete() {
-  return yukizygisk::plt_lifecycle::dispatch_allowed() && g_loader_unmap_safe &&
-         yukizygisk::handoff::retirement_ready();
+  return yukiconnector::stealth::dispatch_allowed() && g_loader_unmap_safe &&
+         yukilinker::handoff::retirement_ready();
 }
-
-extern "C" [[noreturn]] void yz_self_unmap_tail(void *, size_t,
-                                                CoreUnmapFunction);
 
 namespace {
 void retire_idle_native_core() {
 #ifdef __aarch64__
-  const uintptr_t resume = g_yz_ret_ctx[11];
-  const uintptr_t stack = g_yz_ret_ctx[12];
+  const uintptr_t resume = yukilinker_ret_ctx[11];
+  const uintptr_t stack = yukilinker_ret_ctx[12];
 #else
-  const uintptr_t resume = g_yz_ret_ctx[8];
-  const uintptr_t stack = g_yz_ret_ctx[9];
+  const uintptr_t resume = yukilinker_ret_ctx[8];
+  const uintptr_t stack = yukilinker_ret_ctx[9];
 #endif
   if (!resume || !stack || !g_self_base || !g_self_size || g_loader_base ||
       (resume >= g_self_base && resume - g_self_base < g_self_size) ||
-      !yukizygisk::plt_lifecycle::retirement_window_ready(false))
+      !yukiconnector::stealth::retirement_window_ready(false))
     return;
-  if (!core_runtime_closed()) {
-    yukizygisk::plt_lifecycle::Operation operation(
-        yukizygisk::plt_lifecycle::Access::Retire);
+  if (!yukilinker::core::runtime_closed()) {
+    yukiconnector::stealth::Operation operation(
+        yukiconnector::stealth::Access::Retire);
     if (!operation || !g_loaded_modules.empty() || !g_native_plt.empty() ||
-        !g_native_inline_hooks.empty())
+        !g_native_inline_hooks.empty() ||
+        yukiconnector::stealth::recovery_pending() ||
+        yukiconnector::unwind_bridge::has_active_hooks() ||
+        yukizygisk::module_exceptions::any_exception_caught())
       return;
     if (!yukizygisk::connector::drain_and_check_idle(
             yukizygisk::connector::single_threaded_process()) ||
         !yukizygisk::hyos::release_idle_storage() ||
-        !yukizygisk::plt_lifecycle::shutdown())
+        !yukizygisk::connector::shutdown_stealth())
       return;
     operation.seal();
     if (!yukizygisk::linker::shutdown())
       return;
-    if (!yukizygisk::plt_lifecycle::retirement_window_ready(
-            core_private_tsd_used())) {
+    if (!yukiconnector::stealth::retirement_window_ready(
+            yukilinker::core::private_tsd_used())) {
       LOGI("native core retirement deferred by remaining thread state");
       return;
     }
@@ -1824,15 +1832,16 @@ void retire_idle_native_core() {
     yukizygisk::CheckedVector<InlineHookRecord>().swap(g_native_inline_hooks);
     yukizygisk::CheckedVector<std::unique_ptr<NativePltBinding>>().swap(
         g_native_plt);
+    yukiconnector::unwind_bridge::trim_idle_storage();
     if (!yukizygisk::connector::trim_idle_storage())
       return;
     yukizygisk::endpoint::release();
   }
-  const auto unmap = core_retirement_unmap();
-  const int status = core_finish_runtime_retirement();
-  if (core_runtime_closed())
-    yz_self_unmap_tail(reinterpret_cast<void *>(g_self_base), g_self_size,
-                       status == 0 ? unmap : nullptr);
+  const auto unmap = yukilinker::core::retirement_unmap();
+  const int status = yukilinker::core::finish_runtime_retirement();
+  if (yukilinker::core::runtime_closed())
+    yukilinker_self_unmap_tail(reinterpret_cast<void *>(g_self_base),
+                               g_self_size, status == 0 ? unmap : nullptr);
 }
 } // namespace
 
@@ -1843,7 +1852,7 @@ extern "C" [[gnu::visibility("hidden")]] void yz_finalize_native_loader(int,
     return;
   }
   {
-    yukizygisk::plt_lifecycle::ExternalScope external;
+    yukiconnector::stealth::ExternalScope external;
     if (!external) {
       LOGE("native loader retirement barrier: errno=%d", external.error());
       return;
@@ -1854,7 +1863,7 @@ extern "C" [[gnu::visibility("hidden")]] void yz_finalize_native_loader(int,
       return;
     }
 
-    const bool released = yukizygisk::handoff::close_loader_reference();
+    const bool released = yukilinker::handoff::close_loader_reference();
     LOGI("native finalize_loader: bootstrap reference released=%d", released);
     if (released)
       g_loader_base = 0;

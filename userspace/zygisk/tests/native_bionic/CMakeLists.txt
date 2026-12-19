@@ -84,13 +84,12 @@ target_compile_definitions(integration_ordinary_core PRIVATE
 target_include_directories(integration_ordinary_core PRIVATE ${ROOT} ${CORE} ../../include)
 target_compile_options(integration_ordinary_core PRIVATE -UNDEBUG -fno-exceptions -fno-rtti
     -fvisibility=hidden -fno-stack-protector -fno-c++-static-destructors)
-target_link_libraries(integration_ordinary_core PRIVATE YukiConnector::yukiconnector dl)
+target_link_libraries(integration_ordinary_core PRIVATE YukiConnector::yukiconnector YukiConnector::linker_anonymous_core dl)
 target_link_options(integration_ordinary_core PRIVATE -Wl,-Bsymbolic-functions
     -Wl,--wrap=yz_patch_text_checked
     -Wl,--wrap=yz_log
     -Wl,--exclude-libs,ALL -Wl,-z,now -Wl,-z,defs -Wl,-z,max-page-size=16384
-    -Wl,--wrap=pthread_key_create -Wl,--wrap=pthread_key_delete -Wl,--wrap=fork
-    -Wl,--wrap=dl_iterate_phdr -Wl,--wrap=dl_unwind_find_exidx)
+    -Wl,--wrap=fork)
 
 add_executable(handoff_bionic handoff_bionic.cpp registers.S)
 target_include_directories(handoff_bionic PRIVATE

@@ -93,7 +93,7 @@ struct PrivateImage {
 using PrivateImagePtr = yukiplt::detail::CheckedShared<PrivateImage>;
 using PrivateImages = CheckedVector<PrivateImagePtr>;
 yukiplt::Result<PrivateImagePtr> private_image(const void *address);
-yukiplt::Result<PrivateImagePtr> private_image(dev_t device, ino_t inode,
+yukiplt::Result<PrivateImagePtr> private_image(dev_t device, uint64_t inode,
                                                bool *ambiguous = nullptr);
 yukiplt::Result<PrivateImages> private_images();
 yukiplt::HookResult hook_batch(yukiplt::MapsCache &cache,

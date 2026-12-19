@@ -3,11 +3,11 @@
  *
  * RegisterNatives installs a plain function pointer, so the wrapper never
  * passes through the inline-hook capture trampoline that records the caller
- * context. Each stub records the same context into g_yz_ret_ctx and then
- * tail-branches to the C++ wrapper, which lets yz_self_unmap_tail restore a
+ * context. Each stub records the same context into yukilinker_ret_ctx and then
+ * tail-branches to the C++ wrapper, which lets yukilinker_self_unmap_tail restore a
  * continuation outside the core before the anonymous mapping is released.
  *
- * The saved layout matches yz_self_unmap_tail:
+ * The saved layout matches yukilinker_self_unmap_tail:
  *   AArch64  x19-x28, x29, x30, sp, d8-d15
  *   ARM32    r4-r11, lr, sp, d8-d15
  */
@@ -25,8 +25,8 @@
     .type \name, %function
 \name:
     hint #34
-    adrp x16, g_yz_ret_ctx
-    add  x16, x16, :lo12:g_yz_ret_ctx
+    adrp x16, yukilinker_ret_ctx
+    add  x16, x16, :lo12:yukilinker_ret_ctx
     stp  x19, x20, [x16, #0]
     stp  x21, x22, [x16, #16]
     stp  x23, x24, [x16, #32]
@@ -69,7 +69,7 @@
     ldr  r12, [r12, #(\index * 4)]
     bx   r12
     .balign 4
-7:  .word g_yz_ret_ctx - (4b + 8)
+7:  .word yukilinker_ret_ctx - (4b + 8)
 8:  .word g_yz_jni_targets - (5b + 8)
     .size \name, .-\name
 .endm

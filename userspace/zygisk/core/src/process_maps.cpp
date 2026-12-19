@@ -4,7 +4,6 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <memory>
 #include <string_view>
 #include <sys/mman.h>
@@ -62,8 +61,7 @@ bool parse(const char *line, size_t length, MapInfo &map,
   if (!separator(cursor, end) || !number(cursor, end, offset, 16) ||
       !separator(cursor, end) || !number(cursor, end, major_id, 16) ||
       !consume(cursor, end, ':') || !number(cursor, end, minor_id, 16) ||
-      !separator(cursor, end) || !number(cursor, end, inode, 10) ||
-      inode > std::numeric_limits<ino_t>::max())
+      !separator(cursor, end) || !number(cursor, end, inode, 10))
     return false;
   if (cursor != end && !separator(cursor, end))
     return false;
@@ -79,7 +77,7 @@ bool parse(const char *line, size_t length, MapInfo &map,
   map.is_private = p == 'p';
   map.offset = offset;
   map.dev = makedev(major_id, minor_id);
-  map.inode = static_cast<ino_t>(inode);
+  map.inode = inode;
   path = std::string_view(cursor, static_cast<size_t>(end - cursor));
   return true;
 }

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import platform
 import subprocess
 import tempfile
 
@@ -431,7 +432,8 @@ struct RuntimeHeaderRange {
   size_t size = 0;
 };
 int find_runtime_header(dl_phdr_info *, size_t, void *) { return 0; }
-int core_system_iterate_phdr(int (*)(dl_phdr_info *, size_t, void *), void *data) {
+extern "C" int yukilinker_c_core_system_iterate_phdr(
+    int (*)(dl_phdr_info *, size_t, void *), void *data) {
   auto *range = static_cast<RuntimeHeaderRange *>(data);
   range->start = g_spy_addr;
   range->size = g_spy_size;
@@ -585,3 +587,25 @@ int main() {
         '-Wl,--wrap=pthread_key_create', '-Wl,--wrap=pthread_key_delete',
         '-Wl,--wrap=madvise', str(p1_test), '-o', str(p1_bin))
     run(str(p1_bin))
+
+    yukilinker = root / 'userspace/zygisk/third_party/yukiconnector/third_party/yukilinker'
+    cfi_src = (yukilinker / 'src/bionic/cfi_shadow.cpp').read_text()
+    cfi_begin = cfi_src.index('constexpr uintptr_t kCfiShadowGranularity')
+    cfi_end = cfi_src.index('\n}  // namespace yukilinker::bionic::detail', cfi_begin)
+    (build / 'cfi_shadow_under_test.inc').write_text(cfi_src[cfi_begin:cfi_end] + '\n')
+    cfi_bin = build / 'cfi_shadow_test'
+    run(compiler, *flags, '-I' + str(build),
+        str(root / 'userspace/zygisk/tests/cfi_shadow_test.cpp'), '-o', str(cfi_bin))
+    run(str(cfi_bin))
+
+    _host_machine = platform.machine().lower()
+    _barrier_arch = 'arm64' if _host_machine in ('aarch64', 'arm64') else (
+        'arm32' if _host_machine.startswith('arm') else 'x86')
+    scope_bin = build / 'module_exception_scope_test'
+    run(compiler, *flags, '-pthread', '-fexceptions', '-fno-rtti',
+        '-I' + str(root), '-I' + str(yukilinker / 'include'),
+        str(yukilinker / 'src/runtime/module_exception_bridge.cpp'),
+        str(yukilinker / f'src/arch/{_barrier_arch}/call_barrier.S'),
+        str(root / 'userspace/zygisk/tests/module_exception_scope_test.cpp'),
+        '-o', str(scope_bin))
+    run(str(scope_bin))

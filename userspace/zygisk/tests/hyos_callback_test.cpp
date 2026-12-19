@@ -55,14 +55,22 @@ Execution::~Execution() {
 }
 } // namespace yukizygisk::linker
 
-namespace yukizygisk::plt_lifecycle {
-ExternalScope::ExternalScope(unsigned) noexcept : owner_(true) { ++barriers; }
-ExternalScope::~ExternalScope() {
-  check(owner_);
+extern "C" int yukiconnector_c_stealth_external_enter(uint32_t, int *out_owner,
+                                                      int *out_error) noexcept {
+  if (out_owner != nullptr)
+    *out_owner = 1;
+  if (out_error != nullptr)
+    *out_error = 0;
+  ++barriers;
+  return 0;
+}
+extern "C" void yukiconnector_c_stealth_external_leave(int owner) noexcept {
+  check(owner == 1);
   --barriers;
 }
-bool dispatch_allowed() noexcept { return true; }
-} // namespace yukizygisk::plt_lifecycle
+extern "C" int yukiconnector_c_stealth_dispatch_allowed(void) noexcept {
+  return 1;
+}
 
 namespace yukiplt {
 HookHandle::~HookHandle() = default;

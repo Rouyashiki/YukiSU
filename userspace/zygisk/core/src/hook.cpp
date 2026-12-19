@@ -1,9 +1,7 @@
 #include "checked_bitmap.hpp"
-#include "core_bindings.hpp"
-
-#include "plt_lifecycle.hpp"
 #include "process_maps.hpp"
 #include <yukiconnector.hpp>
+#include <yukilinker.hpp>
 
 #include <jni.h>
 
@@ -92,7 +90,7 @@ using ArtPostForkChildFn = void (*)(void *, bool, bool);
 yukiplt::OriginalSlot<char *(*)(const char *)> g_strdup;
 yukiplt::HookHandle g_strdup_handle;
 yukiplt::OperationDiagnostic g_strdup_diagnostic;
-bool g_strdup_recovery = false;
+int g_strdup_recovery = 0;
 
 yukiihook_c_hook *g_fork_inline_hook = nullptr;
 ForkFn g_fork_target_fn = nullptr;
@@ -307,15 +305,15 @@ void retire_parent_bootstrap_plt() {
   if (g_strdup_callbacks.load(std::memory_order_acquire) != 0 ||
       current_thread_count() != 1)
     return;
-  yukizygisk::plt_lifecycle::Operation operation(
-      yukizygisk::plt_lifecycle::Access::Recover);
+  yukiconnector::stealth::Operation operation(
+      yukiconnector::stealth::Access::Recover);
   if (!operation)
     return;
   yukiplt::SlotReport slot;
-  const auto error = yukizygisk::plt_lifecycle::unhook(g_strdup_handle, &slot,
-                                                       1, &g_strdup_diagnostic);
-  yukizygisk::plt_lifecycle::set_recovery(g_strdup_recovery,
-                                          g_strdup_handle.valid());
+  const auto error = yukiconnector::stealth::unhook(g_strdup_handle, &slot, 1,
+                                                    &g_strdup_diagnostic);
+  yukiconnector::stealth::set_recovery(g_strdup_recovery,
+                                       g_strdup_handle.valid());
   if (!g_strdup_handle.valid()) {
     g_strdup_quiet = true;
     ZLOGI("parent bootstrap PLT retired before fork");
@@ -337,7 +335,7 @@ void ensure_art_hook_installed() {
     g_art_state = ArtHookState::Deferred;
     return;
   }
-  yukizygisk::plt_lifecycle::Operation operation;
+  yukiconnector::stealth::Operation operation;
   if (!operation)
     return;
   auto art = find_unique_image("libart.so");
@@ -417,8 +415,8 @@ void retire_child_hooks(bool include_art, bool allow_foreign_bypass) {
   if (g_zygote_pid == 0 || getpid() == g_zygote_pid)
     return;
   const int threads = current_thread_count();
-  yukizygisk::plt_lifecycle::Operation operation(
-      yukizygisk::plt_lifecycle::Access::Recover);
+  yukiconnector::stealth::Operation operation(
+      yukiconnector::stealth::Access::Recover);
   if (!operation)
     return;
   auto retire_inline = [&](yukiihook_c_hook **slot, const char *name) -> bool {
@@ -436,19 +434,19 @@ void retire_child_hooks(bool include_art, bool allow_foreign_bypass) {
     return false;
   };
   if (g_fork_inline_hook != nullptr) {
-    yukizygisk::plt_lifecycle::set_underlying_fork(nullptr);
+    yukiconnector::stealth::set_underlying_fork(nullptr);
     if (!retire_inline(&g_fork_inline_hook, "fork"))
-      yukizygisk::plt_lifecycle::set_underlying_fork(g_fork_trampoline_fn);
+      yukiconnector::stealth::set_underlying_fork(g_fork_trampoline_fn);
   }
   if (g_fork_inline_hook == nullptr && threads == 1)
     g_fork_quiet = true;
   if (g_strdup_handle.valid()) {
     yz_mark_runtime_header_touched();
     yukiplt::SlotReport slot;
-    const auto error = yukizygisk::plt_lifecycle::unhook(
-        g_strdup_handle, &slot, 1, &g_strdup_diagnostic);
-    yukizygisk::plt_lifecycle::set_recovery(g_strdup_recovery,
-                                            g_strdup_handle.valid());
+    const auto error = yukiconnector::stealth::unhook(g_strdup_handle, &slot, 1,
+                                                      &g_strdup_diagnostic);
+    yukiconnector::stealth::set_recovery(g_strdup_recovery,
+                                         g_strdup_handle.valid());
     if (!error.ok())
       ZLOGE("child bootstrap PLT retirement: %s errno=%d consumed=%d",
             yukiplt::error_name(error.code), error.sys_errno,
@@ -562,7 +560,7 @@ int new_fork() {
     prepare_parent_pre_fork();
   auto *const fork_fn =
       g_fork_inline_hook != nullptr ? g_fork_trampoline_fn : g_fork_target_fn;
-  const int result = yukizygisk::plt_lifecycle::fork_process(fork_fn);
+  const int result = yukizygisk::connector::fork_process(fork_fn);
   if (result == 0) {
     g_strdup_callbacks.store(0, std::memory_order_release);
     g_fork_callbacks.store(1, std::memory_order_release);
@@ -615,7 +613,7 @@ void ctx_fork_pre(ZygiskContext *ctx, bool fifo_ui = false) {
   ctx->fork_attempted = true;
   auto *const fork_fn =
       g_fork_inline_hook != nullptr ? g_fork_trampoline_fn : g_fork_target_fn;
-  ctx->pid = yukizygisk::plt_lifecycle::fork_process(fork_fn);
+  ctx->pid = yukizygisk::connector::fork_process(fork_fn);
   if (ctx->pid == 0) {
     g_strdup_callbacks.store(0, std::memory_order_release);
     g_fork_callbacks.store(0, std::memory_order_release);
@@ -1374,7 +1372,7 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods,
                       size_t first_entry = 0) {
   if (count <= 0 || methods == nullptr)
     return;
-  yukizygisk::plt_lifecycle::Operation operation;
+  yukiconnector::stealth::Operation operation;
   if (!operation || env == nullptr || clz == nullptr || env->ExceptionCheck()) {
     for (int i = 0; i < count; ++i)
       methods[i].fnPtr = nullptr;
@@ -1509,8 +1507,8 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods,
 }
 
 bool restore_jni_hooks(JNIEnv *env, int owner) {
-  yukizygisk::plt_lifecycle::Operation operation(
-      yukizygisk::plt_lifecycle::Access::Recover);
+  yukiconnector::stealth::Operation operation(
+      yukiconnector::stealth::Access::Recover);
   if (!operation)
     return false;
   jthrowable pending_exception = nullptr;
@@ -1666,11 +1664,11 @@ void hook_zygote_jni() {
 /* Whether an entry stub has recorded a usable caller continuation. */
 bool yz_capture_ready() {
 #if defined(__aarch64__)
-  // g_yz_ret_ctx: x19-x28, x29, x30, sp, then d8-d15.
-  return g_yz_ret_ctx[11] != 0 && g_yz_ret_ctx[12] != 0;
+  // yukilinker_ret_ctx: x19-x28, x29, x30, sp, then d8-d15.
+  return yukilinker_ret_ctx[11] != 0 && yukilinker_ret_ctx[12] != 0;
 #elif defined(__arm__)
-  // g_yz_ret_ctx: r4-r11, lr, sp, then d8-d15.
-  return g_yz_ret_ctx[8] != 0 && g_yz_ret_ctx[9] != 0;
+  // yukilinker_ret_ctx: r4-r11, lr, sp, then d8-d15.
+  return yukilinker_ret_ctx[8] != 0 && yukilinker_ret_ctx[9] != 0;
 #else
   return false;
 #endif
@@ -1679,9 +1677,9 @@ bool yz_capture_ready() {
 /* The captured return address must land outside the core image. */
 bool yz_capture_outside(uintptr_t base, size_t span) {
 #if defined(__aarch64__)
-  const uintptr_t resume = static_cast<uintptr_t>(g_yz_ret_ctx[11]);
+  const uintptr_t resume = yukilinker_ret_ctx[11];
 #elif defined(__arm__)
-  const uintptr_t resume = static_cast<uintptr_t>(g_yz_ret_ctx[8]);
+  const uintptr_t resume = yukilinker_ret_ctx[8];
 #else
   (void)base;
   (void)span;
@@ -1700,7 +1698,7 @@ void yz_drop_runtime_header_pages() {
                                                std::memory_order_acq_rel))
     return;
   RuntimeHeaderRange range;
-  if (core_system_iterate_phdr(find_runtime_header, &range) != 0 &&
+  if (yukilinker_c_core_system_iterate_phdr(find_runtime_header, &range) != 0 &&
       range.size != 0)
     madvise(reinterpret_cast<void *>(range.start), range.size, MADV_DONTNEED);
 }
@@ -1710,7 +1708,7 @@ bool zygisk_hook_bootstrap(const char *self_path) {
   ZLOGI("hook bootstrap, self=%s", self_path ? self_path : "(null)");
   g_zygote_pid = getpid();
   auto rollback_fork_hook = [&]() {
-    yukizygisk::plt_lifecycle::set_underlying_fork(nullptr);
+    yukiconnector::stealth::set_underlying_fork(nullptr);
     if (g_fork_inline_hook != nullptr) {
       (void)yukizygisk::connector::uninstall_direct(
           &g_fork_inline_hook, YUKIIHOOK_C_UNHOOK_DISCARD_COW_PAGES);
@@ -1719,7 +1717,7 @@ bool zygisk_hook_bootstrap(const char *self_path) {
     g_fork_trampoline_fn = nullptr;
   };
   {
-    yukizygisk::plt_lifecycle::Operation operation;
+    yukiconnector::stealth::Operation operation;
     if (!operation || g_strdup_handle.valid() ||
         g_fork_inline_hook != nullptr ||
         g_strdup_diagnostic.stage >= yukiplt::OperationStage::kCommit)
@@ -1747,9 +1745,9 @@ bool zygisk_hook_bootstrap(const char *self_path) {
     }
     g_fork_target_fn = reinterpret_cast<ForkFn>(fork_target);
     g_fork_trampoline_fn = reinterpret_cast<ForkFn>(fork_tramp);
-    yukizygisk::plt_lifecycle::set_underlying_fork(g_fork_trampoline_fn);
+    yukiconnector::stealth::set_underlying_fork(g_fork_trampoline_fn);
 
-    const auto captured = yukizygisk::plt_lifecycle::capture_maps();
+    const auto captured = yukiconnector::stealth::capture_maps();
     if (!captured.ok()) {
       ZLOGE("bootstrap maps: %s errno=%d", yukiplt::error_name(captured.code),
             captured.sys_errno);
@@ -1761,10 +1759,10 @@ bool zygisk_hook_bootstrap(const char *self_path) {
                                        g_strdup.output_address()};
     yukiplt::SlotReport slot;
     auto result = yukiplt::hook_batch_nonnull_named_cached(
-        yukizygisk::plt_lifecycle::maps_cache(), g_runtime_image, &request, 1,
+        yukiconnector::stealth::maps_cache(), g_runtime_image, &request, 1,
         &slot, &g_strdup_diagnostic);
     g_strdup_handle = std::move(result.handle);
-    yukizygisk::plt_lifecycle::set_recovery(
+    yukiconnector::stealth::set_recovery(
         g_strdup_recovery, !result.ok() && g_strdup_handle.valid());
     if (!result.ok()) {
       ZLOGE("bootstrap hook: %s cause=%s errno=%d",

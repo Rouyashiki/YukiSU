@@ -18,7 +18,7 @@ void check(bool condition, int line = __builtin_LINE()) {
 
 #if defined(MODULE_EXCEPTION_DRIVER)
 int main(int argc, char **argv) {
-  check(argc == 3 || argc == 4);
+  check(argc == 3);
   void *fixture_library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
   check(fixture_library != nullptr);
   void *host_library = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
@@ -28,25 +28,6 @@ int main(int argc, char **argv) {
   auto run = reinterpret_cast<void (*)(const ModuleExceptionFixture *)>(
       dlsym(host_library, "run_module_exception_tests"));
   check(fixture != nullptr && run != nullptr);
-  void *bridge_library = nullptr;
-  if (argc == 4) {
-    if (std::strcmp(argv[3], "-") != 0) {
-      bridge_library = dlopen(argv[3], RTLD_NOW | RTLD_LOCAL);
-      check(bridge_library != nullptr);
-      auto bridge =
-          reinterpret_cast<yukizygisk::module_exceptions::ExternalBridge>(
-              dlsym(bridge_library, "yuki_bootstrap_call_module_v1"));
-      auto bind = reinterpret_cast<void (*)(
-          yukizygisk::module_exceptions::ExternalBridge)>(
-          dlsym(host_library, "bind_module_exception_bridge"));
-      check(bridge != nullptr && bind != nullptr);
-      bind(bridge);
-    }
-    auto hide = reinterpret_cast<bool (*)(const void *)>(
-        dlsym(fixture_library, "hide_module_exception_catcher"));
-    check(hide != nullptr);
-    check(hide(reinterpret_cast<const void *>(run)));
-  }
   struct Worker {
     void (*run)(const ModuleExceptionFixture *);
     const ModuleExceptionFixture *fixture;
@@ -63,18 +44,10 @@ int main(int argc, char **argv) {
   check(pthread_join(thread, nullptr) == 0);
   check(dlclose(host_library) == 0);
   check(dlclose(fixture_library) == 0);
-  if (bridge_library != nullptr)
-    check(dlclose(bridge_library) == 0);
   std::puts(
       "PASS: typed module boundaries, DSO exceptions, cleanup and recovery");
 }
 #else
-extern "C" [[gnu::visibility("default")]] void bind_module_exception_bridge(
-    yukizygisk::module_exceptions::ExternalBridge bridge) {
-  yukizygisk::module_exceptions::set_external_bridge(bridge);
-  check(yukizygisk::module_exceptions::external_bridge_bound());
-}
-
 namespace {
 namespace boundary = yukizygisk::module_exceptions;
 struct HostScope {
@@ -128,7 +101,7 @@ bool invoke(const ModuleExceptionFixture &fixture, unsigned kind, void *first,
 
 extern "C" [[gnu::visibility("default")]] void
 run_module_exception_tests(const ModuleExceptionFixture *fixture) {
-  check(!boundary::external_exception_caught());
+  check(!boundary::any_exception_caught());
   alignas(16) char first[16]{};
   alignas(16) char second[16]{};
   for (unsigned kind = 0; kind != 8; ++kind) {
@@ -164,7 +137,6 @@ run_module_exception_tests(const ModuleExceptionFixture *fixture) {
       check(!keep_going);
     }
   }
-  check(!boundary::external_bridge_bound() ||
-        boundary::external_exception_caught());
+  check(boundary::any_exception_caught());
 }
 #endif

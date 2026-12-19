@@ -1,4 +1,4 @@
-#include "../core/src/core_phdr.hpp"
+#include "../third_party/yukiconnector/third_party/yukilinker/src/core/core_phdr.hpp"
 
 #include <cassert>
 #include <cerrno>
@@ -8,7 +8,7 @@ dl_phdr_info system_images[3]{};
 size_t system_count = 0;
 int system_error = 0;
 
-int iterate_system(yukizygisk::detail::PhdrVisitor callback, void *data) {
+int iterate_system(yukilinker::core::detail::PhdrVisitor callback, void *data) {
   for (size_t i = 0; i < system_count; ++i) {
     const int result = callback(&system_images[i], sizeof(dl_phdr_info), data);
     if (result != 0)
@@ -50,19 +50,19 @@ int main() {
     system_count = count;
     Visit state{0, 0, 0, headers};
     errno = EDOM;
-    assert(yukizygisk::detail::iterate_with_core(core, iterate_system, visit,
-                                                 &state) == 0);
+    assert(yukilinker::core::detail::iterate_with_core(core, iterate_system,
+                                                       visit, &state) == 0);
     assert(state.cores == 1 && state.count == (count == 3 ? 3 : count + 1));
     assert(errno == EDOM);
     state = {0, 0, 1, headers};
-    assert(yukizygisk::detail::iterate_with_core(core, iterate_system, visit,
-                                                 &state) == 37);
+    assert(yukilinker::core::detail::iterate_with_core(core, iterate_system,
+                                                       visit, &state) == 37);
     assert(state.count == 1 && state.cores == (count == 0 ? 1 : 0));
   }
   system_count = 2;
   system_error = -1;
   Visit state{0, 0, 0, headers};
-  assert(yukizygisk::detail::iterate_with_core(core, iterate_system, visit,
-                                               &state) == -1);
+  assert(yukilinker::core::detail::iterate_with_core(core, iterate_system,
+                                                     visit, &state) == -1);
   assert(state.count == 2 && state.cores == 0);
 }

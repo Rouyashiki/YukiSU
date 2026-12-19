@@ -1,11 +1,9 @@
 #include "linker_runtime.hpp"
 
 #include "connector_runtime.hpp"
-#include "core_bindings.hpp"
 #include "log.hpp"
-#include "native_bionic.hpp"
-#include "plt_lifecycle.hpp"
 #include "uapi/yukizygisk.h"
+#include <yukiconnector.hpp>
 
 #include <android/dlext.h>
 #include <atomic>
@@ -106,8 +104,8 @@ pthread_mutex_t directory_mutex = PTHREAD_MUTEX_INITIALIZER;
 LeaseState *pending_leases = nullptr;
 pthread_mutex_t lease_mutex = PTHREAD_MUTEX_INITIALIZER;
 bool runtime_stopped = false;
-native_bionic::Lookup host_lookup = nullptr;
-native_bionic::LookupVersion host_lookup_version = nullptr;
+yukilinker_c_bionic_lookup host_lookup = nullptr;
+yukilinker_c_bionic_lookup_version host_lookup_version = nullptr;
 const void *host_caller = nullptr;
 enum class NativeWindow { Unbound, Open, Draining, Revoked };
 pthread_mutex_t native_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -255,7 +253,7 @@ HOST_CALL void *system_open(void *,
     }
     android_dlextinfo empty_ext{};
     const int flags = (request->flags & ~RTLD_LAZY) | RTLD_NOW | RTLD_NOLOAD;
-    auto result = native_bionic::load(request->name, flags, empty_ext);
+    auto result = yukilinker::bionic::load(request->name, flags, empty_ext);
     if (result.handle) {
       dlerror();
       const bool is_bootstrap =
@@ -267,13 +265,13 @@ HOST_CALL void *system_open(void *,
         return nullptr;
       }
     } else {
-      save_error(result.loader_error.empty()
-                     ? native_bionic::error_name(result.failure.error)
-                     : result.loader_error.c_str());
+      save_error(result.loader_error[0] == '\0'
+                     ? yukilinker::bionic::error_name(result.failure.error)
+                     : result.loader_error);
     }
     return result.handle;
   }
-  plt_lifecycle::invalidate_fork_cache();
+  yukiconnector::stealth::invalidate_fork_cache();
   android_dlextinfo extension{};
   if (request->extension)
     extension = *static_cast<const android_dlextinfo *>(request->extension);
@@ -321,15 +319,16 @@ HOST_CALL void *system_open(void *,
       save_error(message);
     return result;
   }
-  auto result = native_bionic::load(request->name, request->flags, extension);
+  auto result =
+      yukilinker::bionic::load(request->name, request->flags, extension);
   if (!result.handle) {
     ZLOGE("linker host open: %s stage=%s code=%s errno=%d %s", request->name,
-          native_bionic::stage_name(result.failure.stage),
-          native_bionic::error_name(result.failure.error),
-          result.failure.system_error, result.loader_error.c_str());
-    save_error(result.loader_error.empty()
-                   ? native_bionic::error_name(result.failure.error)
-                   : result.loader_error.c_str());
+          yukilinker::bionic::stage_name(result.failure.stage),
+          yukilinker::bionic::error_name(result.failure.error),
+          result.failure.system_error, result.loader_error);
+    save_error(result.loader_error[0] == '\0'
+                   ? yukilinker::bionic::error_name(result.failure.error)
+                   : result.loader_error);
   }
   return result.handle;
 }
@@ -356,7 +355,7 @@ HOST_CALL int system_symbol(void *, void *handle, const char *name,
   return error == nullptr;
 }
 HOST_CALL int system_close(void *, void *handle) {
-  plt_lifecycle::invalidate_fork_cache();
+  yukiconnector::stealth::invalidate_fork_cache();
   return dlclose(handle);
 }
 HOST_CALL int system_address(void *, const void *address, Dl_info *info) {
@@ -373,7 +372,7 @@ HOST_CALL char *system_error(void *) {
 HOST_CALL int system_iterate(void *,
                              int (*callback)(dl_phdr_info *, size_t, void *),
                              void *data) {
-  return core_linker_iterate_phdr(callback, data);
+  return yukilinker_c_core_linker_iterate_phdr(callback, data);
 }
 #undef HOST_CALL
 void runtime_log(void *, uint32_t, const char *message, size_t length) {
@@ -394,7 +393,7 @@ on_linker_image_event(void *,
   if (notice != nullptr && (notice->event == YUKILINKER_C_OBSERVER_PRE_INIT ||
                             notice->event == YUKILINKER_C_OBSERVER_PRE_UNMAP ||
                             notice->event == YUKILINKER_C_OBSERVER_RETIRED))
-    plt_lifecycle::invalidate_fork_cache();
+    yukiconnector::stealth::invalidate_fork_cache();
   return YUKILINKER_C_OK;
 }
 const yukilinker_c_image_observer_services host_observer{
@@ -495,7 +494,7 @@ bool close_state(LibraryState *state) {
     return false;
   if (state->handle.generation) {
     auto result = yukilinker_c_close(owner, state->handle);
-    plt_lifecycle::invalidate_fork_cache();
+    yukiconnector::stealth::invalidate_fork_cache();
     ZLOGI("linker close: %s backend=%u valid=%u reference=%u retention=%u "
           "unmapped=%u code=%u",
           state->origin, result.info.backend, result.handle_valid,
@@ -687,13 +686,15 @@ bool initialize() noexcept {
     return !runtime_stopped;
   if (runtime_stopped)
     return false;
+  connector::configure_host_services();
   {
-    native_bionic::CallerContext context;
-    native_bionic::Failure failure;
-    if (!native_bionic::prepare_caller(context, failure)) {
+    yukilinker::bionic::CallerContext context;
+    yukilinker::bionic::Failure failure;
+    if (!yukilinker::bionic::prepare_caller(context, failure)) {
       ZLOGE("linker host caller: stage=%s code=%s errno=%d",
-            native_bionic::stage_name(failure.stage),
-            native_bionic::error_name(failure.error), failure.system_error);
+            yukilinker::bionic::stage_name(failure.stage),
+            yukilinker::bionic::error_name(failure.error),
+            failure.system_error);
       return false;
     }
     // Linker and libc remain mapped while the Core owns its bootstrap deps.
@@ -706,7 +707,7 @@ bool initialize() noexcept {
       ZLOGE("native runtime libc identity differs from bootstrap binding");
       return false;
     }
-    ZLOGI("linker host caller: libc=%s anchor=%p", context.libc.path.c_str(),
+    ZLOGI("linker host caller: libc=%s anchor=%p", context.libc.path,
           host_caller);
   }
   if (pthread_mutex_lock(&error_mutex) != 0)
@@ -922,7 +923,7 @@ bool Library::open(int fd, const char *name, int directory, bool use_private,
     options.context = state.context;
     options.file_backed = file_backed;
     state.handle = yukilinker_c_open_fd(owner, priv_fd, &options, &error);
-    plt_lifecycle::invalidate_fork_cache();
+    yukiconnector::stealth::invalidate_fork_cache();
     if (state.handle.generation) {
       state.private_backend = true;
       yukilinker_c_image_record record{};
@@ -1029,7 +1030,7 @@ PremapOutcome Library::premap(int fd, const char *name, int directory,
   thread->premap_resident_only = true;
   state.handle = yukilinker_c_premap_fd(owner, fd, &options, &error);
   thread->premap_resident_only = prev_resident_only;
-  plt_lifecycle::invalidate_fork_cache();
+  yukiconnector::stealth::invalidate_fork_cache();
 
   // Never retain module directory fds in Zygote across fork.
   pthread_mutex_lock(&directory_mutex);
@@ -1093,7 +1094,7 @@ bool Library::activate() noexcept {
     return true;
   yukilinker_c_error error{};
   const uint32_t rc = yukilinker_c_activate(owner, state_->handle, &error);
-  plt_lifecycle::invalidate_fork_cache();
+  yukiconnector::stealth::invalidate_fork_cache();
   state_->premapped = false;
   if (rc == YUKILINKER_C_OK) {
     ZLOGI("linker activate: %s backend=PRIVATE mode=preload generation=%llu",
@@ -1210,7 +1211,7 @@ yukiplt::Result<PrivateImagePtr> private_image(const void *address) {
   }
   return PrivateImagePtr{};
 }
-yukiplt::Result<PrivateImagePtr> private_image(dev_t device, ino_t inode,
+yukiplt::Result<PrivateImagePtr> private_image(dev_t device, uint64_t inode,
                                                bool *ambiguous) {
   if (ambiguous)
     *ambiguous = false;
@@ -1224,8 +1225,7 @@ yukiplt::Result<PrivateImagePtr> private_image(dev_t device, ino_t inode,
     if (status == YUKILINKER_C_NO_MEMORY)
       return yukiplt::Error::Make(kMemoryError);
     if (status != YUKILINKER_C_OK ||
-        record.device != static_cast<uint64_t>(device) ||
-        record.inode != static_cast<uint64_t>(inode))
+        record.device != static_cast<uint64_t>(device) || record.inode != inode)
       continue;
     if (match) {
       if (ambiguous)

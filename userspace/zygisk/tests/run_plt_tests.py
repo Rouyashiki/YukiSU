@@ -54,25 +54,27 @@ def build_archive(root, build, compiler, flags, export_lifecycle=False):
                 adapter.rindex('} // namespace yukizygisk::linker')])
     common = [*compiler, '-std=c++17', '-O1', '-g', '-fPIC', *flags, *EMBEDDED_FLAGS,
               '-fno-builtin-malloc', '-DYUKIZYGISK_REQUIRE_NO_EXCEPTIONS=1',
+              '-DYUKIZYGISK_HAS_CORE_BINDINGS=1',
+              '-DYUKICONNECTOR_SYSTEM_PHDR_ITERATOR=yukilinker_c_core_system_iterate_phdr',
               '-pthread', '-DYUKICONNECTOR_STATIC=1', '-DYUKICONNECTOR_HAS_LINKER=0',
               '-DYUKICONNECTOR_HAS_PLT=1', '-DYUKICONNECTOR_HAS_IHOOK=0',
               '-DYUKICONNECTOR_ENABLE_RAW_ATFORK=0', '-DYUKIPLT_STATIC=1',
-              '-I' + str(core), '-I' + str(build), '-I' + str(connector / 'include'),
+              '-I' + str(root), '-I' + str(core), '-I' + str(build), '-I' + str(connector / 'include'),
               '-I' + str(connector / 'src'), '-I' + str(vendor / 'include'),
               '-I' + str(connector / 'third_party/yukiihook/include'),
               '-I' + str(connector / 'third_party/yukilinker/include')]
+    yukilinker = connector / 'third_party/yukilinker'
     connector_sources = sorted((connector / 'src').glob('*.cpp'))
     sources = [*embedded_plt_sources(vendor), *connector_sources,
-               core / 'connector_runtime.cpp', core / 'plt_lifecycle.cpp',
-               core / 'process_maps.cpp', core / 'core_bindings.cpp',
+               core / 'connector_runtime.cpp',
+               core / 'process_maps.cpp', yukilinker / 'src/core/core_bindings.cpp',
                root / 'userspace/zygisk/tests/linker_runtime_stub.cpp']
     objects = [build / (('yc_' if source.parent == connector / 'src' else '') + source.stem + '.o')
                for source in sources]
     def compile_one(pair):
         source, output = pair
-        definitions = ['-DYUKILINKER_BOOTSTRAP=1'] if source.name == 'core_bindings.cpp' else []
-        visibility = 'default' if export_lifecycle and source.name == 'plt_lifecycle.cpp' else 'hidden'
-        subprocess.run([*common, *definitions, '-fvisibility=' + visibility, '-fvisibility-inlines-hidden',
+        visibility = 'default' if export_lifecycle and source.name == 'stealth_session.cpp' else 'hidden'
+        subprocess.run([*common, '-fvisibility=' + visibility, '-fvisibility-inlines-hidden',
                         '-c', source, '-o', output], check=True)
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(compile_one, zip(sources, objects)))
@@ -84,7 +86,7 @@ def build_backend(root, build, compiler, flags):
     source = """#include <yukiconnector.hpp>
 #include <algorithm>
 #include <memory>
-#include "plt_lifecycle.hpp"
+#include "connector_runtime.hpp"
 #include "linker_runtime.hpp"
 namespace yukizygisk::hyos { bool original_output_allowed(void **) { return true; } }
 constexpr int kSuccess = 0, kFailed = 1;
@@ -96,7 +98,7 @@ extern "C" int fixture_plt_hook(void *base, const char *symbol, void *callback, 
 }
 extern "C" void fixture_recover_plt() { recover_native_plt(); }
 extern "C" bool fixture_retire_plt() {
-  yukizygisk::plt_lifecycle::Operation operation(yukizygisk::plt_lifecycle::Access::Recover);
+  yukiconnector::stealth::Operation operation(yukiconnector::stealth::Access::Recover);
   if (!operation) return false;
   bool ok = true;
   for (auto &binding : g_native_plt)
@@ -111,16 +113,32 @@ extern "C" bool fixture_retire_plt() {
                     '-o', build / 'libyz_plt_backend.so'], check=True)
 
 
+def callback_barrier_arch(compiler, flags):
+    joined = ' '.join(map(str, [*compiler, *flags]))
+    if 'aarch64' in joined:
+        return 'arm64'
+    if 'arm-linux' in joined or 'armv7' in joined:
+        return 'arm32'
+    return 'x86'
+
+
 def build_callback_objects(root, build, compiler, flags):
+    yukilinker = root / 'userspace/zygisk/third_party/yukiconnector/third_party/yukilinker'
     objects = []
     for source in (
-            root / 'userspace/zygisk/core/src/module_exceptions.cpp',
+            yukilinker / 'src/runtime/module_exception_bridge.cpp',
             root / 'userspace/zygisk/tests/zn_callback_throwing_fixture.cpp'):
         output = build / (source.stem + '.o')
         subprocess.run([*compiler, '-std=c++17', '-O1', '-g', *flags,
                         '-fexceptions', '-fno-rtti', '-fno-lto',
+                        '-I' + str(yukilinker / 'include'),
                         '-c', source, '-o', output], check=True)
         objects.append(output)
+    barrier = build / 'call_barrier.o'
+    subprocess.run([*compiler, '-fPIC', *flags, '-c',
+                    yukilinker / 'src/arch' / callback_barrier_arch(compiler, flags) / 'call_barrier.S',
+                    '-o', barrier], check=True)
+    objects.append(barrier)
     return objects
 
 
@@ -133,6 +151,7 @@ def build_symbol_table_test(root, build, compiler, flags, runner):
                     '-DYUKICONNECTOR_HAS_PLT=0', '-DYUKICONNECTOR_HAS_IHOOK=1',
                     '-I' + str(root), '-I' + str(connector / 'include'),
                     '-I' + str(connector / 'third_party/yukiihook/include'),
+                    '-I' + str(connector / 'third_party/yukilinker/include'),
                     root / 'userspace/zygisk/tests/zn_symbol_table_test.cpp',
                     *objects, '-o', test], check=True)
     subprocess.run([*runner, test], check=True, timeout=15)
@@ -284,7 +303,7 @@ int main(int n, char **v) {
     subprocess.run([*common, build / 'driver.cpp', '-ldl', '-o', build / 'driver'], check=True)
     library = build / 'plt_state_test.so'
     wrapping = ['-Wl,--wrap=mprotect', '-Wl,--wrap=open', '-Wl,--wrap=open64',
-                '-Wl,--wrap=pthread_mutex_lock', '-Wl,--wrap=clock_gettime',
+                '-Wl,--wrap=getpid', '-Wl,--wrap=clock_gettime',
                 '-Wl,--wrap=__clock_gettime64',
                 '-Wl,--wrap=pthread_key_create', '-Wl,--wrap=pthread_key_delete',
                 '-Wl,--wrap=malloc']

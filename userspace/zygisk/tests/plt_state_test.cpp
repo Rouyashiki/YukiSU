@@ -1,5 +1,4 @@
 #include "checked_storage.hpp"
-#include "core_bindings.hpp"
 #include "plt_fixture.hpp"
 #include <algorithm>
 #include <atomic>
@@ -11,6 +10,7 @@
 #include <pthread.h>
 #include <regex.h>
 #include <thread>
+#include <yukilinker.hpp>
 namespace {
 yukiplt::OriginalSlot<int (*)()> original;
 int replacement() { return original.load()() + 100; }
@@ -88,7 +88,7 @@ void yz_mark_runtime_header_touched() noexcept {}
 #include "module_plt_methods.inc"
 
 template <typename F> void in_child(F body) {
-  const pid_t child = yukizygisk::plt_lifecycle::fork_process(fork);
+  const pid_t child = yukizygisk::connector::fork_process(fork);
   CHECK(child >= 0);
   if (child == 0) {
     alarm(10);
@@ -117,7 +117,7 @@ pid_t fork_with_snapshot_boundary() {
     std::thread([] {
       wait_for(snapshot_entered);
       {
-        yukizygisk::plt_lifecycle::ExternalScope boundary;
+        yukiconnector::stealth::ExternalScope boundary;
         CHECK(boundary);
       }
       snapshot_boundary_done.store(true, std::memory_order_release);
@@ -138,7 +138,7 @@ void drain_destructor(void *) {
 
 void check_fork_boundaries(PltFixture &fixture,
                            const yukiplt::HookRequest &request) {
-  using namespace yukizygisk::plt_lifecycle;
+  using namespace yukiconnector::stealth;
   exercise_keys = true;
   in_child([] {
     std::thread fork_thread([] {
@@ -155,41 +155,45 @@ void check_fork_boundaries(PltFixture &fixture,
     fork_thread.join();
   });
 
-  pause_key.store(true);
   pthread_key_t worker_key;
-  std::thread key_worker(
-      [&] { CHECK(pthread_key_create(&worker_key, nullptr) == 0); });
+  std::thread key_worker([&] {
+    pause_key.store(true, std::memory_order_release);
+    CHECK(pthread_key_create(&worker_key, nullptr) == 0);
+  });
   wait_for(key_entered);
-  CHECK(fork_process(failed_fork) == -1 && errno == EBUSY);
+  CHECK(yukizygisk::connector::fork_process(failed_fork) == -1 &&
+        errno == EBUSY);
   release_key.store(true, std::memory_order_release);
   key_worker.join();
   CHECK(pthread_key_delete(worker_key) == 0);
-  CHECK(fork_process(failed_fork) == -1 && errno == EAGAIN);
+  CHECK(yukizygisk::connector::fork_process(failed_fork) == -1 &&
+        errno == EAGAIN);
   probe_key();
 
   CHECK(pthread_key_create(&worker_key, nullptr) == 0);
-  CHECK(core_prepare_fork());
+  CHECK(yukilinker::core::prepare_fork());
   std::thread denied([&] {
     pthread_key_t output = worker_key;
     CHECK(pthread_key_create(&output, nullptr) == EAGAIN &&
           output == worker_key);
     CHECK(pthread_key_delete(worker_key) == EBUSY);
-    CHECK(core_private_tsd_used());
+    CHECK(yukilinker::core::private_tsd_used());
   });
   denied.join();
   probe_key();
-  core_after_fork_parent();
+  yukilinker::core::after_fork_parent();
   CHECK(pthread_key_delete(worker_key) == 0);
   CHECK(pthread_key_create(&draining_key, drain_destructor) == 0);
   CHECK(pthread_setspecific(draining_key, &draining_key) == 0);
-  CHECK(core_drain_current_thread_tsd() == 0 && destructor_calls == 2);
+  CHECK(yukilinker::core::drain_current_thread_tsd() == 0 &&
+        destructor_calls == 2);
 
   std::thread pending([] {
     wait_for(fork_entered);
     ExternalScope boundary;
     CHECK(boundary);
   });
-  pid_t child = fork_process(fork_with_pending_boundary);
+  pid_t child = yukizygisk::connector::fork_process(fork_with_pending_boundary);
   CHECK(child >= 0);
   if (child == 0) {
     ExternalScope boundary;
@@ -243,7 +247,7 @@ void check_fork_boundaries(PltFixture &fixture,
     boundary.join();
   });
 
-  child = fork_process(fork_with_snapshot_boundary);
+  child = yukizygisk::connector::fork_process(fork_with_snapshot_boundary);
   CHECK(child >= 0);
   if (child == 0) {
     alarm(10);
@@ -274,9 +278,10 @@ void check_fork_boundaries(PltFixture &fixture,
     ModuleCallbackScope callback(g_modules[0]);
     CHECK(!callback && g_cur == nullptr && g_plt_callback_tid.load() == 0);
     Operation recovery(Access::Recover);
-    CHECK(!recovery && !shutdown());
+    CHECK(!recovery && !yukizygisk::connector::shutdown_stealth());
     CHECK(installed.handle.valid() && fixture.call() == 117);
-    CHECK(fork_process(failed_fork) == -1 && errno == EAGAIN);
+    CHECK(yukizygisk::connector::fork_process(failed_fork) == -1 &&
+          errno == EAGAIN);
     in_child([] { CHECK(!dispatch_allowed()); });
   });
   in_child([] {
@@ -344,16 +349,16 @@ extern "C" int __wrap_open64(const char *path, int flags, ...) {
   return __wrap_open(path, flags);
 }
 
-extern "C" int __real_pthread_mutex_lock(pthread_mutex_t *);
-extern "C" int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
+extern "C" pid_t __real_getpid(void) noexcept;
+extern "C" pid_t __wrap_getpid(void) noexcept {
   if (pause_key.exchange(false)) {
     key_entered.store(true, std::memory_order_release);
     wait_for(release_key);
   }
-  return __real_pthread_mutex_lock(mutex);
+  return __real_getpid();
 }
 
-#if defined(__USE_TIME_BITS64)
+#if defined(__USE_TIME_BITS64) && defined(__TIMESIZE) && __TIMESIZE == 32
 #define __real_clock_gettime __real___clock_gettime64
 #define __wrap_clock_gettime __wrap___clock_gettime64
 #endif
@@ -436,7 +441,7 @@ int main(int argc, char **argv) {
   CHECK(!result.handle.valid() && diagnostic.handle_consumed &&
         fixture.call() == 17);
   {
-    yukizygisk::plt_lifecycle::Operation operation;
+    yukiconnector::stealth::Operation operation;
     CHECK(operation);
   }
   std::atomic<bool> ready{false}, done{false};
@@ -448,47 +453,46 @@ int main(int argc, char **argv) {
   while (!ready.load())
     std::this_thread::yield();
   {
-    yukizygisk::plt_lifecycle::Operation operation;
-    CHECK(operation && yukizygisk::plt_lifecycle::capture_maps().ok());
+    yukiconnector::stealth::Operation operation;
+    CHECK(operation && yukiconnector::stealth::capture_maps().ok());
     result = yukiplt::hook_batch_nonnull_named_cached(
-        yukizygisk::plt_lifecycle::maps_cache(), fixture.image(), &request, 1,
+        yukiconnector::stealth::maps_cache(), fixture.image(), &request, 1,
         &slot, &diagnostic);
     CHECK(result.ok());
     child_page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     child_readonly_page = reinterpret_cast<void *>(
         slot.address & ~(static_cast<uintptr_t>(child_page_size) - 1));
-    CHECK(yukizygisk::plt_lifecycle::maps_cache().invalidate().ok());
+    CHECK(yukiconnector::stealth::maps_cache().invalidate().ok());
     CHECK(mprotect(child_readonly_page, child_page_size,
                    PROT_READ | PROT_WRITE) == 0);
-    CHECK(yukizygisk::plt_lifecycle::capture_maps().ok());
+    CHECK(yukiconnector::stealth::capture_maps().ok());
   }
   CHECK(pthread_atfork(prepare_atfork, complete_atfork, child_atfork) == 0);
-  pid_t child = yukizygisk::plt_lifecycle::fork_process(fork);
+  pid_t child = yukizygisk::connector::fork_process(fork);
   CHECK(child >= 0);
   if (child == 0) {
     alarm(10);
     fail_maps = true;
-    yukizygisk::plt_lifecycle::Operation operation;
+    yukiconnector::stealth::Operation operation;
     CHECK(operation);
     yukiplt::ForkStatus state{sizeof(state)};
     CHECK(yukiplt::fork_status(state).ok() &&
           state.mode == YUKIPLT_C_FORK_HOST_DISPATCHER &&
           state.phase == YUKIPLT_C_FORK_READY && state.generation == 1);
     size_t count = 0;
-    CHECK(yukiplt::query_cached(yukizygisk::plt_lifecycle::maps_cache(),
+    CHECK(yukiplt::query_cached(yukiconnector::stealth::maps_cache(),
                                 result.handle, &slot, 1, &count)
               .ok() &&
           count == 1);
-    CHECK(
-        yukizygisk::plt_lifecycle::unhook(result.handle, &slot, 1, &diagnostic)
-            .ok());
+    CHECK(yukiconnector::stealth::unhook(result.handle, &slot, 1, &diagnostic)
+              .ok());
     CHECK(!result.handle.valid() && fixture.call() == 17);
-    CHECK(core_private_tsd_used());
+    CHECK(yukilinker::core::private_tsd_used());
     pthread_key_t key;
     CHECK(pthread_key_create(&key, nullptr) == 0);
     CHECK(pthread_key_delete(key) == 0);
-    CHECK(yukizygisk::plt_lifecycle::shutdown());
-    CHECK(!core_private_tsd_used());
+    CHECK(yukizygisk::connector::shutdown_stealth());
+    CHECK(!yukilinker::core::private_tsd_used());
     _exit(0);
   }
   int status = 0;
@@ -497,7 +501,7 @@ int main(int argc, char **argv) {
   CHECK(result.handle.valid() && fixture.call() == 117);
   CHECK(mprotect(child_readonly_page, child_page_size, PROT_READ) == 0);
   child_readonly_page = nullptr;
-  CHECK(yukizygisk::plt_lifecycle::fork_process(failed_fork) == -1 &&
+  CHECK(yukizygisk::connector::fork_process(failed_fork) == -1 &&
         errno == EAGAIN);
   CHECK(yukiplt::unhook(result.handle).ok());
   done.store(true);
@@ -505,22 +509,20 @@ int main(int argc, char **argv) {
   result = yukiplt::hook_batch_nonnull_diagnosed_named(
       fixture.image(), &request, 1, &slot, &diagnostic);
   CHECK(result.ok());
-  child = yukizygisk::plt_lifecycle::fork_process(fork);
+  child = yukizygisk::connector::fork_process(fork);
   CHECK(child >= 0);
   if (child == 0) {
     alarm(10);
-    yukizygisk::plt_lifecycle::Operation operation;
+    yukiconnector::stealth::Operation operation;
     CHECK(operation);
-    yukizygisk::plt_lifecycle::invalidate_fork_cache();
+    yukiconnector::stealth::invalidate_fork_cache();
     fail_maps = true;
-    CHECK(
-        !yukizygisk::plt_lifecycle::unhook(result.handle, &slot, 1, &diagnostic)
-             .ok() &&
-        result.handle.valid());
+    CHECK(!yukiconnector::stealth::unhook(result.handle, &slot, 1, &diagnostic)
+               .ok() &&
+          result.handle.valid());
     fail_maps = false;
-    CHECK(
-        yukizygisk::plt_lifecycle::unhook(result.handle, &slot, 1, &diagnostic)
-            .ok());
+    CHECK(yukiconnector::stealth::unhook(result.handle, &slot, 1, &diagnostic)
+              .ok());
     _exit(0);
   }
   CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
@@ -529,7 +531,7 @@ int main(int argc, char **argv) {
   child = fork();
   CHECK(child >= 0);
   if (child == 0) {
-    yukizygisk::plt_lifecycle::Operation operation;
+    yukiconnector::stealth::Operation operation;
     _exit(operation ? 1 : 0);
   }
   CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
@@ -552,14 +554,14 @@ int main(int argc, char **argv) {
   yukiplt::RecoveryDiagnostic recovery;
   CHECK(yukiplt::query_recovery(partial.handle, &recovery).ok() &&
         recovery.residual_page_count != 0);
-  CHECK(yukizygisk::plt_lifecycle::fork_process(failed_fork) == -1 &&
+  CHECK(yukizygisk::connector::fork_process(failed_fork) == -1 &&
         errno == EBUSY);
   CHECK(yukiplt::unhook(partial.handle).ok() && !partial.handle.valid() &&
         fixture.call() == 17);
   {
-    yukizygisk::plt_lifecycle::Operation operation;
+    yukiconnector::stealth::Operation operation;
     CHECK(operation);
-    CHECK(yukizygisk::plt_lifecycle::fork_process(failed_fork) == -1 &&
+    CHECK(yukizygisk::connector::fork_process(failed_fork) == -1 &&
           errno == EBUSY);
   }
   CHECK(g_modules.try_resize(2));
@@ -631,9 +633,9 @@ int main(int argc, char **argv) {
   CHECK(!api_plt_hook_commit());
   check_fork_boundaries(fixture, request);
   {
-    yukizygisk::plt_lifecycle::Operation operation;
-    CHECK(operation && yukizygisk::plt_lifecycle::shutdown());
-    CHECK(!core_private_tsd_used());
+    yukiconnector::stealth::Operation operation;
+    CHECK(operation && yukizygisk::connector::shutdown_stealth());
+    CHECK(!yukilinker::core::private_tsd_used());
   }
   puts("PASS: module ownership, failure isolation, cached child restoration, "
        "multithreaded fork and dispatcher retirement");

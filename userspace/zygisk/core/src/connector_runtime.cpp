@@ -1,7 +1,15 @@
 #include "connector_runtime.hpp"
 
+#include "log.hpp"
+
+#if YUKICONNECTOR_HAS_LINKER || defined(YUKIZYGISK_HAS_CORE_BINDINGS)
+#include "linker_runtime.hpp"
+#include <yukilinker.h>
+#endif
+
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <sched.h>
 #include <unistd.h>
 
@@ -75,8 +83,37 @@ uint8_t discard_cow_adapter(uintptr_t addr, const void *patched,
 }
 #endif
 
+#if YUKICONNECTOR_HAS_LINKER
+std::atomic<bool> g_host_services_configured{false};
+
+void log_bionic_adapter(void *, uint32_t level, const char *message,
+                        size_t length) noexcept {
+  if (message == nullptr || length == 0)
+    return;
+  const int capped = length > 512U ? 512 : static_cast<int>(length);
+  if (level >= 6U) {
+    ZLOGE("%.*s", capped, message);
+  } else {
+    ZLOGI("%.*s", capped, message);
+  }
+}
+
+#if YUKICONNECTOR_HAS_PLT
+void log_unwind_adapter(void *, int level, const char *message) noexcept {
+  if (message == nullptr)
+    return;
+  if (level >= 3) {
+    ZLOGE("%s", message);
+  } else {
+    ZLOGI("%s", message);
+  }
+}
+#endif
+#endif
+
 yukiconnector_c_runtime *
 ensure_runtime(yukiconnector_c_error_info *error = nullptr) noexcept {
+  configure_host_services();
   if (auto *rt = g_runtime.load(std::memory_order_acquire))
     return rt;
   ScopedInitLock guard;
@@ -110,6 +147,37 @@ ensure_runtime(yukiconnector_c_error_info *error = nullptr) noexcept {
 }
 
 } // namespace
+
+void configure_host_services() noexcept {
+#if YUKICONNECTOR_HAS_LINKER
+  if (g_host_services_configured.load(std::memory_order_acquire))
+    return;
+  ScopedInitLock guard;
+  if (g_host_services_configured.load(std::memory_order_relaxed))
+    return;
+  yukilinker_c_bionic_config bionic_cfg{};
+  bionic_cfg.size = sizeof(bionic_cfg);
+  bionic_cfg.version = 1U;
+  bionic_cfg.user = nullptr;
+  bionic_cfg.system_iterate_phdr = yukilinker_c_core_system_iterate_phdr;
+  bionic_cfg.log = log_bionic_adapter;
+  (void)yukilinker_c_bionic_configure(&bionic_cfg);
+#if YUKICONNECTOR_HAS_PLT
+  yukiconnector_c_unwind_bridge_config unwind_cfg{};
+  unwind_cfg.struct_size = sizeof(unwind_cfg);
+  unwind_cfg.iterate_phdr_replacement =
+      reinterpret_cast<void *>(yukilinker_c_core_system_unwind_iterate_phdr);
+#if defined(__arm__)
+  unwind_cfg.find_exidx_replacement =
+      reinterpret_cast<void *>(yukilinker_c_core_system_unwind_find_exidx);
+#endif
+  unwind_cfg.log = log_unwind_adapter;
+  unwind_cfg.log_user = nullptr;
+  (void)yukiconnector_c_unwind_bridge_configure(&unwind_cfg);
+#endif
+  g_host_services_configured.store(true, std::memory_order_release);
+#endif
+}
 
 bool ensure_initialized() noexcept { return ensure_runtime() != nullptr; }
 
@@ -193,6 +261,53 @@ bool shutdown() noexcept {
 bool trim_idle_storage() noexcept {
   return yukiconnector_c_trim_idle_storage(nullptr) == YUKICONNECTOR_C_OK;
 }
+
+#if YUKICONNECTOR_HAS_PLT
+#if YUKICONNECTOR_HAS_LINKER || defined(YUKIZYGISK_HAS_CORE_BINDINGS)
+namespace {
+int fork_hook_prepare(void *) noexcept {
+  return yukilinker_c_core_prepare_fork() ? 1 : 0;
+}
+void fork_hook_after_parent(void *) noexcept {
+  yukilinker_c_core_after_fork_parent();
+}
+void fork_hook_after_child(void *) noexcept {
+  yukilinker_c_core_after_fork_child();
+}
+void fork_hook_post_child_callbacks(void *) noexcept {
+  yukizygisk::linker::after_fork_child_local();
+}
+} // namespace
+#endif
+
+bool shutdown_stealth() noexcept {
+  ScopedInitLock guard;
+  auto *const rt = g_runtime.load(std::memory_order_acquire);
+  const bool destroy_runtime = rt != nullptr
+#if YUKICONNECTOR_HAS_LINKER
+                               && yukiconnector_c_borrow_linker(rt) == nullptr
+#endif
+      ;
+  if (!yukiconnector::stealth::shutdown(rt, destroy_runtime))
+    return false;
+  if (destroy_runtime)
+    g_runtime.store(nullptr, std::memory_order_release);
+  return true;
+}
+
+pid_t fork_process(pid_t (*original)()) noexcept {
+  auto *const rt = ensure_runtime();
+#if YUKICONNECTOR_HAS_LINKER || defined(YUKIZYGISK_HAS_CORE_BINDINGS)
+  const yukiconnector_c_stealth_fork_hooks hooks{
+      sizeof(hooks),         nullptr,
+      fork_hook_prepare,     fork_hook_after_parent,
+      fork_hook_after_child, fork_hook_post_child_callbacks};
+  return yukiconnector::stealth::fork_process(rt, original, &hooks);
+#else
+  return yukiconnector::stealth::fork_process(rt, original, nullptr);
+#endif
+}
+#endif
 
 #if YUKICONNECTOR_HAS_IHOOK
 void *install_direct(void *target, void *replacement,
@@ -324,3 +439,16 @@ void *resolve_image_dynsym(const yukiplt_c_image &image, const char *path,
 #endif
 
 } // namespace yukizygisk::connector
+
+#if YUKICONNECTOR_HAS_LINKER
+YUKILINKER_DEFINE_ANONYMOUS_CORE_EXPORTS()
+#endif
+
+#if YUKICONNECTOR_HAS_PLT
+extern "C" pid_t __real_fork();
+// Refused admission returns EBUSY before entering Bionic or cloning locks.
+extern "C" __attribute__((visibility("hidden"))) pid_t __wrap_fork() {
+  auto *fn = yukiconnector::stealth::underlying_fork();
+  return yukizygisk::connector::fork_process(fn != nullptr ? fn : __real_fork);
+}
+#endif

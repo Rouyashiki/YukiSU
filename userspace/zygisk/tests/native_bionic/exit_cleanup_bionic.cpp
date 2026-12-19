@@ -1,5 +1,8 @@
-#include "exit_cleanup.hpp"
-#include "native_bionic.hpp"
+#include "process_maps.hpp"
+
+#include <link.h>
+#include <sys/mman.h>
+#include <yukilinker.hpp>
 
 #include <algorithm>
 #include <array>
@@ -21,12 +24,26 @@ extern "C" void __cxa_finalize(void *);
 extern "C" pid_t __real_fork();
 
 namespace {
-namespace cleanup = yukizygisk::exit_cleanup;
-using cleanup::detail::Services;
+using Services = yukilinker::bionic::ExitServices;
+using Callback = void (*)(void *);
 const Services libc_services{__cxa_atexit, __cxa_finalize, free};
+constexpr size_t exit_batch_size(size_t page, size_t pointer_size) noexcept {
+  if ((pointer_size != 4 && pointer_size != 8) || page == 0 ||
+      (page & (page - 1)) != 0 || page < 3 * pointer_size)
+    return 0;
+  const size_t entry = 3 * pointer_size;
+  return (page / entry) + (page % entry != 0 ? 1U : 0U);
+}
+uintptr_t code_address(uintptr_t address) noexcept {
+#if defined(__arm__)
+  return address & ~uintptr_t{1};
+#else
+  return address;
+#endif
+}
 
 struct Entry {
-  cleanup::detail::Callback function;
+  Callback function;
   void *argument;
   void *cookie;
   bool operator==(const Entry &other) const {
@@ -44,11 +61,11 @@ struct Snapshot {
 class Observer {
 public:
   Observer() {
-    using namespace yukizygisk::native_bionic;
+    using namespace yukilinker::bionic;
     CallerContext context;
     Failure failure;
     assert(prepare_caller(context, failure));
-    const int fd = open(context.libc.path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = open(context.libc.path, O_RDONLY | O_CLOEXEC);
     struct stat st{};
     assert(fd >= 0 && fstat(fd, &st) == 0);
     std::vector<unsigned char> file(static_cast<size_t>(st.st_size));
@@ -131,14 +148,13 @@ void completed() {
                            reinterpret_cast<const void *>(free)};
   std::array<std::array<unsigned char, 16>, 3> bytes;
   for (size_t i = 0; i != bytes.size(); ++i) {
-    entries[i] =
-        reinterpret_cast<const void *>(yukizygisk::native_bionic::code_address(
-            reinterpret_cast<uintptr_t>(entries[i])));
+    entries[i] = reinterpret_cast<const void *>(
+        code_address(reinterpret_cast<uintptr_t>(entries[i])));
     memcpy(bytes[i].data(), entries[i], bytes[i].size());
   }
   const auto executable_maps = [] {
     std::vector<std::array<uint64_t, 6>> result;
-    for (const auto &map : yukizygisk::native_bionic::read_maps()) {
+    for (const auto &map : yukizygisk::MapInfo::Scan()) {
       if (map.perms & PROT_EXEC)
         result.push_back({map.start, map.end, map.offset, map.dev, map.inode,
                           static_cast<uint64_t>(map.perms)});
@@ -147,14 +163,13 @@ void completed() {
   };
   const auto maps = executable_maps();
   errno = EDOM;
-  const auto result = cleanup::compact();
-  if (result.status != cleanup::Status::Complete)
+  const auto result = yukilinker::bionic::compact_exit_handlers();
+  if (result.status != YUKILINKER_C_BIONIC_EXIT_COMPLETE)
     fprintf(stderr, "cleanup status=%u errno=%d registered=%zu/%zu\n",
             static_cast<unsigned>(result.status), result.error,
             result.registered, result.requested);
-  assert(result.status == cleanup::Status::Complete && !result.error &&
-         result.registered ==
-             cleanup::detail::batch_size(getpagesize(), sizeof(void *)) &&
+  assert(result.status == YUKILINKER_C_BIONIC_EXIT_COMPLETE && !result.error &&
+         result.registered == exit_batch_size(getpagesize(), sizeof(void *)) &&
          errno == EDOM);
   for (size_t i = 0; i != bytes.size(); ++i)
     assert(memcmp(bytes[i].data(), entries[i], bytes[i].size()) == 0);
@@ -194,8 +209,7 @@ void holes(size_t prefix) {
 
 size_t budget, accepted, finalized;
 void *failed_cookie;
-int limited_append(cleanup::detail::Callback callback, void *arg,
-                   void *cookie) {
+int limited_append(Callback callback, void *arg, void *cookie) {
   failed_cookie = cookie;
   if (accepted == budget) {
     errno = ENOMEM;
@@ -215,15 +229,15 @@ void failures() {
   const Observer observer;
   completed();
   const auto before = observer.snapshot();
-  const auto count = cleanup::detail::batch_size(getpagesize(), sizeof(void *));
+  const auto count = exit_batch_size(getpagesize(), sizeof(void *));
   for (const auto limit : {size_t{0}, size_t{1}, count / 2, count - 1}) {
     budget = limit;
     accepted = finalized = 0;
     failed_cookie = nullptr;
     errno = EDOM;
-    const auto result = cleanup::detail::run(
+    const auto result = yukilinker::bionic::compact_exit_handlers(
         {limited_append, counted_finalize, free}, getpagesize());
-    assert(result.status == cleanup::Status::RegistrationFailed &&
+    assert(result.status == YUKILINKER_C_BIONIC_EXIT_REGISTRATION_FAILED &&
            result.error == ENOMEM && result.registered == limit &&
            result.requested == count && errno == EDOM &&
            finalized == (limit != 0));
@@ -237,11 +251,12 @@ void failures() {
   for (auto services : {Services{}, Services{nullptr, __cxa_finalize, free},
                         Services{__cxa_atexit, nullptr, free},
                         Services{__cxa_atexit, __cxa_finalize, nullptr}}) {
-    assert(cleanup::detail::run(services, getpagesize()).status ==
-           cleanup::Status::Unavailable);
+    assert(yukilinker::bionic::compact_exit_handlers(services, getpagesize())
+               .status == YUKILINKER_C_BIONIC_EXIT_UNAVAILABLE);
   }
-  assert(cleanup::detail::run(libc_services, 4095).status ==
-         cleanup::Status::Unavailable);
+  assert(
+      yukilinker::bionic::compact_exit_handlers(libc_services, 4095).status ==
+      YUKILINKER_C_BIONIC_EXIT_UNAVAILABLE);
   assert(observer.snapshot().live == before.live);
 }
 
@@ -323,13 +338,13 @@ template <class Function> void isolated(Function function) {
 } // namespace
 
 void exercise_exit_cleanup() {
-  using cleanup::detail::batch_size;
-  static_assert(batch_size(4096, 8) == 171 && batch_size(4096, 4) == 342 &&
-                batch_size(16384, 8) == 683 && batch_size(16384, 4) == 1366);
+  static_assert(
+      exit_batch_size(4096, 8) == 171 && exit_batch_size(4096, 4) == 342 &&
+      exit_batch_size(16384, 8) == 683 && exit_batch_size(16384, 4) == 1366);
   for (size_t page : {4096, 16384}) {
     for (size_t pointer : {4, 8}) {
       const auto entry = 3 * pointer;
-      const auto count = batch_size(page, pointer);
+      const auto count = exit_batch_size(page, pointer);
       for (size_t size = 0; size != 3 * page; ++size)
         assert((size * entry + page - 1) / page <
                ((size + count) * entry + page - 1) / page);

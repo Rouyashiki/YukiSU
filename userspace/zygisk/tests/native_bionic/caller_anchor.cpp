@@ -1,8 +1,11 @@
 #include "check.hpp"
-#include "native_bionic.hpp"
 
+#include <android/dlext.h>
+#include <dlfcn.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -16,14 +19,41 @@
 #include <string_view>
 #include <utility>
 
-using namespace yukizygisk::native_bionic;
+#if !defined(__arm__) && !defined(__aarch64__)
+#define __aarch64__ 1
+#define FIXTURE_HOST_AARCH64
+#ifndef R_AARCH64_TLS_DTPMOD64
+#define R_AARCH64_TLS_DTPMOD64 1028
+#endif
+#ifndef R_AARCH64_TLS_DTPREL64
+#define R_AARCH64_TLS_DTPREL64 1029
+#endif
+#ifndef R_AARCH64_TLS_TPREL64
+#define R_AARCH64_TLS_TPREL64 1030
+#endif
+#endif
+#include "bionic_internal.hpp"
+#include "internal/elf_arch.hpp"
+#include "linker_syms.hpp"
+#include "proc_maps.hpp"
+#include <yukilinker.hpp>
+#ifdef FIXTURE_HOST_AARCH64
+#undef __aarch64__
+#undef FIXTURE_HOST_AARCH64
+#endif
 
-static_assert(sizeof(Map{}.inode) >=
+using namespace yukilinker::bionic::detail;
+
+static_assert(sizeof(ProcMapEntry{}.inode) >=
               sizeof(std::declval<struct stat>().st_ino));
-static_assert(sizeof(Map{}.offset) == sizeof(uint64_t));
+static_assert(sizeof(ProcMapEntry{}.offset) == sizeof(uint64_t));
 
 namespace {
-Maps real_maps() { return read_maps(); }
+ProcMaps real_maps() {
+  ProcMaps maps;
+  CHECK(scan_proc_maps(maps));
+  return maps;
+}
 
 struct Image {
   int fd = -1;
@@ -34,7 +64,7 @@ struct Image {
   size_t size = 0;
   ElfW(Ehdr) *eh = nullptr;
   ElfW(Phdr) *ph = nullptr;
-  Identity identity;
+  yukilinker_c_bionic_identity identity;
 
   explicit Image(bool symbols) {
     const size_t page = sysconf(_SC_PAGESIZE);
@@ -166,10 +196,6 @@ void initialize_executable() {
 } // namespace
 
 #define getauxval fixture_auxval
-#if !defined(__arm__) && !defined(__aarch64__)
-#define __aarch64__ 1
-#define FIXTURE_HOST_AARCH64
-#endif
 #include "caller_linker_under_test.inc"
 #undef getauxval
 
@@ -237,8 +263,8 @@ void *fixture_lookup(void *, const char *, const void *) { return nullptr; }
 void *fixture_lookup_version(void *, const char *, const char *, const void *) {
   return nullptr;
 }
-LoaderApi mock_api() {
-  LoaderApi api;
+yukilinker_c_bionic_loader_api mock_api() {
+  yukilinker_c_bionic_loader_api api{};
   api.open = fixture_open;
   api.iterate = fixture_iterate;
   api.address_info = fixture_dladdr;
@@ -266,10 +292,12 @@ LoaderApi mock_api() {
 }
 } // namespace
 
-bool yukizygisk::native_bionic::resolve_loader(const Maps &, LoaderApi &api,
-                                               Failure &failure) {
+bool yukilinker::bionic::detail::resolve_loader(
+    const ProcMaps &, yukilinker_c_bionic_loader_api &api,
+    yukilinker_c_bionic_failure &failure) noexcept {
   if (resolver_error) {
-    failure = {Stage::Linker, Error::SymbolUnavailable, 0};
+    failure = {YUKILINKER_C_BIONIC_STAGE_LINKER,
+               YUKILINKER_C_BIONIC_SYMBOL_UNAVAILABLE, 0};
     return false;
   }
   api = mock_api();
@@ -281,16 +309,13 @@ bool yukizygisk::native_bionic::resolve_loader(const Maps &, LoaderApi &api,
 #include "caller_native_under_test.inc"
 #undef android_dlopen_ext
 #undef getpid
-#ifdef FIXTURE_HOST_AARCH64
-#undef __aarch64__
-#endif
 
 int main() {
-  Map wide_identity;
+  ProcMapEntry wide_identity;
   wide_identity.dev = 1;
   wide_identity.inode = UINT64_C(0x100000002);
-  CHECK((Identity{1, UINT64_C(0x100000002)}.matches(wide_identity)));
-  CHECK((!Identity{1, 2}.matches(wide_identity)));
+  CHECK(identity_matches({1, UINT64_C(0x100000002)}, wide_identity));
+  CHECK(!identity_matches({1, 2}, wide_identity));
   Image linker(true), libc(false), foreign(false);
   linker_image = &linker;
   libc_image = &libc;
@@ -303,8 +328,8 @@ int main() {
   expected_fd = libc.fd;
   initialize_executable();
   auto maps = real_maps();
-  LoaderApi api;
-  Failure failure;
+  yukilinker_c_bionic_loader_api api{};
+  yukilinker_c_bionic_failure failure{};
   CHECK(checked_resolve(maps, api, failure));
   CHECK(reinterpret_cast<uintptr_t>(api.open) ==
         linker.base + sysconf(_SC_PAGESIZE));
@@ -332,7 +357,7 @@ int main() {
   symbols[1] = saved;
   symbols[1].st_name += strlen("__loader_");
   CHECK(!checked_resolve(maps, api, failure) &&
-        failure.error == Error::SymbolUnavailable);
+        failure.error == YUKILINKER_C_BIONIC_SYMBOL_UNAVAILABLE);
   symbols[1] = saved;
   symbols[1].st_name = UINT32_MAX;
   CHECK(!checked_resolve(maps, api, failure));
@@ -342,7 +367,7 @@ int main() {
   symbols[1] = saved;
   symbols[2] = symbols[1];
   CHECK(!checked_resolve(maps, api, failure) &&
-        failure.error == Error::SymbolAmbiguous);
+        failure.error == YUKILINKER_C_BIONIC_SYMBOL_AMBIGUOUS);
   symbols[2] = saved;
   symbols[2].st_name =
       saved.st_name + strlen("__loader_android_dlopen_ext") + 1;
@@ -362,7 +387,7 @@ int main() {
     if (map.start <= linker.base && map.end > linker.base)
       ++map.inode;
   CHECK(!checked_resolve(maps, api, failure) &&
-        failure.error == Error::IdentityMismatch);
+        failure.error == YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
   CHECK(!checked_resolve({}, api, failure));
   CHECK(checked_resolve(real_maps(), api, failure));
   maps = real_maps();
@@ -375,7 +400,8 @@ int main() {
   ext.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
   ext.library_fd = libc.fd;
   const auto run = [&] {
-    return load("/logical/module.so", RTLD_NOW | RTLD_LOCAL, ext);
+    return yukilinker::bionic::load("/logical/module.so", RTLD_NOW | RTLD_LOCAL,
+                                    ext);
   };
   auto result = run();
   CHECK(result.handle != nullptr && internal_calls == 1 && wrapper_calls == 0);
@@ -396,27 +422,27 @@ int main() {
 #endif
   const int successful_calls = internal_calls;
   duplicate = true;
-  CHECK(run().failure.error == Error::AnchorAmbiguous);
+  CHECK(run().failure.error == YUKILINKER_C_BIONIC_ANCHOR_AMBIGUOUS);
   duplicate = false;
   omit_libc = true;
-  CHECK(run().failure.error == Error::AnchorUnavailable);
+  CHECK(run().failure.error == YUKILINKER_C_BIONIC_ANCHOR_UNAVAILABLE);
   omit_libc = false;
   wrong_dladdr = true;
-  CHECK(run().failure.error == Error::IdentityMismatch);
+  CHECK(run().failure.error == YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
   wrong_dladdr = false;
   corrupt_after_find = true;
-  CHECK(run().failure.stage == Stage::Revalidate);
+  CHECK(run().failure.stage == YUKILINKER_C_BIONIC_STAGE_REVALIDATE);
   CHECK(mprotect(libc.memory, libc.size / 2,
                  PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
   corrupt_after_find = false;
   resolver_error = true;
-  CHECK(run().failure.error == Error::SymbolUnavailable);
+  CHECK(run().failure.error == YUKILINKER_C_BIONIC_SYMBOL_UNAVAILABLE);
   resolver_error = false;
   auto old_size = libc.ph[0].p_filesz;
   libc.ph[0].p_filesz = UINTPTR_MAX;
-  CHECK(run().failure.error == Error::InvalidElf);
+  CHECK(run().failure.error == YUKILINKER_C_BIONIC_INVALID_ELF);
   libc.ph[0].p_filesz = old_size;
-  CallerContext context;
+  yukilinker_c_bionic_caller_context context{};
   maps = real_maps();
   for (auto &map : maps)
     if (map.start <= libc.base && map.end > libc.base)
@@ -432,19 +458,95 @@ int main() {
   CHECK(internal_calls == successful_calls && wrapper_calls == 0);
   loader_error = true;
   result = run();
-  CHECK(result.failure.error == Error::LoaderFailure &&
+  CHECK(result.failure.error == YUKILINKER_C_BIONIC_LOADER_FAILURE &&
         result.failure.system_error == ENOENT);
   dlerror();
-  CHECK(result.loader_error.view().find("yz-deliberately-absent") !=
+  CHECK(std::string_view(result.loader_error).find("yz-deliberately-absent") !=
         std::string_view::npos);
   CHECK(wrapper_calls == 0);
   loader_error = false;
   wrong_provider = true;
-  CHECK(run().failure.error == Error::IdentityMismatch && wrapper_calls == 0);
+  CHECK(run().failure.error == YUKILINKER_C_BIONIC_IDENTITY_MISMATCH &&
+        wrapper_calls == 0);
   wrong_provider = false;
   uintptr_t address = 0;
   CHECK(!add_address(UINTPTR_MAX, 1, address));
   CHECK(!mapped_range(real_maps(), UINTPTR_MAX, 4, PROT_READ));
+  // MTE-style anonymous PF_R|PF_W libc segment still passes find_caller,
+  // while tampering a read-only segment identity fails with IDENTITY_MISMATCH.
+  {
+    const size_t pg = sysconf(_SC_PAGESIZE);
+    ProcMaps src = real_maps();
+    src.sort_by_start();
+    uintptr_t gap = 0;
+    const ProcMapEntry *entries = src.begin();
+    for (size_t i = 0; i + 1 < src.size(); ++i) {
+      if (entries[i].end >= libc.base + libc.size &&
+          entries[i + 1].start > entries[i].end &&
+          entries[i + 1].start - entries[i].end >= pg) {
+        gap = entries[i].end;
+        break;
+      }
+    }
+    CHECK(gap != 0);
+    ProcMapEntry anon_entry{};
+    anon_entry.start = gap;
+    anon_entry.end = gap + pg;
+    anon_entry.perms = PROT_READ | PROT_WRITE;
+    anon_entry.is_private = true;
+    ProcMaps mte_maps;
+    for (const auto &map : src)
+      CHECK(mte_maps.push_back(map));
+    CHECK(mte_maps.push_back(anon_entry));
+    mte_maps.sort_by_start();
+    const auto saved_ph2 = libc.ph[2];
+    const auto saved_phnum = libc.eh->e_phnum;
+    libc.ph[2] = libc.ph[0];
+    libc.ph[2].p_flags = PF_R | PF_W;
+    libc.ph[2].p_offset = 0;
+    libc.ph[2].p_vaddr = libc.ph[0].p_vaddr + (gap - libc.base);
+    libc.ph[2].p_filesz = libc.ph[2].p_memsz = pg;
+    libc.eh->e_phnum = 3;
+    CHECK(find_caller(mock_api(), mte_maps,
+                      reinterpret_cast<const void *>(fixture_getpid), context,
+                      failure));
+    libc.ph[2].p_flags = PF_R;
+    CHECK(!find_caller(mock_api(), mte_maps,
+                       reinterpret_cast<const void *>(fixture_getpid), context,
+                       failure) &&
+          failure.error == YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+    libc.ph[2] = saved_ph2;
+    libc.eh->e_phnum = saved_phnum;
+  }
+  // LinkerSyms alignment validation and SHN_ABS filtering on maps_ == nullptr.
+  {
+    const auto saved_shoff = linker.eh->e_shoff;
+    linker.eh->e_shoff = saved_shoff + 1;
+    {
+      LinkerSyms bad_shoff;
+      CHECK(!bad_shoff.init());
+    }
+    linker.eh->e_shoff = saved_shoff;
+    auto *sh = reinterpret_cast<ElfW(Shdr) *>(linker.base + saved_shoff);
+    const auto saved_type = sh[1].sh_type;
+    const auto saved_sym_off = sh[1].sh_offset;
+    sh[1].sh_type = SHT_SYMTAB;
+    sh[1].sh_offset = saved_sym_off + 1;
+    {
+      LinkerSyms bad_sym_off;
+      CHECK(!bad_sym_off.init());
+    }
+    sh[1].sh_offset = saved_sym_off;
+    auto *sym = reinterpret_cast<ElfW(Sym) *>(linker.base + saved_sym_off);
+    const auto saved_shndx = sym[1].st_shndx;
+    sym[1].st_shndx = SHN_ABS;
+    LinkerSyms sym_check;
+    CHECK(sym_check.init());
+    CHECK(sym_check.find("__loader_android_dlopen_ext") == 0);
+    CHECK(sym_check.find("__loader_dl_iterate_phdr") != 0);
+    sym[1].st_shndx = saved_shndx;
+    sh[1].sh_type = saved_type;
+  }
   CHECK(munmap(alias, libc.size) == 0);
   puts("PASS: checked linker, nonzero-bias anchor, bound libc instance, four "
        "arguments, no fallback, revalidation and borrowed FD");

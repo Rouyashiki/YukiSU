@@ -71,7 +71,8 @@ int exercise_exit_lifecycle(const char *directory) {
   }
   assert(control->module_constructors == constructors + 3 &&
          control->module_finalizers == finalizers + 3);
-  assert(exit_cleanup::compact().status == exit_cleanup::Status::Complete);
+  assert(yukilinker::bionic::compact_exit_handlers().status ==
+         YUKILINKER_C_BIONIC_EXIT_COMPLETE);
 
   auto library = load();
   unsigned foreign = 0;
@@ -91,7 +92,8 @@ int exercise_exit_lifecycle(const char *directory) {
   // image and compacting exit entries must remain safe with that thread alive.
   assert(library.retained());
   assert(library.close());
-  assert(exit_cleanup::compact().status == exit_cleanup::Status::Complete);
+  assert(yukilinker::bionic::compact_exit_handlers().status ==
+         YUKILINKER_C_BIONIC_EXIT_COMPLETE);
   assert(control->module_constructors == constructors + 4 &&
          control->module_finalizers == finalizers + 4);
   __cxa_finalize(&foreign);
@@ -109,15 +111,13 @@ int exercise_exit_lifecycle(const char *directory) {
 }
 yukiplt::OriginalSlot<int (*)()> original;
 int replacement() { return original.load()() + 7; }
-int fork_fixture() {
-  return yukizygisk::plt_lifecycle::fork_process(__real_fork);
-}
+int fork_fixture() { return yukizygisk::connector::fork_process(__real_fork); }
 int retire_fixture(void *) {
   // An unrelated live Core key must still defer retirement after SDK shutdown.
   pthread_key_t retained_key;
   assert(pthread_key_create(&retained_key, nullptr) == 0);
   zygisk_self_destruct(nullptr, false);
-  assert(g_core_retiring && !core_runtime_closed() &&
+  assert(g_core_retiring && !yukilinker::core::runtime_closed() &&
          !yukizygisk::linker::ready());
   assert(pthread_key_delete(retained_key) == 0);
   zygisk_self_destruct(nullptr, false);
@@ -150,7 +150,7 @@ void run_pre(bool app) {
 }
 int exercise_adapter(const char *directory) {
   using namespace yukizygisk;
-  plt_lifecycle::ExternalScope external;
+  yukiconnector::stealth::ExternalScope external;
   assert(external);
   // The anonymous Core cannot see this registered host provider on its own.
   assert(dlsym(RTLD_DEFAULT, "integration_system_probe") == nullptr);
@@ -210,22 +210,25 @@ int exercise_adapter(const char *directory) {
     while (!__atomic_load_n(&control->worker_ready, __ATOMIC_ACQUIRE))
       sched_yield();
     {
-      plt_lifecycle::Operation operation;
+      yukiconnector::stealth::Operation operation;
       assert(operation);
       auto result = linker::private_image(reinterpret_cast<void *>(probe));
       assert(result);
       auto pin = std::move(result.value());
       assert(pin && pin->named.image.instance_token);
-      assert(plt_lifecycle::capture_maps().ok());
+      assert(yukiconnector::stealth::capture_maps().ok());
       const yukiplt::HookRequest request{"getpid",
                                          reinterpret_cast<void *>(replacement),
                                          original.output_address()};
       yukiplt::SlotReport slot;
       yukiplt::OperationDiagnostic diagnostic;
-      auto hooked = linker::hook_batch(plt_lifecycle::maps_cache(), pin->named,
-                                       &request, 1, &slot, &diagnostic);
+      auto hooked =
+          linker::hook_batch(yukiconnector::stealth::maps_cache(), pin->named,
+                             &request, 1, &slot, &diagnostic);
       assert(hooked.ok() && call() == getpid() + 7);
-      assert(plt_lifecycle::unhook(hooked.handle, &slot, 1, &diagnostic).ok());
+      assert(
+          yukiconnector::stealth::unhook(hooked.handle, &slot, 1, &diagnostic)
+              .ok());
       assert(call() == getpid());
       assert(!library.close() && library.retained());
       assert(probe());
@@ -675,11 +678,26 @@ void exercise_premap_and_batch(const char *directory) {
 }
 
 void exercise_system_exceptions(const char *directory) {
+  const auto has_loader_image = [] {
+    int found = 0;
+    yukilinker_c_core_system_iterate_phdr(
+        [](dl_phdr_info *info, size_t, void *opaque) -> int {
+          if (info && info->dlpi_name &&
+              strstr(info->dlpi_name, "libyloader") != nullptr) {
+            *static_cast<int *>(opaque) = 1;
+            return 1;
+          }
+          return 0;
+        },
+        &found);
+    return found != 0;
+  };
   for (unsigned phase = 0; phase != 5; ++phase) {
     const pid_t child = fork_fixture();
     assert(child >= 0);
     if (child == 0) {
-      assert(yukizygisk::module_exceptions::external_bridge_bound());
+      assert(!has_loader_image());
+      assert(!yukizygisk::module_exceptions::any_exception_caught());
       control->exception_phase = phase;
       assert(g_modules.empty() && g_modules.try_reserve_extra(2));
       char path[4096];
@@ -716,7 +734,7 @@ void exercise_system_exceptions(const char *directory) {
       assert(control->exception_cleanups == 1 &&
              control->exception_objects == 1);
       assert(!g_cur && !g_loading && g_plt_callback_tid.load() == 0 &&
-             yukizygisk::plt_lifecycle::dispatch_allowed());
+             yukiconnector::stealth::dispatch_allowed());
       assert(!zygisk_app_core_unload_safe());
       const unsigned app_pre = control->app_pre, app_post = control->app_post;
       const unsigned server_pre = control->server_pre,
@@ -731,7 +749,44 @@ void exercise_system_exceptions(const char *directory) {
       assert(
           g_modules[0].library.retained() && control->module_finalizers == 0 &&
           control->exception_cleanups == 1 && control->exception_objects == 1);
-      assert(yukizygisk::module_exceptions::external_exception_caught());
+      assert(yukizygisk::module_exceptions::local_exception_caught() &&
+             yukizygisk::module_exceptions::any_exception_caught());
+      _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && status == 0);
+  }
+  {
+    const pid_t child = fork_fixture();
+    assert(child >= 0);
+    if (child == 0) {
+      assert(!yukiconnector::unwind_bridge::has_active_hooks());
+      control->exception_phase = 99;
+      assert(g_modules.empty() && g_modules.try_reserve_extra(1));
+      char path[4096];
+      snprintf(path, sizeof(path), "%s/libintegration_exception.so", directory);
+      auto &module = g_modules.emplace_reserved();
+      module.id = 0;
+      const int fd = open(path, O_RDONLY | O_CLOEXEC);
+      assert(fd >= 0 && module.library.open(fd, path, -1, false, true, false));
+      close(fd);
+      assert(!module.library.is_private());
+      assert(register_loaded_module(module, 0, "exception", nullptr));
+      assert(yukiconnector::unwind_bridge::has_active_hooks());
+      module.option |= 1u << zygisk::DLCLOSE_MODULE_LIBRARY;
+      jint uid = 10000, gid = uid, flags = 0, mount = 0;
+      jintArray gids = nullptr;
+      jobjectArray limits = nullptr;
+      jstring text = nullptr;
+      zygisk::AppSpecializeArgs app{uid,   gid,  gids, flags, limits,
+                                    mount, text, text, text,  text};
+      zygisk_run_app_pre(&app);
+      zygisk_run_app_post(nullptr, &app);
+      assert(!g_modules[0].library.retained());
+      assert(!yukiconnector::unwind_bridge::has_active_hooks());
+      assert(!yukizygisk::module_exceptions::any_exception_caught());
+      yukizygisk::CheckedVector<Module>().swap(g_modules);
+      assert(zygisk_app_core_unload_safe());
       _exit(0);
     }
     int status = 0;
@@ -750,7 +805,7 @@ int exercise_ordinary(const char *directory) {
   fixture_snapshot_fds();
   assert(g_modules.try_reserve_extra(1));
   for (unsigned rejected : {1U, 0U}) {
-    yukizygisk::plt_lifecycle::ExternalScope external;
+    yukiconnector::stealth::ExternalScope external;
     assert(external);
     control->reject_registration = rejected;
     auto &module = g_modules.emplace_reserved();
@@ -812,6 +867,7 @@ int exercise_ordinary(const char *directory) {
   return 0;
 }
 int exercise(const char *directory) {
+  (void)yukilinker::bionic::prepare_linker();
   control->base = g_self_base;
   control->span = g_self_size;
   int result = 0;

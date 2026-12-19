@@ -1,11 +1,12 @@
 #include "soinfo_layout.hpp"
 #include "check.hpp"
+#include "internal/elf_arch.hpp"
 
 #include <unistd.h>
 
 #include <array>
 
-using namespace yuki::solist::layout;
+using namespace yukilinker::bionic::detail;
 
 namespace {
 size_t g_ctor_off = 0;
@@ -40,6 +41,7 @@ struct ElfImage {
     eh->e_ident[EI_VERSION] = EV_CURRENT;
     eh->e_version = EV_CURRENT;
     eh->e_type = ET_DYN;
+    eh->e_machine = yukilinker::internal::arch::kMachine;
     eh->e_ehsize = sizeof(*eh);
     eh->e_phoff = sizeof(*eh);
     eh->e_phentsize = sizeof(*ph);
@@ -68,24 +70,17 @@ struct Fixture {
   alignas(void *) std::array<unsigned char, 1024> main_si{}, linker_si{},
       vdso_si{};
   char path[32] = "/system/bin/linker64";
-  yukizygisk::MapList maps;
-  Image mi{}, li{};
+  ProcMaps maps;
+  LayoutImage mi{}, li{};
 
   static uintptr_t address(const void *p) {
     return reinterpret_cast<uintptr_t>(p);
   }
 
   void region(const void *p, size_t size) {
-    CHECK(maps.try_push_back({address(p),
-                              address(p) + size,
-                              PROT_READ | PROT_WRITE,
-                              true,
-                              0,
-                              0,
-                              0,
-                              {}}));
-    std::sort(maps.begin(), maps.end(),
-              [](const auto &a, const auto &b) { return a.start < b.start; });
+    CHECK(maps.push_back({address(p), address(p) + size, 0, 0, 0,
+                          PROT_READ | PROT_WRITE, true}));
+    maps.sort_by_start();
   }
 
   template <typename T>
@@ -101,8 +96,8 @@ struct Fixture {
     region(linker_si.data(), linker_si.size());
     region(vdso_si.data(), vdso_si.size());
     region(path, sizeof(path));
-    CHECK(main_image({maps}, address(main.ph), 3, 4096, mi));
-    CHECK(linker_image({maps}, address(linker.data), 4096, li));
+    CHECK(main_layout_image({maps}, address(main.ph), 3, 4096, mi));
+    CHECK(linker_layout_image({maps}, address(linker.data), 4096, li));
     CHECK(mi.size == 0x242000 && li.base == address(linker.data));
     CHECK(li.bias == li.base - 0x4000);
     const size_t header = sizeof(void *) == 8 ? 0 : 128;
@@ -131,12 +126,13 @@ struct Fixture {
     set(linker_si, kLinkMap + sizeof(link_map), static_cast<unsigned char>(1));
   }
 
-  Result check(Offsets &offsets) {
-    return probe({maps}, address(main_si.data()), address(linker_si.data()),
-                 address(vdso_si.data()), mi, li, path, offsets);
+  LayoutProbeResult check(SoinfoOffsets &offsets) {
+    return probe_soinfo_offsets({maps}, address(main_si.data()),
+                                address(linker_si.data()),
+                                address(vdso_si.data()), mi, li, path, offsets);
   }
-  void rejected(Result expected) {
-    Offsets offsets{31, 32, 33, 34};
+  void rejected(LayoutProbeResult expected) {
+    SoinfoOffsets offsets{31, 32, 33, 34};
     CHECK(check(offsets) == expected);
     CHECK(offsets.base == 31 && offsets.size == 32 && offsets.next == 33 &&
           offsets.ctor == 34);
@@ -146,15 +142,15 @@ struct Fixture {
 void layout_cases() {
   {
     Fixture f;
-    Offsets o;
-    CHECK(f.check(o) == Result::Valid);
+    SoinfoOffsets o;
+    CHECK(f.check(o) == LayoutProbeResult::Valid);
     CHECK(o.base == kBase && o.size == kBase + kWord && o.next == kNext &&
           o.ctor == kLinkMap + sizeof(link_map));
     f.set(f.main_si, 64, size_t{512});
-    CHECK(f.check(o) == Result::Valid);
+    CHECK(f.check(o) == LayoutProbeResult::Valid);
     f.mi.size = 0x10000;
     f.set(f.main_si, kBase + kWord, f.mi.size);
-    CHECK(f.check(o) == Result::Valid);
+    CHECK(f.check(o) == LayoutProbeResult::Valid);
     g_ctor_off = o.ctor;
     f.linker_si[o.ctor + 1] = 0xa5;
     u_set_ctor(f.linker_si.data(), false);
@@ -166,11 +162,11 @@ void layout_cases() {
     Fixture f;
     f.set(f.linker_si, kBase, uintptr_t{0});
     f.set(f.linker_si, kBase + kWord, size_t{0});
-    Offsets o;
-    CHECK(f.check(o) == Result::Valid);
+    SoinfoOffsets o;
+    CHECK(f.check(o) == LayoutProbeResult::Valid);
     CHECK(o.base == kBase && o.size == kBase + kWord);
     f.set(f.linker_si, sizeof(void *) == 8 ? 0 : 128, uintptr_t{0});
-    f.rejected(Result::ImageMismatch);
+    f.rejected(LayoutProbeResult::ImageMismatch);
   }
   {
     Fixture f;
@@ -178,12 +174,12 @@ void layout_cases() {
     f.set(f.main_si, 512 + kWord, f.mi.size);
     f.set(f.linker_si, 512, f.li.base);
     f.set(f.linker_si, 512 + kWord, f.li.size);
-    f.rejected(Result::ImageMismatch);
+    f.rejected(LayoutProbeResult::ImageMismatch);
   }
   {
     Fixture f;
     f.set(f.linker_si, kBase + kWord, size_t{679});
-    f.rejected(Result::ImageMismatch);
+    f.rejected(LayoutProbeResult::ImageMismatch);
   }
   {
     Fixture f;
@@ -191,31 +187,31 @@ void layout_cases() {
            sizeof(link_map) + 1);
     memcpy(f.linker_si.data() + 512, f.linker_si.data() + kLinkMap,
            sizeof(link_map) + 1);
-    f.rejected(Result::LinkMapMismatch);
+    f.rejected(LayoutProbeResult::LinkMapMismatch);
   }
   {
     Fixture f;
     f.set(f.linker_si, kLinkMap + offsetof(link_map, l_name), uintptr_t{1});
-    f.rejected(Result::LinkMapMismatch);
+    f.rejected(LayoutProbeResult::LinkMapMismatch);
   }
   {
     Fixture f;
     f.set(f.linker_si, kLinkMap + sizeof(link_map),
           static_cast<unsigned char>(2));
-    f.rejected(Result::LinkMapMismatch);
+    f.rejected(LayoutProbeResult::LinkMapMismatch);
   }
   {
     Fixture f;
     f.set(f.linker_si, 512, Fixture::address(f.vdso_si.data()));
-    f.rejected(Result::ListMismatch);
+    f.rejected(LayoutProbeResult::ListMismatch);
   }
   {
     Fixture f;
     // The linker follows main in the debugger list but precedes it in solist.
     f.set(f.linker_si, kNext, Fixture::address(f.main_si.data()));
     f.set(f.main_si, kNext, Fixture::address(f.vdso_si.data()));
-    Offsets o;
-    CHECK(f.check(o) == Result::Valid);
+    SoinfoOffsets o;
+    CHECK(f.check(o) == LayoutProbeResult::Valid);
     CHECK(o.next == kNext);
   }
   {
@@ -223,50 +219,56 @@ void layout_cases() {
     for (auto &m : f.maps)
       if (m.start == Fixture::address(f.vdso_si.data()))
         m.perms = PROT_NONE;
-    f.rejected(Result::ListMismatch);
+    f.rejected(LayoutProbeResult::ListMismatch);
   }
   {
     Fixture f;
     f.set(f.linker_si, kNext, uintptr_t{1});
-    f.rejected(Result::ListMismatch);
+    f.rejected(LayoutProbeResult::ListMismatch);
   }
   {
     Fixture f;
     for (auto &m : f.maps)
       if (m.start == Fixture::address(f.linker_si.data()))
         m.end = m.start + kLinkMap;
-    f.rejected(Result::LinkMapMismatch);
+    f.rejected(LayoutProbeResult::LinkMapMismatch);
   }
   {
     Fixture f;
     f.maps.clear();
-    f.rejected(Result::ImageMismatch);
+    f.rejected(LayoutProbeResult::ImageMismatch);
   }
 }
 
 void elf_cases() {
   Fixture f;
-  Image image;
-  CHECK(!main_image({f.maps}, Fixture::address(f.main.ph), 129, 4096, image));
-  CHECK(!main_image({f.maps}, UINTPTR_MAX - 3, 3, 4096, image));
-  CHECK(!main_image({f.maps}, Fixture::address(f.main.ph), 3, 0, image));
+  LayoutImage image;
+  CHECK(!main_layout_image({f.maps}, Fixture::address(f.main.ph), 129, 4096,
+                           image));
+  CHECK(!main_layout_image({f.maps}, UINTPTR_MAX - 3, 3, 4096, image));
+  CHECK(!main_layout_image({f.maps}, Fixture::address(f.main.ph), 3, 0, image));
   f.main.ph[0].p_type = PT_NULL;
-  CHECK(!main_image({f.maps}, Fixture::address(f.main.ph), 3, 4096, image));
+  CHECK(!main_layout_image({f.maps}, Fixture::address(f.main.ph), 3, 4096,
+                           image));
   f.main.ph[0].p_type = PT_PHDR;
   f.main.ph[1].p_memsz = 1;
-  CHECK(!main_image({f.maps}, Fixture::address(f.main.ph), 3, 4096, image));
+  CHECK(!main_layout_image({f.maps}, Fixture::address(f.main.ph), 3, 4096,
+                           image));
   f.main.ph[1].p_memsz = f.main.ph[1].p_filesz;
   f.main.ph[1].p_vaddr = UINTPTR_MAX - 8;
-  CHECK(!main_image({f.maps}, Fixture::address(f.main.ph), 3, 4096, image));
+  CHECK(!main_layout_image({f.maps}, Fixture::address(f.main.ph), 3, 4096,
+                           image));
   f.main.ph[1].p_vaddr = 0;
   for (auto &map : f.maps)
     if (map.start == Fixture::address(f.main.data))
       map.end -= 4096;
-  CHECK(!main_image({f.maps}, Fixture::address(f.main.ph), 3, 4096, image));
+  CHECK(!main_layout_image({f.maps}, Fixture::address(f.main.ph), 3, 4096,
+                           image));
   f.linker.eh->e_ident[EI_CLASS] = 0;
-  CHECK(!linker_image({f.maps}, Fixture::address(f.linker.data), 4096, image));
+  CHECK(!linker_layout_image({f.maps}, Fixture::address(f.linker.data), 4096,
+                             image));
   uintptr_t value = 0;
-  CHECK(!Memory{f.maps}.field(UINTPTR_MAX - 4, 8, value));
+  CHECK(!LayoutMemory{f.maps}.field(UINTPTR_MAX - 4, 8, value));
 }
 } // namespace
 

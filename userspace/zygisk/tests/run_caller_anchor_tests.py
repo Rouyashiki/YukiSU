@@ -15,48 +15,42 @@ def function(source, signature):
     return source[start:end]
 
 
-def generate_linker(core, build):
-    source = (core / 'solist.cpp').read_text()
-    helpers = '\n'.join(function(source, signature) for signature in (
-        'inline uintptr_t elf_runtime_address(', 'inline uintptr_t elf_load_bias('))
-    reader = function(source, 'class LinkerSyms {') + ';'
-    resolver = function(source, 'bool resolve_loader(').replace(
-        'bool resolve_loader(', 'bool checked_resolve(', 1)
-    (build / 'caller_linker_under_test.inc').write_text(
-        'namespace yuki::solist { namespace {\n' + helpers + '\n' + reader +
-        '\n}}\nnamespace yukizygisk::native_bionic {\n' + resolver + '\n}\n')
-
-
 def run(command, **kwargs):
     print('+', ' '.join(map(str, command)), flush=True)
     subprocess.run(list(map(str, command)), check=True, **kwargs)
 
 
-def generate(core, build):
-    (build / 'caller_native_under_test.inc').write_text((core / 'native_bionic.cpp').read_text())
-    generate_linker(core, build)
-    fixture = Path(__file__).with_name('native_bionic')
-    (build / 'caller_maps_under_test.inc').write_text(
-        function((fixture / 'caller_anchor.cpp').read_text(), 'Maps real_maps('))
+def generate(bionic, build):
+    linker_src = (bionic / 'linker_syms.cpp').read_text()
+    linker_body = linker_src[linker_src.index('namespace yukilinker::bionic::detail {'):]
+    (build / 'caller_linker_under_test.inc').write_text(
+        linker_body.replace('bool resolve_loader(', 'bool checked_resolve(', 1))
+    anchor_src = (bionic / 'caller_anchor.cpp').read_text()
+    (build / 'caller_native_under_test.inc').write_text(
+        anchor_src[anchor_src.index('namespace yukilinker::bionic::detail {'):])
 
 
 def build_one(root, build, compiler, flags, runner=None):
-    core = root / 'userspace/zygisk/core/src'
+    yukilinker = root / 'userspace/zygisk/third_party/yukiconnector/third_party/yukilinker'
+    bionic = yukilinker / 'src/bionic'
     fixture = Path(__file__).with_name('native_bionic')
     build.mkdir(parents=True, exist_ok=True)
-    generate(core, build)
+    generate(bionic, build)
     android = any('--target=' in flag for flag in flags)
     command = [*compiler, '-std=c++17', '-O1', '-g', '-fno-exceptions', '-fno-rtti',
                *flags,
-               '-I' + str(core), '-I' + str(build),
-               '-I' + str(core)]
+               '-I' + str(yukilinker / 'include'), '-I' + str(yukilinker / 'src'),
+               '-I' + str(bionic), '-I' + str(build)]
     if not android:
         command += ['-I' + str(fixture / 'host')]
-    run([*command, fixture / 'caller_anchor.cpp', '-ldl', '-o', build / 'caller_anchor_test'])
+    run([*command, fixture / 'caller_anchor.cpp', bionic / 'proc_maps.cpp',
+         '-ldl', '-o', build / 'caller_anchor_test'])
     if android:
         run([*command, '-fPIC', '-shared', fixture / 'caller_anchor_payload.cpp',
              '-o', build / 'caller_anchor_payload.so'])
-        run([*command, fixture / 'caller_anchor_bionic.cpp', '-ldl',
+        run([*command, fixture / 'caller_anchor_bionic.cpp',
+             bionic / 'proc_maps.cpp', bionic / 'linker_syms.cpp',
+             bionic / 'caller_anchor.cpp', '-ldl',
              '-o', build / 'caller_anchor_bionic'])
     if runner is not None:
         run([*runner, build / 'caller_anchor_test'])
@@ -77,6 +71,8 @@ def main():
         for abi, emulator, lib in [('arm64-v8a', 'qemu-aarch64', 'lib64'),
                                   ('armeabi-v7a', 'qemu-arm', 'lib')]:
             libraries = args.android_sysroot / ('apex/com.android.runtime/' + lib + '/bionic')
+            if not libraries.is_dir():
+                libraries = args.android_sysroot / lib
             run([emulator, '-L', args.android_sysroot, '-E', 'LD_LIBRARY_PATH=' + str(libraries),
                  out / abi / 'caller_anchor_test'])
             run([emulator, '-L', args.android_sysroot, '-E', 'LD_LIBRARY_PATH=' + str(libraries),

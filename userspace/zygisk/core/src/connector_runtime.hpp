@@ -2,16 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <yukiconnector.h>
-
-#if defined(__aarch64__)
-extern "C" uint64_t g_yz_ret_ctx[];
-#elif defined(__arm__)
-extern "C" uint32_t g_yz_ret_ctx[];
-#endif
+#include <sys/types.h>
+#include <yukiconnector.hpp>
 
 namespace yukizygisk::connector {
 
+void configure_host_services() noexcept;
 bool ensure_initialized() noexcept;
 
 #if YUKICONNECTOR_HAS_LINKER
@@ -34,6 +30,11 @@ bool disable_atfork() noexcept;
 bool fork_ready() noexcept;
 bool shutdown() noexcept;
 bool trim_idle_storage() noexcept;
+
+#if YUKICONNECTOR_HAS_PLT
+bool shutdown_stealth() noexcept;
+pid_t fork_process(pid_t (*original)()) noexcept;
+#endif
 
 #if YUKICONNECTOR_HAS_IHOOK
 void *install_direct(void *target, void *replacement,
