@@ -22,6 +22,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
+#include <linux/seqlock.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -58,6 +59,52 @@
 
 #define YZ_CLEAN_MNT_NS_SLOT_MAX 8
 #define YZ_CLEAN_MNT_NS_MARK_MAX 64
+#define YZ_IOAC_SLOT_MAX 64
+
+struct yz_ioac_slot {
+	pid_t tgid;
+	u64 start_boottime;
+	u64 seq;
+	struct task_io_accounting task_ioac;
+	struct task_io_accounting sig_ioac;
+	bool has_sig_ioac;
+};
+
+static DEFINE_SPINLOCK(yz_ioac_lock);
+static struct yz_ioac_slot yz_ioac_slots[YZ_IOAC_SLOT_MAX];
+static u64 yz_ioac_seq;
+
+static void yz_ioac_release_task(struct task_struct *task)
+{
+	pid_t tgid;
+	u64 start;
+	unsigned long flags;
+	int i;
+
+	if (!task || !task->group_leader)
+		return;
+	tgid = task->tgid;
+	start = READ_ONCE(task->group_leader->start_boottime);
+	spin_lock_irqsave(&yz_ioac_lock, flags);
+	for (i = 0; i < YZ_IOAC_SLOT_MAX; i++) {
+		if (yz_ioac_slots[i].tgid == tgid &&
+		    yz_ioac_slots[i].start_boottime == start) {
+			memset(&yz_ioac_slots[i], 0, sizeof(yz_ioac_slots[i]));
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&yz_ioac_lock, flags);
+}
+
+static void yz_ioac_clear_all(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&yz_ioac_lock, flags);
+	memset(yz_ioac_slots, 0, sizeof(yz_ioac_slots));
+	yz_ioac_seq = 0;
+	spin_unlock_irqrestore(&yz_ioac_lock, flags);
+}
 
 struct yz_clean_mnt_ns_slot {
 	u32 abi;
@@ -210,6 +257,7 @@ bool ksu_yukizygisk_consume_clean_mnt_ns(struct task_struct *task)
 void yz_mount_ns_release_task(struct task_struct *task)
 {
 	(void)ksu_yukizygisk_consume_clean_mnt_ns(task);
+	yz_ioac_release_task(task);
 }
 
 int ksu_yukizygisk_set_clean_mnt_ns(void __user *arg)
@@ -448,6 +496,9 @@ static int yz_verify_text_page_against_file(struct file *file,
 	size_t want;
 	ssize_t nread;
 	int ret = 0;
+#if defined(CONFIG_TASK_XACCT) || defined(CONFIG_TASK_IO_ACCOUNTING)
+	struct task_io_accounting saved_ioac;
+#endif
 
 	scratch = kvmalloc(PAGE_SIZE * 2, GFP_KERNEL);
 	if (!scratch)
@@ -479,6 +530,9 @@ static int yz_verify_text_page_against_file(struct file *file,
 		goto out;
 	}
 
+#if defined(CONFIG_TASK_XACCT) || defined(CONFIG_TASK_IO_ACCOUNTING)
+	saved_ioac = current->ioac;
+#endif
 	memset(backing, 0, PAGE_SIZE);
 	nread = yz_read_file_exact(file, backing, want, file_off);
 	if (nread == -EACCES || nread == -EPERM) {
@@ -490,6 +544,9 @@ static int yz_verify_text_page_against_file(struct file *file,
 			revert_creds(old_cred);
 		}
 	}
+#if defined(CONFIG_TASK_XACCT) || defined(CONFIG_TASK_IO_ACCOUNTING)
+	current->ioac = saved_ioac;
+#endif
 	if (nread != (ssize_t)want) {
 		ret = nread < 0 ? (int)nread : -EIO;
 		goto out;
@@ -1137,6 +1194,129 @@ static int yz_verify_text_page_current(u32 abi, unsigned long ucmd)
 	return ret;
 }
 
+static int yz_ioac_guard_current(u32 abi, unsigned long ucmd)
+{
+	struct yz_prctl_ioac_cmd cmd;
+	struct mm_struct *mm = current->mm;
+	struct signal_struct *sig = current->signal;
+	const void __user *user_ptr;
+	pid_t tgid;
+	u64 start;
+	unsigned long flags;
+	int i;
+
+	BUILD_BUG_ON(sizeof(cmd) != 16);
+
+	if (!ucmd)
+		return -ENOSYS;
+#ifdef CONFIG_COMPAT
+	user_ptr = is_compat_task() ? compat_ptr((compat_uptr_t)ucmd)
+				    : (const void __user *)ucmd;
+#else
+	user_ptr = (const void __user *)ucmd;
+#endif
+	if (copy_from_user(&cmd, user_ptr, sizeof(cmd)))
+		return -ENOSYS;
+	if (!mm)
+		return -ENOSYS;
+
+	mmap_read_lock(mm);
+	if (!yz_endpoint_verify_vma_locked(mm, abi, cmd.endpoint_addr)) {
+		mmap_read_unlock(mm);
+		return -ENOSYS;
+	}
+	mmap_read_unlock(mm);
+
+	tgid = current->tgid;
+	start = READ_ONCE(current->group_leader->start_boottime);
+	if (current->pid != tgid || yz_runtime_is_zygote(tgid, start))
+		return -EPERM;
+	if (cmd.reserved != 0)
+		return -EINVAL;
+
+	if (cmd.action == YZ_IOAC_GUARD_SAVE) {
+		struct task_io_accounting task_ioac = current->ioac;
+		struct task_io_accounting sig_ioac = {};
+		bool has_sig_ioac = false;
+		int target = -1;
+		int oldest = 0;
+
+		if (sig && get_nr_threads(current) == 1) {
+			unsigned int seq;
+
+			do {
+				seq = read_seqbegin(&sig->stats_lock);
+				sig_ioac = sig->ioac;
+			} while (read_seqretry(&sig->stats_lock, seq));
+			if (get_nr_threads(current) == 1)
+				has_sig_ioac = true;
+		}
+
+		spin_lock_irqsave(&yz_ioac_lock, flags);
+		for (i = 0; i < YZ_IOAC_SLOT_MAX; i++) {
+			if (yz_ioac_slots[i].tgid == tgid &&
+			    yz_ioac_slots[i].start_boottime == start) {
+				target = i;
+				break;
+			}
+			if (target < 0 && yz_ioac_slots[i].tgid == 0)
+				target = i;
+			if (yz_ioac_slots[i].seq < yz_ioac_slots[oldest].seq)
+				oldest = i;
+		}
+		if (target < 0)
+			target = oldest;
+		yz_ioac_slots[target].tgid = tgid;
+		yz_ioac_slots[target].start_boottime = start;
+		yz_ioac_slots[target].seq = ++yz_ioac_seq;
+		yz_ioac_slots[target].task_ioac = task_ioac;
+		yz_ioac_slots[target].sig_ioac = sig_ioac;
+		yz_ioac_slots[target].has_sig_ioac = has_sig_ioac;
+		spin_unlock_irqrestore(&yz_ioac_lock, flags);
+		return 0;
+	}
+
+	if (cmd.action == YZ_IOAC_GUARD_RESTORE) {
+		struct task_io_accounting saved_task_ioac;
+		struct task_io_accounting saved_sig_ioac;
+		bool has_sig_ioac = false;
+		bool found = false;
+
+		spin_lock_irqsave(&yz_ioac_lock, flags);
+		for (i = 0; i < YZ_IOAC_SLOT_MAX; i++) {
+			if (yz_ioac_slots[i].tgid == tgid &&
+			    yz_ioac_slots[i].start_boottime == start) {
+				saved_task_ioac = yz_ioac_slots[i].task_ioac;
+				saved_sig_ioac = yz_ioac_slots[i].sig_ioac;
+				has_sig_ioac = yz_ioac_slots[i].has_sig_ioac;
+				memset(&yz_ioac_slots[i], 0,
+				       sizeof(yz_ioac_slots[i]));
+				found = true;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&yz_ioac_lock, flags);
+		if (!found)
+			return -ENOENT;
+
+		current->ioac = saved_task_ioac;
+		if (sig && has_sig_ioac && get_nr_threads(current) == 1) {
+			write_seqlock_irqsave(&sig->stats_lock, flags);
+			if (get_nr_threads(current) == 1)
+				sig->ioac = saved_sig_ioac;
+			write_sequnlock_irqrestore(&sig->stats_lock, flags);
+		}
+		return 0;
+	}
+
+	if (cmd.action == YZ_IOAC_GUARD_DISCARD) {
+		yz_ioac_release_task(current);
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
 static int __nocfi yz_task_prctl_hook_impl(int option, unsigned long arg2,
 					   unsigned long arg3,
 					   unsigned long arg4,
@@ -1168,6 +1348,14 @@ static int __nocfi yz_task_prctl_hook_impl(int option, unsigned long arg2,
 		int ret = subop == YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA
 			      ? yz_remap_clean_text_vma_current(abi, arg5)
 			      : yz_verify_text_page_current(abi, arg5);
+
+		if (ret == -ENOSYS)
+			return orig ? orig(option, arg2, arg3, arg4, arg5)
+				    : -ENOSYS;
+		return ret;
+	}
+	if (subop == YZ_PRCTL_SUBOP_IOAC_GUARD) {
+		int ret = yz_ioac_guard_current(abi, arg5);
 
 		if (ret == -ENOSYS)
 			return orig ? orig(option, arg2, arg3, arg4, arg5)
@@ -1242,6 +1430,7 @@ void yz_mount_ns_disable(void)
 	}
 	if (!yz_mount_ns_prctl_hooked)
 		yz_mount_prctl_clear();
+	yz_ioac_clear_all();
 }
 
 struct yz_install_ns_tw {
@@ -1433,4 +1622,5 @@ void yz_mount_ns_clear_all(void)
 			fput(files[i]);
 	}
 	yz_endpoint_set_clean_mnt_ns_gen(0, 0);
+	yz_ioac_clear_all();
 }

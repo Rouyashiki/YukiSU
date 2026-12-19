@@ -33,7 +33,10 @@ bool trim_idle_storage() noexcept;
 
 #if YUKICONNECTOR_HAS_PLT
 bool shutdown_stealth() noexcept;
-pid_t fork_process(pid_t (*original)()) noexcept;
+pid_t fork_process(
+    pid_t (*original)(),
+    void (*after_child_before_maps)(void *user) noexcept = nullptr,
+    void *user = nullptr) noexcept;
 #endif
 
 #if YUKICONNECTOR_HAS_IHOOK

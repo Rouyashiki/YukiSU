@@ -609,3 +609,9 @@ int main() {
         str(root / 'userspace/zygisk/tests/module_exception_scope_test.cpp'),
         '-o', str(scope_bin))
     run(str(scope_bin))
+
+    ioac_bin = build / 'ioac_guard_test'
+    run(compiler, *flags,
+        str(root / 'userspace/zygisk/tests/ioac_guard_test.cpp'),
+        '-o', str(ioac_bin))
+    run(str(ioac_bin))

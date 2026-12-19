@@ -224,7 +224,18 @@ struct yz_child_snapshot_publish_cmd {
 #define YZ_PRCTL_SUBOP_QUERY_UID_FLAGS 2U
 #define YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE 3U
 #define YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA 4U
+#define YZ_PRCTL_SUBOP_IOAC_GUARD 5U
 #define YZ_PRCTL_UID_FLAGS_TAG 0x100U
+
+#define YZ_IOAC_GUARD_SAVE 1U
+#define YZ_IOAC_GUARD_RESTORE 2U
+#define YZ_IOAC_GUARD_DISCARD 3U
+
+struct yz_prctl_ioac_cmd {
+  __aligned_u64 endpoint_addr;
+  __u32 action;
+  __u32 reserved;
+};
 
 #define YZ_REMAP_MADV_HUGEPAGE (1U << 0)
 #define YZ_REMAP_MADV_NOHUGEPAGE (1U << 1)

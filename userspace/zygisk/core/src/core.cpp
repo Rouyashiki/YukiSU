@@ -5,6 +5,7 @@
 #include "batch_storage.hpp"
 #include "connector_runtime.hpp"
 #include "hook.hpp"
+#include "ioac_guard.hpp"
 #include "linker_runtime.hpp"
 #include "load_config.hpp"
 #include "log.hpp"
@@ -601,7 +602,9 @@ using ZdRequest = zygiskd::Request;
 bool read_all(int fd, void *buf, size_t n) {
   auto *p = static_cast<uint8_t *>(buf);
   while (n > 0) {
-    ssize_t r = read(fd, p, n);
+    ssize_t r = recv(fd, p, n, 0);
+    if (r < 0 && errno == ENOTSOCK)
+      r = read(fd, p, n);
     if (r < 0 && errno == EINTR)
       continue;
     if (r <= 0)
@@ -735,9 +738,10 @@ int zd_request_fd(ZdRequest req, uint32_t arg) {
   int sock = connect_zygiskd();
   if (sock < 0)
     return -1;
-  auto r = static_cast<uint8_t>(req);
-  if (write(sock, &r, 1) != 1 ||
-      write(sock, &arg, sizeof(arg)) != static_cast<ssize_t>(sizeof(arg))) {
+  uint8_t packet[1 + sizeof(arg)];
+  packet[0] = static_cast<uint8_t>(req);
+  memcpy(packet + 1, &arg, sizeof(arg));
+  if (!write_all(sock, packet, sizeof(packet))) {
     close(sock);
     return -1;
   }
@@ -1906,10 +1910,12 @@ extern "C" bool yz_patch_text(uintptr_t addr, const void *bytes,
   uint64_t a64 = addr;
   uint32_t l32 = len;
   uint8_t ack = 0;
-  bool ok = write(s, &req, 1) == 1 &&
-            write(s, &a64, sizeof(a64)) == static_cast<ssize_t>(sizeof(a64)) &&
-            write(s, &l32, sizeof(l32)) == static_cast<ssize_t>(sizeof(l32)) &&
-            write(s, bytes, len) == static_cast<ssize_t>(len);
+  uint8_t frame[1 + sizeof(a64) + sizeof(l32) + 64];
+  frame[0] = req;
+  memcpy(frame + 1, &a64, sizeof(a64));
+  memcpy(frame + 1 + sizeof(a64), &l32, sizeof(l32));
+  memcpy(frame + 1 + sizeof(a64) + sizeof(l32), bytes, len);
+  bool ok = write_all(s, frame, 1 + sizeof(a64) + sizeof(l32) + len);
   if (ok)
     ok = read_all(s, &ack, 1) && ack != 0;
   close(s);
@@ -2223,7 +2229,18 @@ bool zygisk_enter_clean_mount_ns() {
 
 namespace {
 bool g_core_retiring = false;
+yukizygisk::ioac::Controller g_ioac_controller;
+} // namespace
+
+void zygisk_ioac_after_fork_child() noexcept {
+  g_ioac_controller.after_fork_child();
 }
+
+bool zygisk_ioac_save() noexcept { return g_ioac_controller.save(); }
+
+void zygisk_ioac_restore() noexcept { g_ioac_controller.restore(); }
+
+void zygisk_ioac_restore_all() noexcept { g_ioac_controller.restore_all(); }
 
 void zygisk_discard_preloaded_modules() {
   const bool any_retained = std::any_of(
@@ -2319,6 +2336,8 @@ void zygisk_self_destruct(JNIEnv *env, bool /*isolated*/) {
     g_loading = nullptr;
     g_plt_callback_tid.store(0, std::memory_order_release);
     LOGI("core retirement prepared; leaving private runtime");
+    // Restore task_io_accounting while the endpoint VMA is still mapped.
+    zygisk_ioac_restore_all();
     yukizygisk::endpoint::release();
   }
   // No owning C++ locals or runtime-using calls may follow this boundary.

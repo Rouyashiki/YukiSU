@@ -447,6 +447,30 @@ bool ksu_yukizygisk_is_native_runtime(pid_t pid, u64 start_boottime)
 	return found;
 }
 
+bool yz_runtime_is_zygote(pid_t pid, u64 start_boottime)
+{
+	struct yz_runtime_slot *slot;
+	unsigned long irqflags;
+	bool found = false;
+
+	spin_lock_irqsave(&yz_runtime_lock, irqflags);
+	hash_for_each_possible(yz_runtime_pids, slot, pid_node, pid)
+	{
+		const struct yz_runtime_record *record = &slot->record;
+
+		if (record->pid == (u32)pid &&
+		    slot->start_boottime == start_boottime &&
+		    record->kind == YZ_RUNTIME_KIND_ZYGOTE &&
+		    !record->module_id[0] &&
+		    record->state != YZ_RUNTIME_STATE_EXITED) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&yz_runtime_lock, irqflags);
+	return found;
+}
+
 int ksu_yukizygisk_report_runtime(const struct yz_runtime_report_cmd *report)
 {
 	unsigned long irqflags;

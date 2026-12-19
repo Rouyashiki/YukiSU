@@ -263,8 +263,13 @@ bool trim_idle_storage() noexcept {
 }
 
 #if YUKICONNECTOR_HAS_PLT
-#if YUKICONNECTOR_HAS_LINKER || defined(YUKIZYGISK_HAS_CORE_BINDINGS)
 namespace {
+struct ForkHookContext {
+  void (*after_child_before_maps)(void *user) noexcept = nullptr;
+  void *user = nullptr;
+};
+
+#if YUKICONNECTOR_HAS_LINKER || defined(YUKIZYGISK_HAS_CORE_BINDINGS)
 int fork_hook_prepare(void *) noexcept {
   return yukilinker_c_core_prepare_fork() ? 1 : 0;
 }
@@ -274,11 +279,17 @@ void fork_hook_after_parent(void *) noexcept {
 void fork_hook_after_child(void *) noexcept {
   yukilinker_c_core_after_fork_child();
 }
-void fork_hook_post_child_callbacks(void *) noexcept {
+#endif
+
+void fork_hook_post_child_callbacks(void *raw) noexcept {
+#if YUKICONNECTOR_HAS_LINKER || defined(YUKIZYGISK_HAS_CORE_BINDINGS)
   yukizygisk::linker::after_fork_child_local();
+#endif
+  auto *const ctx = static_cast<ForkHookContext *>(raw);
+  if (ctx != nullptr && ctx->after_child_before_maps != nullptr)
+    ctx->after_child_before_maps(ctx->user);
 }
 } // namespace
-#endif
 
 bool shutdown_stealth() noexcept {
   ScopedInitLock guard;
@@ -295,16 +306,24 @@ bool shutdown_stealth() noexcept {
   return true;
 }
 
-pid_t fork_process(pid_t (*original)()) noexcept {
+pid_t fork_process(pid_t (*original)(),
+                   void (*after_child_before_maps)(void *user) noexcept,
+                   void *user) noexcept {
   auto *const rt = ensure_runtime();
+  ForkHookContext ctx{after_child_before_maps, user};
 #if YUKICONNECTOR_HAS_LINKER || defined(YUKIZYGISK_HAS_CORE_BINDINGS)
   const yukiconnector_c_stealth_fork_hooks hooks{
-      sizeof(hooks),         nullptr,
+      sizeof(hooks),         &ctx,
       fork_hook_prepare,     fork_hook_after_parent,
       fork_hook_after_child, fork_hook_post_child_callbacks};
   return yukiconnector::stealth::fork_process(rt, original, &hooks);
 #else
-  return yukiconnector::stealth::fork_process(rt, original, nullptr);
+  if (after_child_before_maps == nullptr)
+    return yukiconnector::stealth::fork_process(rt, original, nullptr);
+  const yukiconnector_c_stealth_fork_hooks hooks{
+      sizeof(hooks), &ctx,    nullptr,
+      nullptr,       nullptr, fork_hook_post_child_callbacks};
+  return yukiconnector::stealth::fork_process(rt, original, &hooks);
 #endif
 }
 #endif
