@@ -10,5 +10,6 @@ struct android_dlextinfo {
   void *library_namespace;
 };
 constexpr uint64_t ANDROID_DLEXT_USE_LIBRARY_FD = 0x10;
+constexpr uint64_t ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET = 0x20;
 extern "C" void *android_dlopen_ext(const char *, int,
                                     const android_dlextinfo *);

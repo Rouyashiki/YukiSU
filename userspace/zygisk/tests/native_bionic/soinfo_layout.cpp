@@ -132,10 +132,10 @@ struct Fixture {
                                 address(vdso_si.data()), mi, li, path, offsets);
   }
   void rejected(LayoutProbeResult expected) {
-    SoinfoOffsets offsets{31, 32, 33, 34};
+    SoinfoOffsets offsets{31, 32, 33, 34, 35};
     CHECK(check(offsets) == expected);
     CHECK(offsets.base == 31 && offsets.size == 32 && offsets.next == 33 &&
-          offsets.ctor == 34);
+          offsets.ctor == 34 && offsets.link_map == 35);
   }
 };
 
@@ -145,7 +145,7 @@ void layout_cases() {
     SoinfoOffsets o;
     CHECK(f.check(o) == LayoutProbeResult::Valid);
     CHECK(o.base == kBase && o.size == kBase + kWord && o.next == kNext &&
-          o.ctor == kLinkMap + sizeof(link_map));
+          o.ctor == kLinkMap + sizeof(link_map) && o.link_map == kLinkMap);
     f.set(f.main_si, 64, size_t{512});
     CHECK(f.check(o) == LayoutProbeResult::Valid);
     f.mi.size = 0x10000;
@@ -202,7 +202,54 @@ void layout_cases() {
   }
   {
     Fixture f;
+    // When link_map precedes size (primary_begin >= primary_end), the full
+    // fallback scan for next must still execute rather than inheriting a stale
+    // match count from link_map discovery.
+    constexpr size_t kHeader = sizeof(void *) == 8 ? 0 : 128;
+    constexpr size_t kLowLinkMap = 160;
+    constexpr size_t kHighBase = 256;
+    constexpr size_t kHighNext = 512;
+    f.main_si.fill(0);
+    f.linker_si.fill(0);
+    f.vdso_si.fill(0);
+    f.set(f.main_si, kHeader, f.mi.phdr);
+    f.set(f.main_si, kHeader + kWord, f.mi.phnum);
+    f.set(f.linker_si, kHeader, f.li.phdr);
+    f.set(f.linker_si, kHeader + kWord, f.li.phnum);
+    f.set(f.main_si, kHighBase, f.mi.base);
+    f.set(f.main_si, kHighBase + kWord, f.mi.size);
+    f.set(f.linker_si, kHighBase, f.li.base);
+    f.set(f.linker_si, kHighBase + kWord, f.li.size);
+    f.set(f.linker_si, kHighNext, Fixture::address(f.vdso_si.data()));
+    link_map mm{}, lm{}, vm{};
+    mm.l_addr = f.mi.bias;
+    mm.l_ld = reinterpret_cast<ElfW(Dyn) *>(f.mi.dynamic);
+    lm.l_addr = f.li.bias;
+    lm.l_ld = reinterpret_cast<ElfW(Dyn) *>(f.li.dynamic);
+    lm.l_name = f.path;
+    lm.l_next = reinterpret_cast<link_map *>(f.vdso_si.data() + kLowLinkMap);
+    vm.l_prev = reinterpret_cast<link_map *>(f.linker_si.data() + kLowLinkMap);
+    f.set(f.main_si, kLowLinkMap, mm);
+    f.set(f.linker_si, kLowLinkMap, lm);
+    f.set(f.vdso_si, kLowLinkMap, vm);
+    f.set(f.main_si, kLowLinkMap + sizeof(link_map),
+          static_cast<unsigned char>(1));
+    f.set(f.linker_si, kLowLinkMap + sizeof(link_map),
+          static_cast<unsigned char>(1));
+    SoinfoOffsets o;
+    CHECK(f.check(o) == LayoutProbeResult::Valid);
+    CHECK(o.base == kHighBase && o.size == kHighBase + kWord &&
+          o.link_map == kLowLinkMap && o.next == kHighNext);
+  }
+  {
+    Fixture f;
+    // Out-of-window duplicate pointers past link_map are ignored when the
+    // [size + word, link_map) window yields a unique match.
     f.set(f.linker_si, 512, Fixture::address(f.vdso_si.data()));
+    SoinfoOffsets o;
+    CHECK(f.check(o) == LayoutProbeResult::Valid);
+    CHECK(o.next == kNext && o.link_map == kLinkMap);
+    f.set(f.linker_si, kNext + kWord, Fixture::address(f.vdso_si.data()));
     f.rejected(LayoutProbeResult::ListMismatch);
   }
   {
@@ -212,7 +259,53 @@ void layout_cases() {
     f.set(f.main_si, kNext, Fixture::address(f.vdso_si.data()));
     SoinfoOffsets o;
     CHECK(f.check(o) == LayoutProbeResult::Valid);
-    CHECK(o.next == kNext);
+    CHECK(o.next == kNext && o.link_map == kLinkMap);
+  }
+  {
+    Fixture f;
+    // Android 18 startup solist order: somain -> solinker -> vdso (or null).
+    f.set(f.main_si, kNext, Fixture::address(f.linker_si.data()));
+    f.set(f.linker_si, kNext, Fixture::address(f.vdso_si.data()));
+    SoinfoOffsets o;
+    CHECK(f.check(o) == LayoutProbeResult::Valid);
+    CHECK(o.next == kNext && o.link_map == kLinkMap);
+    CHECK(probe_soinfo_offsets({f.maps}, Fixture::address(f.main_si.data()),
+                               Fixture::address(f.linker_si.data()), 0, f.mi,
+                               f.li, f.path, o) == LayoutProbeResult::Valid);
+    CHECK(o.next == kNext && o.link_map == kLinkMap);
+    f.set(f.linker_si, kNext, uintptr_t{0});
+    CHECK(probe_soinfo_offsets({f.maps}, Fixture::address(f.main_si.data()),
+                               Fixture::address(f.linker_si.data()), 0, f.mi,
+                               f.li, f.path, o) == LayoutProbeResult::Valid);
+    CHECK(o.next == kNext && o.link_map == kLinkMap);
+  }
+  {
+    // Android 18 LinkerTypeAllocator<soinfo> places solinker, somain, and vdso
+    // in adjacent <1024-byte slab slots (0x210 on 32-bit, 0x2b8 on 64-bit),
+    // with local_group_root_ self-pointers inside each slot.
+    Fixture f;
+    constexpr size_t kStride = sizeof(void *) == 8 ? 0x2b8 : 0x210;
+    constexpr size_t kGroupRoot = sizeof(void *) == 8 ? 0x170 : 0x164;
+    alignas(void *) std::array<unsigned char, kStride * 3> slab{};
+    f.region(slab.data(), slab.size());
+    const uintptr_t lkr = Fixture::address(slab.data());
+    const uintptr_t mn = lkr + kStride;
+    const uintptr_t vd = mn + kStride;
+    memcpy(slab.data(), f.linker_si.data(), kStride);
+    memcpy(slab.data() + kStride, f.main_si.data(), kStride);
+    memcpy(slab.data() + 2 * kStride, f.vdso_si.data(), kStride);
+    memcpy(slab.data() + kNext, &vd, sizeof(vd));
+    memcpy(slab.data() + kGroupRoot, &lkr, sizeof(lkr));
+    memcpy(slab.data() + kStride + kNext, &lkr, sizeof(lkr));
+    memcpy(slab.data() + kStride + kGroupRoot, &mn, sizeof(mn));
+    memcpy(slab.data() + 2 * kStride + kGroupRoot, &vd, sizeof(vd));
+    SoinfoOffsets o;
+    CHECK(probe_soinfo_offsets({f.maps}, mn, lkr, vd, f.mi, f.li, f.path, o) ==
+          LayoutProbeResult::Valid);
+    CHECK(o.base == kBase && o.next == kNext && o.link_map == kLinkMap);
+    CHECK(probe_soinfo_offsets({f.maps}, mn, lkr, 0, f.mi, f.li, f.path, o) ==
+          LayoutProbeResult::Valid);
+    CHECK(o.base == kBase && o.next == kNext && o.link_map == kLinkMap);
   }
   {
     Fixture f;

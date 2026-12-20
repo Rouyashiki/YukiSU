@@ -23,15 +23,19 @@ def build_one(root, build, compiler, flags, runner=None):
                *flags, '-I' + str(build), '-I' + str(yukilinker / 'include'),
                '-I' + str(yukilinker / 'src'), '-I' + str(bionic)]
     maps = bionic / 'proc_maps.cpp'
-    run([*command, fixture / 'soinfo_layout.cpp', maps, '-o', build / 'soinfo_layout'])
+    android = any('--target=' in flag for flag in flags)
+    exe_link = ['-Wl,-z,max-page-size=16384'] if android else []
+    run([*command, *exe_link, fixture / 'soinfo_layout.cpp', maps,
+         '-o', build / 'soinfo_layout'])
     if runner is not None:
         run([*runner, build / 'soinfo_layout'], cwd=build)
-    if any('--target=' in flag for flag in flags):
-        run([*command, fixture / 'soinfo_layout_bionic.cpp', maps,
+    if android:
+        run([*command, *exe_link, fixture / 'soinfo_layout_bionic.cpp', maps,
              bionic / 'linker_syms.cpp', bionic / 'solist.cpp',
              bionic / 'cfi_shadow.cpp', '-ldl',
              '-o', build / 'soinfo_layout_bionic'])
-        run([*command, '-shared', '-fPIC', fixture / 'caller_anchor_payload.cpp',
+        run([*command, '-shared', '-fPIC', '-Wl,-z,max-page-size=16384',
+             fixture / 'caller_anchor_payload.cpp',
              '-o', build / 'payload.so'])
 
 
