@@ -80,8 +80,8 @@ bool super_opts_has_adb_path(std::string_view super_opts) {
         super_opts[i - 1] != ':')
       continue;
     const size_t end = super_opts.find_first_of(",:", i);
-    const std::string_view path =
-        end == std::string_view::npos ? super_opts.substr(i)
+    const std::string_view path = end == std::string_view::npos
+                                      ? super_opts.substr(i)
                                       : super_opts.substr(i, end - i);
     if (matches_path_prefix(path, "/adb") ||
         matches_path_prefix(path, "/data/adb"))

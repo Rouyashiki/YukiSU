@@ -32,8 +32,8 @@ void nested_load_4k_callback() {
   const auto loaded = yukilinker::bionic::load(
       "/nonexistent/caller-anchor-nested-4k.so", RTLD_NOW | RTLD_LOCAL, ext);
   CHECK(loaded.handle != nullptr);
-  const auto answer = reinterpret_cast<int (*)()>(
-      dlsym(loaded.handle, "caller_anchor_answer"));
+  const auto answer =
+      reinterpret_cast<int (*)()>(dlsym(loaded.handle, "caller_anchor_answer"));
   CHECK(answer != nullptr && answer() == 42);
   CHECK(dlclose(loaded.handle) == 0);
   close(nested_fd);
@@ -139,7 +139,8 @@ int main(int argc, char **argv) {
     if (page > 4096)
       expect_raw_rejected(fd_4k);
 
-    // Embedded 4 KB payload behind a ZIP-like prefix using FD + non-zero offset.
+    // Embedded 4 KB payload behind a ZIP-like prefix using FD + non-zero
+    // offset.
     {
       char tmp_path[] = "/data/local/tmp/yz_offset_XXXXXX";
       const int off_fd = mkstemp(tmp_path);
@@ -161,9 +162,9 @@ int main(int argc, char **argv) {
           ANDROID_DLEXT_USE_LIBRARY_FD | ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET;
       ext_off.library_fd = off_fd;
       ext_off.library_fd_offset = prefix_len;
-      const auto loaded_off = yukilinker::bionic::load(
-          "/nonexistent/caller-anchor-offset-4k.so", RTLD_NOW | RTLD_LOCAL,
-          ext_off);
+      const auto loaded_off =
+          yukilinker::bionic::load("/nonexistent/caller-anchor-offset-4k.so",
+                                   RTLD_NOW | RTLD_LOCAL, ext_off);
       CHECK(loaded_off.handle != nullptr);
       const auto answer_off = reinterpret_cast<int (*)()>(
           dlsym(loaded_off.handle, "caller_anchor_answer"));
@@ -189,9 +190,9 @@ int main(int argc, char **argv) {
       android_dlextinfo ext_reent{};
       ext_reent.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
       ext_reent.library_fd = fd_reent;
-      const auto loaded_reent = yukilinker::bionic::load(
-          "/nonexistent/caller-anchor-reentrant-4k.so", RTLD_NOW | RTLD_LOCAL,
-          ext_reent);
+      const auto loaded_reent =
+          yukilinker::bionic::load("/nonexistent/caller-anchor-reentrant-4k.so",
+                                   RTLD_NOW | RTLD_LOCAL, ext_reent);
       CHECK(unsetenv("YZ_REENTRANT_LOAD_CB") == 0);
       CHECK(loaded_reent.handle != nullptr && g_nested_load_runs == 1);
       const auto answer_reent = reinterpret_cast<int (*)()>(

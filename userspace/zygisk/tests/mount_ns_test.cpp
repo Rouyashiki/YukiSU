@@ -268,19 +268,22 @@ int main() {
   // octal escape validation (\040 valid, \000 and \400 left literal).
   const std::string boundaries =
       "110 18 254:1 /adb /mnt/exact_adb ro - ext4 /dev/block/dm-1 ro\n"
-      "111 18 254:1 /data/adb /mnt/exact_data_adb ro - ext4 /dev/block/dm-1 ro\n"
-      "112 18 254:1 /adb_other /mnt/keep_adb_other ro - ext4 /dev/block/dm-1 ro\n"
-      "113 18 254:1 /data/adb2 /mnt/keep_data_adb2 ro - ext4 /dev/block/dm-1 ro\n"
+      "111 18 254:1 /data/adb /mnt/exact_data_adb ro - ext4 /dev/block/dm-1 "
+      "ro\n"
+      "112 18 254:1 /adb_other /mnt/keep_adb_other ro - ext4 /dev/block/dm-1 "
+      "ro\n"
+      "113 18 254:1 /data/adb2 /mnt/keep_data_adb2 ro - ext4 /dev/block/dm-1 "
+      "ro\n"
       "114 18 254:1 / /mnt/src_adb ro - ext4 /data/adb/img rw\n"
-      "115 18 254:1 / /mnt/keep_super ro - overlay overlay ro,lowerdir=/data/adb2/x:/adb_other/y,foo=/tmp/adb\n"
-      "116 18 254:1 / /mnt/super_upper ro - overlay overlay ro,upperdir=/data/adb/x\n"
-      "117 18 254:1 /adb/m /mnt/esc\\040a\\000b\\400c ro - ext4 /dev/block/dm-1 ro\n";
+      "115 18 254:1 / /mnt/keep_super ro - overlay overlay "
+      "ro,lowerdir=/data/adb2/x:/adb_other/y,foo=/tmp/adb\n"
+      "116 18 254:1 / /mnt/super_upper ro - overlay overlay "
+      "ro,upperdir=/data/adb/x\n"
+      "117 18 254:1 /adb/m /mnt/esc\\040a\\000b\\400c ro - ext4 "
+      "/dev/block/dm-1 ro\n";
   const std::vector<std::string> boundaries_expected = {
-      "/mnt/esc a\\000b\\400c",
-      "/mnt/super_upper",
-      "/mnt/src_adb",
-      "/mnt/exact_data_adb",
-      "/mnt/exact_adb",
+      "/mnt/esc a\\000b\\400c", "/mnt/super_upper", "/mnt/src_adb",
+      "/mnt/exact_data_adb",    "/mnt/exact_adb",
   };
   assert(collect_module_mount_targets(boundaries, {}) == boundaries_expected);
 

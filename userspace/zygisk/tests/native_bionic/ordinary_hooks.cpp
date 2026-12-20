@@ -363,9 +363,8 @@ void exercise_high_fd_and_fdsan_sweep() {
   const int exempted_fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
   const int tagged_fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
   assert(ignored_fd >= 0 && exempted_fd >= 0 && tagged_fd >= 0);
-  const uint64_t tag =
-      android_fdsan_create_owner_tag(ANDROID_FDSAN_OWNER_TYPE_GENERIC_00,
-                                     0x595aULL);
+  const uint64_t tag = android_fdsan_create_owner_tag(
+      ANDROID_FDSAN_OWNER_TYPE_GENERIC_00, 0x595aULL);
   android_fdsan_exchange_owner_tag(tagged_fd, 0, tag);
 
   ZygiskContext fdsan_ctx;

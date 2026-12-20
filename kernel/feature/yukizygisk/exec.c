@@ -245,9 +245,8 @@ static bool yz_is_zygote_next(yz_bprm_arg_t *bprm)
 
 		rcu_read_lock();
 		dname = READ_ONCE(dentry->d_name.name);
-		matched = dname &&
-			  !strncmp(dname, "zygote_next",
-				   sizeof("zygote_next") - 1);
+		matched = dname && !strncmp(dname, "zygote_next",
+					    sizeof("zygote_next") - 1);
 		rcu_read_unlock();
 		if (matched)
 			return true;
