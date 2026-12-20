@@ -3,17 +3,20 @@
 #include <linux/file.h>
 #include <linux/pid.h>
 #include <linux/compat.h>
+#include <linux/cred.h>
 #include <linux/elf.h>
 #include <linux/err.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/ptrace.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/task_stack.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/task_work.h>
 #include <linux/uaccess.h>
+#include <linux/uidgid.h>
 
 #include "infra/task_work.h"
 #include "internal.h"
@@ -73,6 +76,7 @@ enum yz_inject_kind {
 
 struct yz_inject_tw {
 	struct callback_head cb;
+	struct mm_struct *mm;
 	enum yz_inject_kind kind;
 	u8 native_target_type;
 	bool early_native;
@@ -411,7 +415,7 @@ static void yz_inject_tw_func(struct callback_head *cb)
 	u8 runtime_kind =
 	    native ? YZ_RUNTIME_KIND_NATIVE : YZ_RUNTIME_KIND_ZYGOTE;
 
-	if (current->flags & PF_EXITING)
+	if ((current->flags & PF_EXITING) || !mm || mm != tw->mm)
 		goto out;
 	if (native && yz_native_modules_disabled())
 		goto out;
@@ -448,7 +452,9 @@ static void yz_inject_tw_func(struct callback_head *cb)
 			goto out;
 		}
 	} else {
-		if (!mm ||
+		if (!mm || !uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
+		    !uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
+		    !is_zygote(current_cred()) ||
 		    !yz_parse_zygote_args(mm, socket_name, YZ_ZYGOTE_NAME_MAX))
 			goto out;
 		runtime_generation =
@@ -804,10 +810,13 @@ static void yz_inject_tw_func(struct callback_head *cb)
 		}
 		{
 			u32 marker = 0x52414e21u;
+			u32 stub_size = (u32)PAGE_SIZE;
 			u64 at_entry_slot = (u64)at_entry_uaddr;
 
 			if (copy_to_user((void __user *)(stub + 0x800), &marker,
 					 sizeof(marker)) ||
+			    copy_to_user((void __user *)(stub + 0x804),
+					 &stub_size, sizeof(stub_size)) ||
 			    copy_to_user(
 				(void __user *)(stub +
 						YZ_STUB_AT_ENTRY_SLOT_OFF),
@@ -850,6 +859,8 @@ out:
 	if (runtime_generation && !runtime_redirected && !runtime_safemode)
 		yz_runtime_set_state((u32)current->tgid, runtime_generation,
 				     YZ_RUNTIME_STATE_FAILED);
+	if (tw->mm)
+		mmdrop(tw->mm);
 	kfree(tw);
 	module_put(THIS_MODULE);
 }
@@ -868,6 +879,16 @@ void yz_schedule_injection(bool native, u8 target_type, bool early_native,
 	if (!tw)
 		return;
 
+	task_lock(current);
+	tw->mm = current->mm;
+	if (tw->mm)
+		mmgrab(tw->mm);
+	task_unlock(current);
+	if (!tw->mm) {
+		kfree(tw);
+		return;
+	}
+
 	tw->kind = native ? YZ_INJECT_NATIVE : YZ_INJECT_ZYGOTE;
 	if (native) {
 		tw->native_target_type = target_type;
@@ -875,8 +896,10 @@ void yz_schedule_injection(bool native, u8 target_type, bool early_native,
 		yz_copy_name(tw->label, sizeof(tw->label), label);
 	}
 	init_task_work(&tw->cb, yz_inject_tw_func);
-	if (ksu_task_work_add(current, &tw->cb))
+	if (ksu_task_work_add(current, &tw->cb)) {
+		mmdrop(tw->mm);
 		kfree(tw);
+	}
 }
 
 bool yz_tango_active(void)

@@ -103,8 +103,11 @@ static void yz_runtime_mark_exited_locked(struct yz_runtime_record *record)
 static void yz_runtime_exit_slot_locked(struct yz_runtime_slot *slot,
 					struct task_struct *task)
 {
+	u8 pre_state;
+
 	if (slot->exit_observed)
 		return;
+	pre_state = slot->record.state;
 	slot->exit_observed = true;
 	slot->exit_status = READ_ONCE(task->signal->flags) & SIGNAL_GROUP_EXIT
 				? READ_ONCE(task->signal->group_exit_code)
@@ -112,9 +115,19 @@ static void yz_runtime_exit_slot_locked(struct yz_runtime_slot *slot,
 	slot->exit_boottime = ktime_get_boottime_ns();
 	slot->exit_pending = !slot->record.module_id[0];
 	yz_runtime_mark_exited_locked(&slot->record);
-	if (slot->exit_pending)
+	if (slot->exit_pending) {
+		u64 uptime_ns = slot->exit_boottime > slot->start_boottime
+				    ? slot->exit_boottime - slot->start_boottime
+				    : 0;
+
+		if (slot->record.kind == YZ_RUNTIME_KIND_ZYGOTE)
+			yz_safemode_note_exit(slot->record.target,
+					      (pid_t)slot->record.pid,
+					      slot->start_boottime, pre_state,
+					      slot->exit_status, uptime_ns);
 		yz_exit_history_append(&slot->record, slot->start_boottime,
 				       slot->exit_boottime, slot->exit_status);
+	}
 	yz_runtime_advance_locked();
 }
 
@@ -642,6 +655,7 @@ bool yz_parse_zygote_args(struct mm_struct *mm, char *socket_name,
 
 	while (p < end && argc++ < 64) {
 		static const char socket_prefix[] = "--socket-name=";
+		static const char zygote_socket_prefix[] = "--zygote-socket=";
 
 		if (!yz_next_arg(&p, end, arg, sizeof(arg)))
 			return false;
@@ -651,6 +665,10 @@ bool yz_parse_zygote_args(struct mm_struct *mm, char *socket_name,
 				  sizeof(socket_prefix) - 1))
 			yz_copy_name(socket_name, socket_name_len,
 				     arg + sizeof(socket_prefix) - 1);
+		else if (!strncmp(arg, zygote_socket_prefix,
+				  sizeof(zygote_socket_prefix) - 1))
+			yz_copy_name(socket_name, socket_name_len,
+				     arg + sizeof(zygote_socket_prefix) - 1);
 	}
 
 	if (found && socket_name_len && socket_name[0] == '\0')

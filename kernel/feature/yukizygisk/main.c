@@ -41,6 +41,11 @@ bool yz_early_native_ready(void)
 	return smp_load_acquire(&yz_early_ready);
 }
 
+void yz_early_native_clear_ready(void)
+{
+	smp_store_release(&yz_early_ready, false);
+}
+
 int yz_feature_enable_early(void)
 {
 	int ret = 0;

@@ -70,6 +70,7 @@ int ksu_yukizygisk_set_native_mode(struct yz_native_mode_cmd *cmd)
 			yz_native_target_count = 0;
 			mutex_unlock(&yz_native_targets_lock);
 			yz_early_native_disable();
+			yz_early_native_clear_ready();
 		}
 		pr_info("yukizygisk: native modules latched disabled=%d\n",
 			yz_native_disabled);
@@ -129,6 +130,9 @@ int ksu_yukizygisk_set_native_targets(const struct yz_native_targets_cmd *cmd)
 	}
 	mutex_unlock(&yz_native_targets_lock);
 	mutex_unlock(&yz_native_mode_lock);
+
+	yz_early_native_disable();
+	yz_early_native_clear_ready();
 
 	pr_info("yukizygisk: native targets updated count=%u\n",
 		yz_native_target_count);

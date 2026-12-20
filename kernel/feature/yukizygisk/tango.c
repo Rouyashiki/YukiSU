@@ -1,3 +1,4 @@
+#include <linux/cred.h>
 #include <linux/elf.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
@@ -7,13 +8,16 @@
 #include <linux/pid_namespace.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/task_work.h>
 #include <linux/uaccess.h>
+#include <linux/uidgid.h>
 
 #include "infra/hook_lifetime.h"
 #include "hook/lsm_hook.h"
+#include "selinux/selinux.h"
 #include "tango.h"
 #include "internal.h"
 #include "klog.h"
@@ -378,7 +382,10 @@ static void yz_tango_inject(struct callback_head *cb)
 	yz_early_packet_state_init(&packet);
 
 	if (!yz_tango_active() || current->mm != work->mm ||
-	    current->flags & PF_EXITING)
+	    (current->flags & PF_EXITING) ||
+	    !uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
+	    !uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
+	    !is_zygote(current_cred()))
 		goto out;
 	mmap_read_lock(current->mm);
 	for (vma = find_vma(current->mm, 0); vma && vma->vm_start <= U32_MAX;
@@ -469,6 +476,8 @@ skipped:
 		current->tgid, stage, count, app, linker, work->relro_start,
 		work->relro_end);
 out:
+	if (work->mm)
+		mmdrop(work->mm);
 	kfree(work);
 	module_put(THIS_MODULE);
 }
@@ -490,6 +499,9 @@ static int yz_tango_mprotect_impl(struct vm_area_struct *vma,
 	    current->pid != current->tgid || !(vma->vm_flags & VM_WRITE) ||
 	    vma->vm_flags & VM_SHARED || prot != PROT_READ ||
 	    vma->vm_start > U32_MAX ||
+	    !uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
+	    !uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
+	    !is_zygote(current_cred()) ||
 	    !yz_tango_leaf(vma->vm_file, "app_process32") ||
 	    !yz_tango_is_process())
 		return ret;
@@ -502,11 +514,21 @@ static int yz_tango_mprotect_impl(struct vm_area_struct *vma,
 		kfree(work);
 		return ret;
 	}
+	task_lock(current);
 	work->mm = current->mm;
+	if (work->mm)
+		mmgrab(work->mm);
+	task_unlock(current);
+	if (!work->mm) {
+		kfree(work);
+		module_put(THIS_MODULE);
+		return ret;
+	}
 	work->relro_start = vma->vm_start;
 	work->relro_end = vma->vm_end;
 	init_task_work(&work->cb, yz_tango_inject);
 	if (task_work_add(current, &work->cb, TWA_RESUME)) {
+		mmdrop(work->mm);
 		kfree(work);
 		module_put(THIS_MODULE);
 	}

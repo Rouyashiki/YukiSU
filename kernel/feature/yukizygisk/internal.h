@@ -134,6 +134,8 @@ void yz_cleanup_module_policies(void);
 
 bool yz_safemode_is_active(void);
 bool yz_zygote_safemode_should_skip(const char *name);
+void yz_safemode_note_exit(const char *name, pid_t pid, u64 start_boottime,
+			   u8 pre_exit_state, u32 exit_status, u64 uptime_ns);
 void yz_safemode_fill_runtime_query(struct yz_runtime_query_cmd *query);
 void yz_runtime_read_process(struct mm_struct *mm, char *process,
 			     size_t process_len);
@@ -147,6 +149,7 @@ bool yz_parse_zygote_args(struct mm_struct *mm, char *socket_name,
 bool yz_early_native_active(void);
 bool yz_early_native_ready(void);
 void yz_early_native_disable(void);
+void yz_early_native_clear_ready(void);
 bool yz_match_early_native_target(const char *filename, char *label,
 				  size_t label_len, u8 *target_type);
 const char *yz_early_loader_path(bool compat);
