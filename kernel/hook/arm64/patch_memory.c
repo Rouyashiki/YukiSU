@@ -154,6 +154,10 @@ int ksu_patch_text(void *dst, void *src, size_t len, int flags)
 	    .flags = flags,
 	};
 
+	if (!dst || !src || !len || len > PAGE_SIZE ||
+	    ((unsigned long)dst & ~PAGE_MASK) > PAGE_SIZE - len)
+		return -EINVAL;
+
 	ret = stop_machine(ksu_patch_text_cb, &info, cpu_online_mask);
 	if (ret)
 		pr_err("failed to patch kernel address 0x%lx: %d\n",

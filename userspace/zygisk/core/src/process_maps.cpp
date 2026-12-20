@@ -84,39 +84,51 @@ bool parse(const char *line, size_t length, MapInfo &map,
 } // namespace
 
 MapList MapInfo::Scan(int *error) noexcept {
-  errno = 0;
-  std::unique_ptr<FILE, int (*)(FILE *)> stream(fopen("/proc/self/maps", "re"),
-                                                fclose);
-  if (!stream) {
-    if (error != nullptr)
-      *error = errno != 0 ? errno : EIO;
-    return {};
-  }
+  constexpr int kMaxAttempts = 4;
   MapList maps;
   char *line = nullptr;
   size_t capacity = 0;
   int failure = 0;
-  for (;;) {
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    maps.clear();
     errno = 0;
-    const ssize_t length = getline(&line, &capacity, stream.get());
-    const int read_error = errno;
-    const bool failed = ferror(stream.get()) != 0;
-    if (failed || length < 0) {
-      if (failed || !feof(stream.get()))
-        failure = read_error != 0 ? read_error : EIO;
+    std::unique_ptr<FILE, int (*)(FILE *)> stream(
+        fopen("/proc/self/maps", "re"), fclose);
+    if (!stream) {
+      failure = errno != 0 ? errno : EIO;
       break;
     }
-    MapInfo map;
-    std::string_view path;
-    if (!parse(line, static_cast<size_t>(length), map, path) ||
-        (!maps.empty() && map.start < maps.back().end)) {
-      failure = EINVAL;
-      break;
+    failure = 0;
+    bool retry = false;
+    for (;;) {
+      errno = 0;
+      const ssize_t length = getline(&line, &capacity, stream.get());
+      const int read_error = errno;
+      const bool failed = ferror(stream.get()) != 0;
+      if (failed || length < 0) {
+        if (failed || !feof(stream.get()))
+          failure = read_error != 0 ? read_error : EIO;
+        break;
+      }
+      MapInfo map;
+      std::string_view path;
+      if (!parse(line, static_cast<size_t>(length), map, path)) {
+        failure = EINVAL;
+        break;
+      }
+      if (!maps.empty() && map.start < maps.back().end) {
+        // Concurrent VMA changes can make seq_file restart out of order.
+        failure = EINVAL;
+        retry = true;
+        break;
+      }
+      if (!map.path.try_assign(path) || !maps.try_push_back(std::move(map))) {
+        failure = ENOMEM;
+        break;
+      }
     }
-    if (!map.path.try_assign(path) || !maps.try_push_back(std::move(map))) {
-      failure = ENOMEM;
+    if (!retry || attempt + 1 >= kMaxAttempts)
       break;
-    }
   }
   free(line);
   if (error != nullptr)

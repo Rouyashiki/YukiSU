@@ -12,6 +12,7 @@
 #include <linux/pagemap.h>
 #include <linux/sched/signal.h>
 #include <linux/shmem_fs.h>
+#include <linux/sizes.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/swap.h>
@@ -40,9 +41,9 @@ struct yz_endpoint_slot {
 	u32 total_modules;
 	u64 catalog_cookie;
 	u64 suspended_mask_low64;
-	u64 reported_success_mask_low64;
-	u32 reported_zygote_generation;
-	u32 clean_mnt_ns_generation;
+	u64 reported_success_masks_low64[YZ_ZYGOTE_VARIANT_MAX];
+	u32 reported_zygote_generations[YZ_ZYGOTE_VARIANT_MAX];
+	u32 clean_mnt_ns_generations[YZ_ZYGOTE_VARIANT_MAX];
 };
 
 static struct yz_endpoint_slot yz_endpoints[2];
@@ -106,11 +107,15 @@ static void yz_endpoint_publish_snapshot_locked(struct yz_endpoint_slot *slot)
 		snap->total_modules = slot->total_modules;
 		snap->catalog_cookie = slot->catalog_cookie;
 		snap->suspended_mask_low64 = slot->suspended_mask_low64;
-		snap->reported_success_mask_low64 =
-		    slot->reported_success_mask_low64;
-		snap->reported_zygote_generation =
-		    slot->reported_zygote_generation;
-		snap->clean_mnt_ns_generation = slot->clean_mnt_ns_generation;
+		memcpy(snap->reported_success_masks_low64,
+		       slot->reported_success_masks_low64,
+		       sizeof(snap->reported_success_masks_low64));
+		memcpy(snap->reported_zygote_generations,
+		       slot->reported_zygote_generations,
+		       sizeof(snap->reported_zygote_generations));
+		memcpy(snap->clean_mnt_ns_generations,
+		       slot->clean_mnt_ns_generations,
+		       sizeof(snap->clean_mnt_ns_generations));
 		snap->manager_appid = yz_cached_policy_manager_appid;
 		snap->entry_count = yz_cached_policy_count;
 		snap->prctl_option = yz_prctl_option;
@@ -125,9 +130,12 @@ static void yz_endpoint_publish_snapshot_locked(struct yz_endpoint_slot *slot)
 		snap->total_modules = 0;
 		snap->catalog_cookie = 0;
 		snap->suspended_mask_low64 = 0;
-		snap->reported_success_mask_low64 = 0;
-		snap->reported_zygote_generation = 0;
-		snap->clean_mnt_ns_generation = 0;
+		memset(snap->reported_success_masks_low64, 0,
+		       sizeof(snap->reported_success_masks_low64));
+		memset(snap->reported_zygote_generations, 0,
+		       sizeof(snap->reported_zygote_generations));
+		memset(snap->clean_mnt_ns_generations, 0,
+		       sizeof(snap->clean_mnt_ns_generations));
 		snap->manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
 		snap->entry_count = 0;
 		snap->prctl_option = 0;
@@ -169,8 +177,10 @@ static void yz_endpoint_clear(struct yz_endpoint_slot *slot)
 	slot->total_modules = 0;
 	slot->catalog_cookie = 0;
 	slot->suspended_mask_low64 = 0;
-	slot->reported_success_mask_low64 = 0;
-	slot->reported_zygote_generation = 0;
+	memset(slot->reported_success_masks_low64, 0,
+	       sizeof(slot->reported_success_masks_low64));
+	memset(slot->reported_zygote_generations, 0,
+	       sizeof(slot->reported_zygote_generations));
 	yz_endpoint_publish(slot, NULL);
 	put_pid(slot->owner);
 	slot->owner = NULL;
@@ -410,7 +420,7 @@ int yz_endpoint_publish_snapshot(void __user *arg)
 	if (copy_from_user(&cmd, arg, sizeof(cmd)))
 		return -EFAULT;
 	slot = yz_endpoint_slot(cmd.abi);
-	if (!slot ||
+	if (!slot || cmd.reserved != 0 ||
 	    (cmd.flags & ~(YZ_SNAP_PUB_F_VALID | YZ_SNAP_PUB_F_DEBUG_CHILD_LOG |
 			   YZ_SNAP_PUB_F_CLEAN_WEBVIEW_ZYGOTE)))
 		return -EINVAL;
@@ -429,10 +439,12 @@ int yz_endpoint_publish_snapshot(void __user *arg)
 		slot->total_modules = cmd.total_modules;
 		slot->catalog_cookie = cmd.catalog_cookie;
 		slot->suspended_mask_low64 = cmd.suspended_mask_low64;
-		slot->reported_success_mask_low64 =
-		    cmd.reported_success_mask_low64;
-		slot->reported_zygote_generation =
-		    cmd.reported_zygote_generation;
+		memcpy(slot->reported_success_masks_low64,
+		       cmd.reported_success_masks_low64,
+		       sizeof(slot->reported_success_masks_low64));
+		memcpy(slot->reported_zygote_generations,
+		       cmd.reported_zygote_generations,
+		       sizeof(slot->reported_zygote_generations));
 		yz_endpoint_publish_snapshot_locked(slot);
 	}
 	spin_unlock_irqrestore(&yz_endpoint_lock, flags);
@@ -478,25 +490,39 @@ void yz_endpoint_refresh_policy(void)
 	mutex_unlock(&yz_policy_scratch_lock);
 }
 
-void yz_endpoint_set_clean_mnt_ns_gen(u32 abi, u32 generation)
+void yz_endpoint_set_clean_mnt_ns_gens(u32 abi, const u32 *generations,
+				       u32 count)
 {
 	unsigned long flags;
 	unsigned int i;
 
 	if (!yz_endpoint_supported())
 		return;
+	if (count > YZ_ZYGOTE_VARIANT_MAX)
+		count = YZ_ZYGOTE_VARIANT_MAX;
 
 	spin_lock_irqsave(&yz_endpoint_lock, flags);
 	if (abi == 0) {
 		for (i = 0; i < ARRAY_SIZE(yz_endpoints); ++i) {
-			yz_endpoints[i].clean_mnt_ns_generation = generation;
+			memset(
+			    yz_endpoints[i].clean_mnt_ns_generations, 0,
+			    sizeof(yz_endpoints[i].clean_mnt_ns_generations));
+			if (generations && count)
+				memcpy(yz_endpoints[i].clean_mnt_ns_generations,
+				       generations,
+				       count * sizeof(generations[0]));
 			yz_endpoint_publish_snapshot_locked(&yz_endpoints[i]);
 		}
 	} else {
 		struct yz_endpoint_slot *slot = yz_endpoint_slot(abi);
 
 		if (slot) {
-			slot->clean_mnt_ns_generation = generation;
+			memset(slot->clean_mnt_ns_generations, 0,
+			       sizeof(slot->clean_mnt_ns_generations));
+			if (generations && count)
+				memcpy(slot->clean_mnt_ns_generations,
+				       generations,
+				       count * sizeof(generations[0]));
 			yz_endpoint_publish_snapshot_locked(slot);
 		}
 	}
@@ -529,18 +555,18 @@ bool yz_endpoint_verify_vma_locked(struct mm_struct *mm, u32 abi,
 	struct yz_endpoint_slot *slot = yz_endpoint_slot(abi);
 	struct vm_area_struct *vma;
 	struct inode *slot_inode;
+	loff_t slot_size = 0;
 	unsigned long flags;
 	unsigned long addr;
 
 	if (!mm || !slot || !smp_load_acquire(&yz_endpoint_ready))
 		return false;
 	if (!endpoint_addr || endpoint_addr >= TASK_SIZE ||
-	    (endpoint_addr & ~PAGE_MASK) != 0)
+	    (endpoint_addr & (SZ_4K - 1)) != 0)
 		return false;
 	addr = (unsigned long)endpoint_addr;
 	vma = find_vma(mm, addr);
-	if (!vma || vma->vm_start != addr ||
-	    vma->vm_end - vma->vm_start != PAGE_SIZE || vma->vm_pgoff != 0 ||
+	if (!vma || vma->vm_start != addr || vma->vm_pgoff != 0 ||
 	    !vma->vm_file)
 		return false;
 	if ((vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC | VM_SHARED |
@@ -551,8 +577,14 @@ bool yz_endpoint_verify_vma_locked(struct mm_struct *mm, u32 abi,
 	spin_lock_irqsave(&yz_endpoint_lock, flags);
 	slot_inode =
 	    (yz_endpoint_ready && slot->file) ? file_inode(slot->file) : NULL;
+	if (slot_inode)
+		slot_size = i_size_read(slot_inode);
 	spin_unlock_irqrestore(&yz_endpoint_lock, flags);
-	return slot_inode && file_inode(vma->vm_file) == slot_inode;
+	if (!slot_inode || slot_size < (loff_t)SZ_4K ||
+	    (vma->vm_end - vma->vm_start != (unsigned long)slot_size &&
+	     vma->vm_end - vma->vm_start != SZ_4K))
+		return false;
+	return file_inode(vma->vm_file) == slot_inode;
 }
 
 static void yz_endpoint_free(void)
@@ -579,8 +611,8 @@ int yz_endpoint_init(void)
 	int ret;
 
 	BUILD_BUG_ON(sizeof(struct yz_uid_policy_entry) != 8);
-	BUILD_BUG_ON(offsetof(struct yz_child_snapshot, entries) != 80);
-	BUILD_BUG_ON(sizeof(struct yz_child_snapshot) != 3920);
+	BUILD_BUG_ON(offsetof(struct yz_child_snapshot, entries) != 128);
+	BUILD_BUG_ON(sizeof(struct yz_child_snapshot) != 3968);
 	BUILD_BUG_ON(
 	    YZ_CHILD_SNAPSHOT_OFFSET + sizeof(struct yz_child_snapshot) > 4096);
 	BUILD_BUG_ON(sizeof(struct yz_child_snapshot) % sizeof(u32) != 0);

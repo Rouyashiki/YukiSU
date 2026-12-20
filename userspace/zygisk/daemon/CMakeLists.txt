@@ -47,7 +47,8 @@ target_compile_options(${ZYGISKD_TARGET} PRIVATE
 target_link_options(${ZYGISKD_TARGET} PRIVATE
     -fuse-ld=lld -flto=full
     -Wl,--gc-sections -Wl,--icf=all -Wl,--strip-all -Wl,--exclude-libs,ALL
-    -Wl,-O2 -Wl,--lto-O3 -Wl,--hash-style=gnu -Wl,--build-id=none)
+    -Wl,-O2 -Wl,--lto-O3 -Wl,--hash-style=gnu -Wl,--build-id=none
+    -Wl,-z,max-page-size=16384)
 target_link_libraries(${ZYGISKD_TARGET} PRIVATE dl)
 
 set(YUKISU_CLANG_TIDY_CONFIG

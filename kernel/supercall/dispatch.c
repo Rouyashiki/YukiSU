@@ -20,6 +20,7 @@
 #include <linux/ratelimit.h>
 #include <linux/magic.h>
 #include <linux/ptrace.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/seccomp.h>
@@ -1473,6 +1474,7 @@ out_cred:
 
 struct yz_unmap_tw {
 	struct callback_head cb;
+	struct mm_struct *mm;
 	unsigned long addr[YZ_MAX_UNMAP_SEGS];
 	unsigned long size[YZ_MAX_UNMAP_SEGS];
 	unsigned int n;
@@ -1487,6 +1489,15 @@ static void yz_unmap_tw_func(struct callback_head *cb)
 	unsigned long pc = regs ? instruction_pointer(regs) : 0;
 	unsigned int i;
 
+	if ((current->flags & PF_EXITING) || !current->mm ||
+	    current->mm != tw->mm) {
+		if (tw->mm)
+			mmdrop(tw->mm);
+		kfree(tw);
+		module_put(THIS_MODULE);
+		return;
+	}
+
 	for (i = 0; i < tw->n; i++) {
 		if (pc >= tw->addr[i] && pc < tw->addr[i] + tw->size[i]) {
 			if (++tw->retry < 16) {
@@ -1498,6 +1509,7 @@ static void yz_unmap_tw_func(struct callback_head *cb)
 			pr_warn("yukizygisk: core unmap skipped pid=%d "
 				"pc=0x%lx retries=%u\n",
 				current->pid, pc, tw->retry);
+			mmdrop(tw->mm);
 			kfree(tw);
 			module_put(THIS_MODULE);
 			return;
@@ -1510,6 +1522,7 @@ static void yz_unmap_tw_func(struct callback_head *cb)
 			current->pid, tw->addr[i], tw->size[i]);
 		vm_munmap(tw->addr[i], tw->size[i]);
 	}
+	mmdrop(tw->mm);
 	kfree(tw);
 	module_put(THIS_MODULE);
 }
@@ -1525,6 +1538,18 @@ static int do_yz_unmap_pid(void __user *arg)
 		return -EFAULT;
 	if (cmd.n_segs == 0 || cmd.n_segs > YZ_MAX_UNMAP_SEGS)
 		return -EINVAL;
+	for (i = 0; i < cmd.n_segs; i++) {
+		unsigned long a = (unsigned long)cmd.addr[i];
+		unsigned long s = (unsigned long)cmd.size[i];
+
+		if (a == 0 || s == 0 || a >= TASK_SIZE || s > TASK_SIZE ||
+		    a + s < a || a + s > TASK_SIZE) {
+			pr_warn("yukizygisk: invalid core segment pid=%u "
+				"address=0x%lx size=0x%lx\n",
+				cmd.pid, a, s);
+			return -EINVAL;
+		}
+	}
 
 	rcu_read_lock();
 	task = get_pid_task(find_vpid(cmd.pid), PIDTYPE_PID);
@@ -1544,6 +1569,16 @@ static int do_yz_unmap_pid(void __user *arg)
 		put_task_struct(task);
 		return -ENOMEM;
 	}
+	task_lock(task);
+	tw->mm = task->mm;
+	if (tw->mm)
+		mmgrab(tw->mm);
+	task_unlock(task);
+	if (!tw->mm) {
+		kfree(tw);
+		put_task_struct(task);
+		return -ESRCH;
+	}
 	init_task_work(&tw->cb, yz_unmap_tw_func);
 	tw->n = cmd.n_segs;
 	for (i = 0; i < cmd.n_segs; i++) {
@@ -1551,6 +1586,7 @@ static int do_yz_unmap_pid(void __user *arg)
 		tw->size[i] = (unsigned long)cmd.size[i];
 	}
 	if (ksu_task_work_add(task, &tw->cb)) {
+		mmdrop(tw->mm);
 		kfree(tw);
 		put_task_struct(task);
 		return -ESRCH;
@@ -1589,6 +1625,15 @@ static int do_yz_unmap_self(void __user *arg)
 	tw = kzalloc(sizeof(*tw), GFP_KERNEL);
 	if (!tw)
 		return -ENOMEM;
+	task_lock(current);
+	tw->mm = current->mm;
+	if (tw->mm)
+		mmgrab(tw->mm);
+	task_unlock(current);
+	if (!tw->mm) {
+		kfree(tw);
+		return -ESRCH;
+	}
 	init_task_work(&tw->cb, yz_unmap_tw_func);
 	tw->n = cmd.n_segs;
 	for (i = 0; i < cmd.n_segs; i++) {
@@ -1596,6 +1641,7 @@ static int do_yz_unmap_self(void __user *arg)
 		tw->size[i] = (unsigned long)cmd.size[i];
 	}
 	if (ksu_task_work_add(current, &tw->cb)) {
+		mmdrop(tw->mm);
 		kfree(tw);
 		return -ESRCH;
 	}

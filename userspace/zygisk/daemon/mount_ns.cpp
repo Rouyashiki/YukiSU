@@ -42,10 +42,6 @@ bool matches_path_prefix(std::string_view value, std::string_view prefix) {
                              value[prefix.size()] == '/');
 }
 
-bool contains(std::string_view value, std::string_view needle) {
-  return value.find(needle) != std::string_view::npos;
-}
-
 bool parse_u64(std::string_view text, uint64_t *out) {
   if (text.empty())
     return false;
@@ -76,22 +72,42 @@ std::string_view next_token(std::string_view &rest) {
   return token;
 }
 
+bool super_opts_has_adb_path(std::string_view super_opts) {
+  for (size_t i = 0; i < super_opts.size(); ++i) {
+    if (super_opts[i] != '/')
+      continue;
+    if (i > 0 && super_opts[i - 1] != ',' && super_opts[i - 1] != '=' &&
+        super_opts[i - 1] != ':')
+      continue;
+    const size_t end = super_opts.find_first_of(",:", i);
+    const std::string_view path =
+        end == std::string_view::npos ? super_opts.substr(i)
+                                      : super_opts.substr(i, end - i);
+    if (matches_path_prefix(path, "/adb") ||
+        matches_path_prefix(path, "/data/adb"))
+      return true;
+  }
+  return false;
+}
+
 std::string unescape_mountinfo_path(std::string_view encoded) {
   std::string out;
   out.reserve(encoded.size());
   for (size_t i = 0; i < encoded.size(); ++i) {
     if (encoded[i] == '\\' && i + 3 < encoded.size() && encoded[i + 1] >= '0' &&
-        encoded[i + 1] <= '7' && encoded[i + 2] >= '0' &&
+        encoded[i + 1] <= '3' && encoded[i + 2] >= '0' &&
         encoded[i + 2] <= '7' && encoded[i + 3] >= '0' &&
         encoded[i + 3] <= '7') {
       const unsigned val = (static_cast<unsigned>(encoded[i + 1] - '0') * 64u) +
                            (static_cast<unsigned>(encoded[i + 2] - '0') * 8u) +
                            static_cast<unsigned>(encoded[i + 3] - '0');
-      out.push_back(static_cast<char>(val));
-      i += 3;
-    } else {
-      out.push_back(encoded[i]);
+      if (val != 0 && val <= 255u) {
+        out.push_back(static_cast<char>(val));
+        i += 3;
+        continue;
+      }
     }
+    out.push_back(encoded[i]);
   }
   return out;
 }
@@ -162,8 +178,7 @@ bool is_module_mount(const ParsedMountEntry &entry,
     return true;
   if (!ksu_loop_source.empty() && entry.source == ksu_loop_source)
     return true;
-  if (contains(entry.super_opts, "/adb/") ||
-      contains(entry.super_opts, "/data/adb/"))
+  if (super_opts_has_adb_path(entry.super_opts))
     return true;
   for (const auto &extra : extra_targets) {
     if (!extra.empty() && unescaped_target == extra)

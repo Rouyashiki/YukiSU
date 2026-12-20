@@ -39,3 +39,28 @@ zygisk_finalize_loader:
 2:  .word yukilinker_ret_ctx - (1b + 8)
 #endif
 .size zygisk_finalize_loader, .-zygisk_finalize_loader
+
+#if defined(__aarch64__)
+#define YUKI_FEATURE_BTI 0
+#define YUKI_FEATURE_PAC 0
+#if defined(__ARM_FEATURE_BTI_DEFAULT) && __ARM_FEATURE_BTI_DEFAULT
+#undef YUKI_FEATURE_BTI
+#define YUKI_FEATURE_BTI 1
+#endif
+#if defined(__ARM_FEATURE_PAC_DEFAULT) && __ARM_FEATURE_PAC_DEFAULT
+#undef YUKI_FEATURE_PAC
+#define YUKI_FEATURE_PAC 2
+#endif
+#if YUKI_FEATURE_BTI | YUKI_FEATURE_PAC
+.section .note.gnu.property, "a"
+.balign 8
+.long 4
+.long 0x10
+.long 5
+.asciz "GNU"
+.long 0xc0000000
+.long 4
+.long YUKI_FEATURE_BTI | YUKI_FEATURE_PAC
+.long 0
+#endif
+#endif

@@ -52,6 +52,7 @@ find_library(log-lib log)
 set_property(TARGET kernelsu PROPERTY LINK_LIBRARIES "")
 target_include_directories(kernelsu SYSTEM PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_SYSROOT}/usr/include/c++/v1>)
+target_link_options(kernelsu PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(kernelsu ${log-lib}
         ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/libc++_static.a
         ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/libc++abi.a)
@@ -61,6 +62,7 @@ add_library(adbroot
         adbroot.cpp
 )
 
+target_link_options(adbroot PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(adbroot ${log-lib})
 
 yukisu_enable_clang_tidy(kernelsu)

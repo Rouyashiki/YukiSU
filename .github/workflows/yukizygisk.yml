@@ -130,6 +130,15 @@ jobs:
           ls -lh "$dist"/*
           file "$dist"/*
 
+      - name: Run host tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 userspace/zygisk/tests/run_caller_anchor_tests.py --build-dir "${RUNNER_TEMP}/su_ca"
+          python3 userspace/zygisk/tests/run_soinfo_layout_tests.py --build-dir "${RUNNER_TEMP}/su_sl"
+          sudo python3 userspace/zygisk/tests/run_mount_ns_tests.py
+          sudo python3 userspace/zygisk/tests/run_host_tests.py
+
       - name: Upload YukiZygisk artifact
         uses: actions/upload-artifact@v7
         with:

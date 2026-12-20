@@ -59,19 +59,21 @@ static int memory_file(size_t size) {
 }
 
 struct StatePage {
-  int writable = memory_file(static_cast<size_t>(getpagesize()));
+  size_t bytes;
+  int writable;
   int readonly = -1;
   yz_endpoint_state *page = nullptr;
 
-  explicit StatePage(uint32_t abi = ep::kAbi) {
+  explicit StatePage(uint32_t abi = ep::kAbi,
+                     size_t page_bytes = static_cast<size_t>(getpagesize()))
+      : bytes(page_bytes), writable(memory_file(page_bytes)) {
     assert(fchmod(writable, 0400) == 0);
     char path[64];
     snprintf(path, sizeof(path), "/proc/self/fd/%d", writable);
     readonly = open(path, O_RDONLY | O_CLOEXEC);
     assert(readonly >= 0);
-    page = static_cast<yz_endpoint_state *>(mmap(nullptr, getpagesize(),
-                                                 PROT_READ | PROT_WRITE,
-                                                 MAP_SHARED, writable, 0));
+    page = static_cast<yz_endpoint_state *>(
+        mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, writable, 0));
     assert(page != MAP_FAILED);
     page->version = YZ_ENDPOINT_VERSION;
     page->size = sizeof(*page);
@@ -79,7 +81,7 @@ struct StatePage {
   }
 
   ~StatePage() {
-    munmap(page, getpagesize());
+    munmap(page, bytes);
     close(readonly);
     close(writable);
   }
@@ -188,6 +190,7 @@ static void readonly_and_layout() {
     assert(!mapping.map(page.writable, abi) && errno == EPROTO);
     assert(!mapping.map(page.readonly, 3 - abi) && errno == EPROTO);
     assert(mapping.map(page.readonly, abi));
+    assert(mapping.mapped_size() == static_cast<size_t>(getpagesize()));
     yz_endpoint_state snapshot{};
     assert(mapping.read(snapshot) && snapshot.available == 0 &&
            snapshot.abi == abi);
@@ -207,6 +210,16 @@ static void readonly_and_layout() {
     __atomic_store_n(&page.page->sequence, 2, __ATOMIC_RELEASE);
     page.page->version++;
     assert(!mapping.read(snapshot) && errno == EPROTONOSUPPORT);
+
+    /* P3S compatibility: 4K task mapping 16K kernel endpoint shmem. */
+    StatePage page16k(abi, 16384);
+    ep::Mapping mapping16k;
+    assert(mapping16k.map(page16k.readonly, abi));
+    assert(mapping16k.mapped_size() == 16384U);
+    assert(mapping16k.read(snapshot) && snapshot.abi == abi);
+
+    StatePage bad_size(abi, 12288);
+    assert(!mapping16k.map(bad_size.readonly, abi) && errno == EPROTO);
   }
 }
 
@@ -455,9 +468,12 @@ static void child_snapshot_and_policy() {
   sample.total_modules = 3;
   sample.catalog_cookie = 0x1122334455667788ULL;
   sample.suspended_mask_low64 = 0x2ULL;
-  sample.reported_success_mask_low64 = 0x5ULL;
-  sample.reported_zygote_generation = 17;
-  sample.clean_mnt_ns_generation = 17;
+  sample.reported_success_masks_low64[0] = 0x5ULL;
+  sample.reported_success_masks_low64[1] = 0x3ULL;
+  sample.reported_zygote_generations[0] = 17;
+  sample.reported_zygote_generations[1] = 23;
+  sample.clean_mnt_ns_generations[0] = 17;
+  sample.clean_mnt_ns_generations[1] = 23;
   sample.manager_appid = 10500;
   sample.entry_count = 3;
   sample.prctl_option = 0x3580a4c1U;
@@ -471,6 +487,12 @@ static void child_snapshot_and_policy() {
   assert(page_addr != 0 &&
          (page_addr & (static_cast<uintptr_t>(getpagesize()) - 1U)) == 0);
   assert(out.catalog_cookie == sample.catalog_cookie);
+  assert(out.reported_zygote_generations[0] == 17 &&
+         out.reported_zygote_generations[1] == 23);
+  assert(out.reported_success_masks_low64[0] == 0x5ULL &&
+         out.reported_success_masks_low64[1] == 0x3ULL);
+  assert(out.clean_mnt_ns_generations[0] == 17 &&
+         out.clean_mnt_ns_generations[1] == 23);
   assert(out.prctl_option == sample.prctl_option);
   assert(out.prctl_cookie == sample.prctl_cookie);
   assert(out.entry_count == 3);

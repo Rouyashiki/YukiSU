@@ -156,8 +156,9 @@ struct yz_endpoint_fd_cmd {
 };
 
 #define YZ_CHILD_SNAPSHOT_OFFSET 128U
-#define YZ_CHILD_SNAPSHOT_VERSION 2U
+#define YZ_CHILD_SNAPSHOT_VERSION 3U
 #define YZ_UID_POLICY_SNAP_MAX 480U
+#define YZ_ZYGOTE_VARIANT_MAX 4
 
 #define YZ_SNAP_F_VALID (1U << 0)
 #define YZ_SNAP_F_POLICY_COMPLETE (1U << 1)
@@ -191,9 +192,9 @@ struct yz_child_snapshot {
   __u32 total_modules;
   __aligned_u64 catalog_cookie;
   __aligned_u64 suspended_mask_low64;
-  __aligned_u64 reported_success_mask_low64;
-  __u32 reported_zygote_generation;
-  __u32 clean_mnt_ns_generation;
+  __aligned_u64 reported_success_masks_low64[YZ_ZYGOTE_VARIANT_MAX];
+  __u32 reported_zygote_generations[YZ_ZYGOTE_VARIANT_MAX];
+  __u32 clean_mnt_ns_generations[YZ_ZYGOTE_VARIANT_MAX];
   __u32 manager_appid;
   __u32 entry_count;
   __u32 prctl_option;
@@ -215,9 +216,10 @@ struct yz_child_snapshot_publish_cmd {
   __u32 total_modules;
   __aligned_u64 catalog_cookie;
   __aligned_u64 suspended_mask_low64;
-  __aligned_u64 reported_success_mask_low64;
-  __u32 reported_zygote_generation;
+  __aligned_u64 reported_success_masks_low64[YZ_ZYGOTE_VARIANT_MAX];
+  __u32 reported_zygote_generations[YZ_ZYGOTE_VARIANT_MAX];
   __u32 manager_appid;
+  __u32 reserved;
 };
 
 #define YZ_PRCTL_SUBOP_INSTALL_CLEAN_MNT_NS 1U

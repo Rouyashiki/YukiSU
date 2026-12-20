@@ -45,6 +45,7 @@ int ksu_yukizygisk_get_health(void __user *arg);
 int ksu_yukizygisk_set_clean_mnt_ns(void __user *arg);
 int ksu_yukizygisk_install_clean_mnt_ns(void __user *arg);
 bool ksu_yukizygisk_consume_clean_mnt_ns(struct task_struct *task);
+void yz_mount_ns_on_policy_changed(void);
 
 int yz_endpoint_init(void);
 void yz_endpoint_exit(void);
@@ -59,7 +60,8 @@ int yz_endpoint_register(void __user *arg);
 int yz_endpoint_unregister(void __user *arg);
 int yz_endpoint_publish_snapshot(void __user *arg);
 void yz_endpoint_refresh_policy(void);
-void yz_endpoint_set_clean_mnt_ns_gen(u32 abi, u32 generation);
+void yz_endpoint_set_clean_mnt_ns_gens(u32 abi, const u32 *generations,
+				       u32 count);
 void yz_endpoint_set_prctl_auth(u32 option, u64 cookie);
 bool yz_endpoint_verify_vma_locked(struct mm_struct *mm, u32 abi,
 				   u64 endpoint_addr);

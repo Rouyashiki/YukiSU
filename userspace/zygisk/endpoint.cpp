@@ -79,15 +79,21 @@ bool Mapping::map(int fd, uint32_t abi) {
   const int flags = fcntl(fd, F_GETFL);
   if (flags < 0 || fstat(fd, &status) != 0)
     return false;
-  const auto page_size = static_cast<size_t>(getpagesize());
+  constexpr size_t kMinEndpointSize = 4096;
+  constexpr size_t kMaxEndpointSize = 65536;
   if ((flags & O_ACCMODE) != O_RDONLY || !S_ISREG(status.st_mode) ||
-      status.st_size != static_cast<off_t>(page_size))
+      status.st_size < static_cast<off_t>(kMinEndpointSize) ||
+      status.st_size > static_cast<off_t>(kMaxEndpointSize))
     return fail(EPROTO);
-  void *page = mmap(nullptr, page_size, PROT_READ, MAP_SHARED, fd, 0);
+  const auto map_size = static_cast<size_t>(status.st_size);
+  if ((map_size & (map_size - 1)) != 0 ||
+      map_size < YZ_CHILD_SNAPSHOT_OFFSET + sizeof(yz_child_snapshot))
+    return fail(EPROTO);
+  void *page = mmap(nullptr, map_size, PROT_READ, MAP_SHARED, fd, 0);
   if (page == MAP_FAILED)
     return false;
   page_ = static_cast<const yz_endpoint_state *>(page);
-  length_ = page_size;
+  length_ = map_size;
   abi_ = abi;
   yz_endpoint_state state{};
   // These fields are immutable, even while a new endpoint is being published.
@@ -196,6 +202,8 @@ bool Mapping::read_snapshot(yz_child_snapshot &snapshot,
 bool read_snapshot(yz_child_snapshot &snapshot, uintptr_t *out_page_addr) {
   return runtime.read_snapshot(snapshot, out_page_addr);
 }
+
+size_t mapped_size() noexcept { return runtime.mapped_size(); }
 
 bool lookup_uid_flags(const yz_child_snapshot &snapshot, uint32_t uid,
                       uint32_t *out_flags) {

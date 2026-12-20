@@ -72,6 +72,24 @@ static void enqueue(uint32_t type, uint32_t generation, uint32_t sender = 0,
     memcpy(packet.data.data() + NLMSG_HDRLEN, &event, sizeof(event));
     packets.push_back(packet);
 }
+static void enqueue_target_exit(uint32_t generation, uint8_t kind,
+                                uint8_t abi = kRuntimeAbi) {
+    Packet packet;
+    packet.sender = 0;
+    packet.data.resize(NLMSG_SPACE(sizeof(yz_target_exit_event)));
+    nlmsghdr header{};
+    header.nlmsg_type = YZ_NL_MSG_EVENT;
+    header.nlmsg_seq = g_event_generation;
+    header.nlmsg_len = NLMSG_LENGTH(sizeof(yz_target_exit_event));
+    yz_target_exit_event event{};
+    event.event.type = YZ_EV_TARGET_EXIT;
+    event.generation = generation;
+    event.abi = abi;
+    event.kind = kind;
+    memcpy(packet.data.data(), &header, sizeof(header));
+    memcpy(packet.data.data() + NLMSG_HDRLEN, &event, sizeof(event));
+    packets.push_back(packet);
+}
 struct Monitor {
     void on_exit(const yz_zygote_exit_event &event) { generations.push_back(event.generation); }
 } g_crash_monitor;
@@ -95,10 +113,13 @@ int main() {
     enqueue(YZ_EV_ZYGOTE_EXIT, 7, 0, kRuntimeAbi);
     packets.push_back({{}, 0, EINTR});
     enqueue(YZ_EV_ZYGOTE_EXIT, 8, 0, 1);
+    enqueue_target_exit(11, YZ_RUNTIME_KIND_ZYGOTE, kRuntimeAbi);
+    enqueue_target_exit(12, YZ_RUNTIME_KIND_ZYGOTE, 1);
+    enqueue_target_exit(13, YZ_RUNTIME_KIND_NATIVE, kRuntimeAbi);
     nl_drain(1);
     assert(packets.empty());
     assert((generations == std::vector<uint32_t>{7, 8}));
-    assert((cleared_ns_generations == std::vector<uint32_t>{7}));
+    assert((cleared_ns_generations == std::vector<uint32_t>{7, 11}));
     nl_drain(1);
     std::cout << "PASS: kernel event backlog, sender validation and interrupted receive\n";
 }
@@ -171,8 +192,9 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-') as temporary:
             '-o', str(binary))
         run(str(binary))
     daemon_src = (root / 'userspace/zygisk/daemon/zygiskd.cpp').read_text()
-    note_start = daemon_src.index('void note_reported_zygote_module(')
-    note_fn = daemon_src[note_start:daemon_src.index('\n}', note_start) + 2]
+    slot_start = daemon_src.index('ReportedZygoteGeneration &ensure_reported_zygote_slot(')
+    note_start = daemon_src.index('void note_reported_zygote_module(', slot_start)
+    note_fn = daemon_src[slot_start:daemon_src.index('\n}', note_start) + 2]
     (build / 'note_reported.inc').write_text(note_fn)
     core_src = (root / 'userspace/zygisk/core/src/core.cpp').read_text()
     record_start = core_src.index('void record_module_outcome(')
@@ -182,6 +204,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-') as temporary:
     child_fast_path_test = build / 'child_fast_path_test.cpp'
     child_fast_path_test.write_text(r'''
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -210,12 +233,18 @@ struct FakeCatalog {
 struct FakeModule {
   std::string name;
 };
+struct ReportedZygoteGeneration {
+  uint32_t generation = 0;
+  uint64_t success_mask_low64 = 0;
+  uint64_t last_seq = 0;
+};
 static FakeCatalog g_catalog;
 static uint64_t g_fake_cookie = 0xabcULL;
 static uint64_t current_catalog_cookie() { return g_fake_cookie; }
 static std::vector<FakeModule> g_modules{{"m0"}, {"m1"}, {"m2"}};
-static uint32_t g_reported_zygote_generation = 0;
-static uint64_t g_reported_success_mask_low64 = 0;
+static std::array<ReportedZygoteGeneration, YZ_ZYGOTE_VARIANT_MAX>
+    g_reported_zygote_slots{};
+static uint64_t g_reported_zygote_seq = 0;
 static uint64_t g_reported_catalog_cookie = 0;
 #include "note_reported.inc"
 
@@ -246,14 +275,24 @@ static bool should_skip_finish_batch(
     uint32_t gen, uint64_t cookie, const yz_child_snapshot &snap) {
   if (restore || gen == 0 || cookie == 0)
     return false;
-  if ((snap.flags & YZ_SNAP_F_VALID) == 0 || snap.catalog_cookie != cookie ||
-      snap.reported_zygote_generation != gen)
+  if ((snap.flags & YZ_SNAP_F_VALID) == 0 || snap.catalog_cookie != cookie)
+    return false;
+  uint64_t reported_mask = 0;
+  bool matched = false;
+  for (size_t i = 0; i < YZ_ZYGOTE_VARIANT_MAX; ++i) {
+    if (snap.reported_zygote_generations[i] == gen) {
+      reported_mask = snap.reported_success_masks_low64[i];
+      matched = true;
+      break;
+    }
+  }
+  if (!matched)
     return false;
   return std::all_of(
       outcomes.begin(), outcomes.end(),
-      [&snap](const zygiskd::ZygoteModuleOutcome &item) {
+      [reported_mask](const zygiskd::ZygoteModuleOutcome &item) {
         return item.state == YZ_RUNTIME_STATE_INJECTED && item.id < 64 &&
-               ((snap.reported_success_mask_low64 >> item.id) & 1ULL) != 0;
+               ((reported_mask >> item.id) & 1ULL) != 0;
       });
 }
 
@@ -281,8 +320,10 @@ int main() {
   yz_child_snapshot snap{};
   snap.flags = YZ_SNAP_F_VALID;
   snap.catalog_cookie = 0xabcULL;
-  snap.reported_zygote_generation = 9;
-  snap.reported_success_mask_low64 = (1ULL << 0) | (1ULL << 2);
+  snap.reported_zygote_generations[0] = 9;
+  snap.reported_success_masks_low64[0] = (1ULL << 0) | (1ULL << 2);
+  snap.reported_zygote_generations[1] = 25;
+  snap.reported_success_masks_low64[1] = (1ULL << 0) | (1ULL << 1) | (1ULL << 2);
   assert(g_pending_module_outcomes.try_reserve(1));
   record_module_outcome(0, "m0", YZ_RUNTIME_STATE_INJECTED);
   assert(g_pending_module_outcomes.size() == 1 && fallback_count == 0);
@@ -308,21 +349,28 @@ int main() {
   assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
   outcomes[1] = {1, YZ_RUNTIME_STATE_INJECTED, {}, "m1"};
   assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+  assert(should_skip_finish_batch(outcomes, false, 25, 0xabcULL, snap));
   outcomes[1] = {64, YZ_RUNTIME_STATE_INJECTED, {}, "m64"};
   assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
 
-  // Daemon hot-restart while Zygote stays alive (g_reported_zygote_generation == 0).
-  g_reported_zygote_generation = 0;
-  g_reported_success_mask_low64 = 0;
+  // Concurrent multi-generation tracking (e.g. 16K zygote + 4K P3S zygote_4k).
+  g_reported_zygote_slots = {};
+  g_reported_zygote_seq = 0;
   g_reported_catalog_cookie = 0xabcULL;
   note_reported_zygote_module(17, "m0", YZ_RUNTIME_STATE_INJECTED);
   note_reported_zygote_module(17, "m2", YZ_RUNTIME_STATE_INJECTED);
-  assert(g_reported_zygote_generation == 17);
-  assert(g_reported_success_mask_low64 == ((1ULL << 0) | (1ULL << 2)));
-  // Subsequent Zygote restart resets old mask and adopts new generation.
   note_reported_zygote_module(18, "m1", YZ_RUNTIME_STATE_INJECTED);
-  assert(g_reported_zygote_generation == 18);
-  assert(g_reported_success_mask_low64 == (1ULL << 1));
+  assert(g_reported_zygote_slots[0].generation == 17);
+  assert(g_reported_zygote_slots[0].success_mask_low64 ==
+         ((1ULL << 0) | (1ULL << 2)));
+  assert(g_reported_zygote_slots[1].generation == 18);
+  assert(g_reported_zygote_slots[1].success_mask_low64 == (1ULL << 1));
+  assert(evict_reported_zygote_generation(18));
+  assert(g_reported_zygote_slots[0].generation == 17);
+  assert(g_reported_zygote_slots[0].success_mask_low64 ==
+         ((1ULL << 0) | (1ULL << 2)));
+  assert(g_reported_zygote_slots[1].generation == 0);
+  assert(g_reported_zygote_slots[1].success_mask_low64 == 0);
 
   puts("PASS: child log suppression and batch dedup fast path");
   return 0;
@@ -615,3 +663,9 @@ int main() {
         str(root / 'userspace/zygisk/tests/ioac_guard_test.cpp'),
         '-o', str(ioac_bin))
     run(str(ioac_bin))
+
+    tcd_bin = build / 'text_cow_discard_test'
+    run(compiler, *flags,
+        str(root / 'userspace/zygisk/tests/text_cow_discard_test.cpp'),
+        '-o', str(tcd_bin))
+    run(str(tcd_bin))

@@ -157,7 +157,63 @@ build_android_cmake() {
 		cmake --build "$build_dir" --parallel "$MAKE_JOBS"
 }
 
+verify_elf_16k() {
+	local file="$1"
+	local readelf="$TOOLCHAIN/bin/llvm-readelf"
+	local out line align saw_load=0
+	if ! out="$("$readelf" -lW "$file")"; then
+		echo "Failed to read ELF program headers: $file"
+		exit 1
+	fi
+	while IFS= read -r line; do
+		if [[ "$line" =~ ^[[:space:]]*LOAD[[:space:]] ]]; then
+			align="${line##* }"
+			if [[ ! "$align" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]]; then
+				echo "Invalid ELF PT_LOAD alignment token ($align): $file"
+				exit 1
+			fi
+			saw_load=1
+			if (( align < 16384 )); then
+				echo "ELF PT_LOAD alignment < 16 KB ($align): $file"
+				exit 1
+			fi
+		fi
+	done <<< "$out"
+	if (( saw_load == 0 )); then
+		echo "No ELF PT_LOAD segments found: $file"
+		exit 1
+	fi
+}
+
+verify_elf_bti_pac() {
+	local file="$1"
+	local readelf="$TOOLCHAIN/bin/llvm-readelf"
+	local notes
+	if ! notes="$("$readelf" -n "$file")"; then
+		echo "Failed to read ELF notes: $file"
+		exit 1
+	fi
+	if [[ "$notes" != *"aarch64 feature: BTI, PAC"* ]]; then
+		echo "Missing aarch64 BTI, PAC GNU property note: $file"
+		exit 1
+	fi
+}
+
 NDK_HOST=$(detect_ndk_host)
+ndk_rev=$(sed -n '/^Pkg\.Revision/{s/^Pkg\.Revision[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p;q;}' "$ANDROID_NDK_HOME/source.properties")
+if [[ -z "$ndk_rev" || "$ndk_rev" -lt 27 ]]; then
+	echo "Android NDK r27+ is required for 16 KB page alignment (found: ${ndk_rev:-unknown})"
+	exit 1
+fi
+for upx_var in KSUINIT_UPX KSUD_UPX; do
+	upx_val="${!upx_var:-}"
+	case "${upx_val,,}" in
+	1 | on | true | yes | y)
+		echo "$upx_var is incompatible with Android 16 KB page alignment"
+		exit 1
+		;;
+	esac
+done
 TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$NDK_HOST"
 MAKE_JOBS=$(detect_jobs)
 
@@ -219,6 +275,7 @@ cmake .. \
 	-DCMAKE_BUILD_TYPE=Release
 
 ninja
+verify_elf_16k "$KSUINIT_DIR/build/ksuinit"
 echo "    ksuinit built"
 
 echo ">>> [3/5] Build ksud ..."
@@ -263,6 +320,15 @@ cp "$ZCORE_DIR/build-armv7/libzygisk32.so" "$KSUD_ASSETS/"
 cp "$ZCORE_DIR/build-armv7/libyloader32.so" "$KSUD_ASSETS/"
 cp "$ZCORE_DIR/build-armv7/libyukizncore32.so" "$KSUD_ASSETS/"
 cp "$ZYGISKD_DIR/build-armv7/zygiskd32" "$KSUD_ASSETS/"
+for asset in ksuinit zygiskd64 zygiskd32 \
+	libzygisk64.so libzygisk32.so \
+	libyloader64.so libyloader32.so \
+	libyukizncore64.so libyukizncore32.so; do
+	verify_elf_16k "$KSUD_ASSETS/$asset"
+done
+for asset in libyloader64.so libzygisk64.so libyukizncore64.so; do
+	verify_elf_bti_pac "$KSUD_ASSETS/$asset"
+done
 echo "    staged arm64/armv7 payloads + zygiskd64/zygiskd32"
 
 KSUD_DIR="$REPO_ROOT/userspace/ksud"
@@ -281,6 +347,7 @@ cmake .. \
 
 # ksuinit and the .ko assets are staged into assets/ before this configure.
 ninja
+verify_elf_16k "$KSUD_DIR/build/ksud"
 echo "    ksud built"
 
 echo ">>> [4/5] Build Manager App ..."
@@ -293,6 +360,7 @@ cmake -S "$BUSYBOX_DIR" -B "$BUSYBOX_DIR/build" -G Ninja \
 	-DCMAKE_SYSTEM_VERSION="$ANDROID_API" \
 	-DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUSYBOX_DIR/build"
+verify_elf_16k "$BUSYBOX_DIR/build/busybox"
 MANAGER_DIR="$REPO_ROOT/manager"
 JNILIBS="$MANAGER_DIR/app/src/main/jniLibs/$ANDROID_ABI"
 mkdir -p "$JNILIBS"
@@ -313,6 +381,13 @@ fi
 
 cd "$MANAGER_DIR"
 ./gradlew assembleRelease --build-cache --no-daemon -PABI="$ANDROID_ABI"
+for jni_so in \
+	"$MANAGER_DIR/app/build/intermediates/cmake/release/obj/$ANDROID_ABI/libkernelsu.so" \
+	"$MANAGER_DIR/app/build/intermediates/cmake/release/obj/$ANDROID_ABI/libadbroot.so"; do
+	if [[ -f "$jni_so" ]]; then
+		verify_elf_16k "$jni_so"
+	fi
+done
 echo "    APK built"
 
 APK_DIR="$MANAGER_DIR/app/build/outputs/renamed_apk/release"

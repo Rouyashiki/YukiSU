@@ -164,7 +164,7 @@ void ksu_mount_policy_changed(void)
 	atomic64_inc(&mount_policy_generation);
 	wake_up_all(&mount_policy_wait);
 #ifdef CONFIG_KSU_YUKIZYGISK
-	yz_endpoint_set_clean_mnt_ns_gen(0, 0);
+	yz_mount_ns_on_policy_changed();
 #endif // #ifdef CONFIG_KSU_YUKIZYGISK
 }
 

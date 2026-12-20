@@ -123,24 +123,30 @@ bytes_equal_no_plt(uintptr_t addr, const void *expected, size_t len) noexcept {
   return true;
 }
 
-inline void apply_restore_madvise(uintptr_t start, size_t len,
-                                  uint32_t mask) noexcept {
-  if (start == 0 || len == 0 || mask == 0)
+using PrctlFn = long (*)(int option, uintptr_t arg2, uintptr_t arg3,
+                         uintptr_t arg4, uintptr_t arg5) noexcept;
+using MadviseFn = long (*)(uintptr_t addr, size_t len, int advice) noexcept;
+using ReadSnapshotFn = bool (*)(yz_child_snapshot &out, uintptr_t *out_addr);
+using SingleThreadedFn = bool (*)() noexcept;
+
+inline void apply_restore_madvise(uintptr_t start, size_t len, uint32_t mask,
+                                  MadviseFn madvise_fn) noexcept {
+  if (start == 0 || len == 0 || mask == 0 || madvise_fn == nullptr)
     return;
   if ((mask & YZ_REMAP_MADV_HUGEPAGE) != 0)
-    (void)raw_madvise(start, len, MADV_HUGEPAGE);
+    (void)madvise_fn(start, len, MADV_HUGEPAGE);
   else if ((mask & YZ_REMAP_MADV_NOHUGEPAGE) != 0)
-    (void)raw_madvise(start, len, MADV_NOHUGEPAGE);
+    (void)madvise_fn(start, len, MADV_NOHUGEPAGE);
   if ((mask & YZ_REMAP_MADV_SEQUENTIAL) != 0)
-    (void)raw_madvise(start, len, MADV_SEQUENTIAL);
+    (void)madvise_fn(start, len, MADV_SEQUENTIAL);
   else if ((mask & YZ_REMAP_MADV_RANDOM) != 0)
-    (void)raw_madvise(start, len, MADV_RANDOM);
+    (void)madvise_fn(start, len, MADV_RANDOM);
   if ((mask & YZ_REMAP_MADV_DONTDUMP) != 0)
-    (void)raw_madvise(start, len, MADV_DONTDUMP);
+    (void)madvise_fn(start, len, MADV_DONTDUMP);
   if ((mask & YZ_REMAP_MADV_DONTFORK) != 0)
-    (void)raw_madvise(start, len, MADV_DONTFORK);
+    (void)madvise_fn(start, len, MADV_DONTFORK);
   if ((mask & YZ_REMAP_MADV_WIPEONFORK) != 0)
-    (void)raw_madvise(start, len, MADV_WIPEONFORK);
+    (void)madvise_fn(start, len, MADV_WIPEONFORK);
 }
 
 inline bool single_threaded_for_cow_discard() noexcept {
@@ -162,10 +168,14 @@ inline bool single_threaded_for_cow_discard() noexcept {
 
 } // namespace detail
 
-inline uint8_t
-discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
-                      size_t len, TextCowFallbackFn fallback = nullptr,
-                      void *fallback_user_data = nullptr) noexcept {
+namespace detail {
+
+inline uint8_t discard_text_cow_page_impl(
+    uintptr_t addr, const void *patched, const void *saved, size_t len,
+    size_t page_size, PrctlFn prctl_fn, MadviseFn madvise_fn,
+    ReadSnapshotFn read_snapshot_fn, SingleThreadedFn single_threaded_fn,
+    TextCowFallbackFn fallback = nullptr, void *fallback_user_data = nullptr,
+    size_t endpoint_mapped_size = 0) noexcept {
   static_assert(sizeof(yz_prctl_verify_text_cmd) == 24 + 2 * YZ_PATCH_TEXT_MAX,
                 "yz_prctl_verify_text_cmd layout mismatch");
   static_assert(sizeof(yz_prctl_remap_text_cmd) == 48 + 2 * YZ_PATCH_TEXT_MAX,
@@ -173,18 +183,8 @@ discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
 
   const int saved_errno = errno;
   if (addr == 0 || patched == nullptr || saved == nullptr || len == 0 ||
-      len > YZ_PATCH_TEXT_MAX) {
-    errno = saved_errno;
-    return YZ_PATCH_V2_REJECTED;
-  }
-
-  const long ps_raw = getpagesize();
-  if (ps_raw <= 0) {
-    errno = saved_errno;
-    return YZ_PATCH_V2_REJECTED;
-  }
-  const size_t page_size = static_cast<size_t>(ps_raw);
-  if ((page_size & (page_size - 1)) != 0 || addr > UINTPTR_MAX - len) {
+      len > YZ_PATCH_TEXT_MAX || page_size == 0 ||
+      (page_size & (page_size - 1)) != 0 || addr > UINTPTR_MAX - len) {
     errno = saved_errno;
     return YZ_PATCH_V2_REJECTED;
   }
@@ -196,7 +196,7 @@ discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
     return YZ_PATCH_V2_REJECTED;
   }
 
-  if (!detail::single_threaded_for_cow_discard()) {
+  if (single_threaded_fn == nullptr || !single_threaded_fn()) {
     errno = saved_errno;
     return YZ_PATCH_V2_REJECTED;
   }
@@ -204,12 +204,17 @@ discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
   yz_child_snapshot snap{};
   uintptr_t endpoint_addr = 0;
   const bool has_prctl_fastpath =
-      endpoint::read_snapshot(snap, &endpoint_addr) &&
+      read_snapshot_fn != nullptr && read_snapshot_fn(snap, &endpoint_addr) &&
       (snap.flags & YZ_SNAP_F_VALID) != 0 && snap.prctl_option != 0 &&
       snap.prctl_cookie != 0 && endpoint_addr != 0;
   errno = saved_errno;
 
-  if (has_prctl_fastpath) {
+  if (endpoint_mapped_size > page_size) {
+    errno = saved_errno;
+    return YZ_PATCH_V2_REJECTED;
+  }
+
+  if (has_prctl_fastpath && prctl_fn != nullptr && madvise_fn != nullptr) {
     const auto cookie_lo =
         static_cast<uintptr_t>(static_cast<uint32_t>(snap.prctl_cookie));
     const auto cookie_hi =
@@ -223,25 +228,29 @@ discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
     std::memcpy(remap_cmd.patched, patched, len);
     std::memcpy(remap_cmd.saved, saved, len);
 
-    const long remap_ret = detail::raw_prctl(
+    const long remap_ret = prctl_fn(
         static_cast<int>(snap.prctl_option), cookie_lo, cookie_hi,
         static_cast<uintptr_t>((YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA << 16) |
                                endpoint::kAbi),
         reinterpret_cast<uintptr_t>(&remap_cmd));
     if (remap_ret == 0) {
       if (remap_cmd.vma_start <= UINTPTR_MAX && remap_cmd.vma_len <= SIZE_MAX) {
-        detail::apply_restore_madvise(
-            static_cast<uintptr_t>(remap_cmd.vma_start),
-            static_cast<size_t>(remap_cmd.vma_len), remap_cmd.restore_madvise);
+        apply_restore_madvise(static_cast<uintptr_t>(remap_cmd.vma_start),
+                              static_cast<size_t>(remap_cmd.vma_len),
+                              remap_cmd.restore_madvise, madvise_fn);
       }
-      return detail::bytes_equal_no_plt(addr, saved, len)
-                 ? YZ_PATCH_V2_APPLIED
-                 : YZ_PATCH_V2_INDETERMINATE;
+      errno = saved_errno;
+      return bytes_equal_no_plt(addr, saved, len) ? YZ_PATCH_V2_APPLIED
+                                                  : YZ_PATCH_V2_INDETERMINATE;
     }
-    if (remap_ret == -EBADE || remap_ret == -EBUSY)
+    if (remap_ret == -EBADE || remap_ret == -EBUSY) {
+      errno = saved_errno;
       return YZ_PATCH_V2_REJECTED;
-    if (remap_ret == -EIO)
+    }
+    if (remap_ret == -EIO) {
+      errno = saved_errno;
       return YZ_PATCH_V2_INDETERMINATE;
+    }
 
     yz_prctl_verify_text_cmd cmd{};
     cmd.addr = static_cast<uint64_t>(addr);
@@ -250,20 +259,24 @@ discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
     cmd.page_size = static_cast<uint32_t>(page_size);
     std::memcpy(cmd.patched, patched, len);
     std::memcpy(cmd.saved, saved, len);
-    const long verify_ret = detail::raw_prctl(
-        static_cast<int>(snap.prctl_option), cookie_lo, cookie_hi,
-        static_cast<uintptr_t>((YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE << 16) |
-                               endpoint::kAbi),
-        reinterpret_cast<uintptr_t>(&cmd));
+    const long verify_ret =
+        prctl_fn(static_cast<int>(snap.prctl_option), cookie_lo, cookie_hi,
+                 static_cast<uintptr_t>(
+                     (YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE << 16) | endpoint::kAbi),
+                 reinterpret_cast<uintptr_t>(&cmd));
     if (verify_ret == 0) {
-      if (detail::raw_madvise(page_addr, page_size, MADV_DONTNEED) != 0)
+      if (madvise_fn(page_addr, page_size, MADV_DONTNEED) != 0) {
+        errno = saved_errno;
         return YZ_PATCH_V2_REJECTED;
-      return detail::bytes_equal_no_plt(addr, saved, len)
-                 ? YZ_PATCH_V2_APPLIED
-                 : YZ_PATCH_V2_INDETERMINATE;
+      }
+      errno = saved_errno;
+      return bytes_equal_no_plt(addr, saved, len) ? YZ_PATCH_V2_APPLIED
+                                                  : YZ_PATCH_V2_INDETERMINATE;
     }
-    if (verify_ret == -EBADE || verify_ret == -EBUSY)
+    if (verify_ret != -ENOSYS) {
+      errno = saved_errno;
       return YZ_PATCH_V2_REJECTED;
+    }
   }
 
   const uint8_t rc =
@@ -272,6 +285,22 @@ discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
           : static_cast<uint8_t>(YZ_PATCH_V2_REJECTED);
   errno = saved_errno;
   return rc;
+}
+
+} // namespace detail
+
+inline uint8_t
+discard_text_cow_page(uintptr_t addr, const void *patched, const void *saved,
+                      size_t len, TextCowFallbackFn fallback = nullptr,
+                      void *fallback_user_data = nullptr) noexcept {
+  const long ps_raw = getpagesize();
+  if (ps_raw <= 0)
+    return YZ_PATCH_V2_REJECTED;
+  return detail::discard_text_cow_page_impl(
+      addr, patched, saved, len, static_cast<size_t>(ps_raw), detail::raw_prctl,
+      detail::raw_madvise, endpoint::read_snapshot,
+      detail::single_threaded_for_cow_discard, fallback, fallback_user_data,
+      endpoint::mapped_size());
 }
 
 } // namespace yukizygisk

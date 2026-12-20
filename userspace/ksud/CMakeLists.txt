@@ -122,7 +122,7 @@ else()
         " -Wl,-z,norelro"             # Remove RELRO segment (root tool doesn't need this security feature)
     )
 endif()
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}${_LINKER_FLAGS}")
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}${_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
 
 foreach(source IN ITEMS lua/lua.h mbedtls/CMakeLists.txt mbedtls/framework/CMakeLists.txt
                         MagiskbootAlone/external/lz4/lib/lz4.c)
@@ -517,16 +517,7 @@ endif()
 # Pass -DKSUD_UPX=ON to enable; off by default as some environments don't support UPX
 option(KSUD_UPX "Use UPX to compress ksud binary" OFF)
 if(KSUD_UPX)
-    find_program(UPX_PROGRAM upx)
-    if(UPX_PROGRAM)
-        add_custom_command(TARGET ksud POST_BUILD
-            COMMAND ${UPX_PROGRAM} --best --lzma $<TARGET_FILE:ksud>
-            COMMENT "UPX: compressing ksud with LZMA (--best)..."
-        )
-        message(STATUS "UPX compression ENABLED (--best --lzma)")
-    else()
-        message(WARNING "KSUD_UPX=ON but upx not found in PATH; skipping UPX compression")
-    endif()
+    message(FATAL_ERROR "KSUD_UPX is incompatible with Android 16 KB page alignment")
 endif()
 
 # Report the final artifact. `ls` is not guaranteed to exist for a native

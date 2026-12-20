@@ -1179,16 +1179,27 @@ void flush_module_load_session() {
     yz_child_snapshot snap{};
     if (yukizygisk::endpoint::read_snapshot(snap) &&
         (snap.flags & YZ_SNAP_F_VALID) != 0 &&
-        snap.catalog_cookie == g_premap_catalog_cookie &&
-        snap.reported_zygote_generation == g_monitor_zygote_generation) {
-      const bool all_reported = std::all_of(
-          outcomes.begin(), outcomes.end(),
-          [&snap](const zygiskd::ZygoteModuleOutcome &item) {
-            return item.state == YZ_RUNTIME_STATE_INJECTED && item.id < 64 &&
-                   ((snap.reported_success_mask_low64 >> item.id) & 1ULL) != 0;
-          });
-      if (all_reported)
-        return;
+        snap.catalog_cookie == g_premap_catalog_cookie) {
+      uint64_t reported_mask = 0;
+      bool matched_gen = false;
+      for (size_t i = 0; i < YZ_ZYGOTE_VARIANT_MAX; ++i) {
+        if (snap.reported_zygote_generations[i] ==
+            g_monitor_zygote_generation) {
+          reported_mask = snap.reported_success_masks_low64[i];
+          matched_gen = true;
+          break;
+        }
+      }
+      if (matched_gen) {
+        const bool all_reported = std::all_of(
+            outcomes.begin(), outcomes.end(),
+            [reported_mask](const zygiskd::ZygoteModuleOutcome &item) {
+              return item.state == YZ_RUNTIME_STATE_INJECTED && item.id < 64 &&
+                     ((reported_mask >> item.id) & 1ULL) != 0;
+            });
+        if (all_reported)
+          return;
+      }
     }
   }
   bool connected = false;
@@ -2171,8 +2182,14 @@ bool zygisk_enter_clean_mount_ns() {
     if ((snap.flags & YZ_SNAP_F_KERNEL_UMOUNT_ENABLED) == 0 ||
         (snap.flags & YZ_SNAP_F_MODULE_MOUNTED) == 0)
       return false;
-    if (snap.prctl_option != 0 && snap.prctl_cookie != 0 &&
-        snap.clean_mnt_ns_generation == g_monitor_zygote_generation) {
+    bool clean_ns_cached = false;
+    for (uint32_t gen : snap.clean_mnt_ns_generations) {
+      if (gen == g_monitor_zygote_generation) {
+        clean_ns_cached = true;
+        break;
+      }
+    }
+    if (snap.prctl_option != 0 && snap.prctl_cookie != 0 && clean_ns_cached) {
       errno = 0;
       const long ret = prctl(
           static_cast<int>(snap.prctl_option),
