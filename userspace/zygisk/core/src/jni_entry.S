@@ -88,9 +88,13 @@ YZ_JNI_ENTRY yz_jni_entry_6, 6
 YZ_JNI_ENTRY yz_jni_entry_7, 7
 YZ_JNI_ENTRY yz_jni_entry_8, 8
 YZ_JNI_ENTRY yz_jni_entry_9, 9
+YZ_JNI_ENTRY yz_jni_entry_10, 10
+YZ_JNI_ENTRY yz_jni_entry_11, 11
+YZ_JNI_ENTRY yz_jni_entry_12, 12
+YZ_JNI_ENTRY yz_jni_entry_13, 13
+YZ_JNI_ENTRY yz_jni_entry_14, 14
 
 .ltorg
-
 
 #if defined(__aarch64__)
 #define YUKI_FEATURE_BTI 0

@@ -92,7 +92,8 @@ void check_preserved_fd(unsigned stage) {
   ++callback_stage;
   assert(zygisk_exempt_fd(payload_fd));
   assert(!zygisk_exempt_fd(-1));
-  assert(g_ctx && g_ctx->exempted_fds.empty());
+  assert(g_ctx && g_ctx->exempted_fds.size() == 1 &&
+         g_ctx->exempted_fds[0] == payload_fd);
   char byte = 1;
   assert(read(payload_fd, &byte, 1) == 1 && byte == 0);
 }
@@ -130,11 +131,13 @@ struct TestIntArray {
   _jintArray handle;
   std::vector<jint> values;
 };
-TestIntArray initial_fds, merged_fds;
+TestIntArray initial_fds, merged_fds, delta_fds;
 
 std::vector<jint> &array_values(jarray array) {
   if (array == &merged_fds.handle)
     return merged_fds.values;
+  if (array == &delta_fds.handle)
+    return delta_fds.values;
   assert(array == &initial_fds.handle);
   return initial_fds.values;
 }
@@ -201,8 +204,13 @@ JNINativeInterface fd_jni() {
       array_exception = true;
       return nullptr;
     }
-    merged_fds.values.assign(static_cast<size_t>(size), -1);
-    return &merged_fds.handle;
+    if (array_allocations == 1) {
+      merged_fds.values.assign(static_cast<size_t>(size), -1);
+      return &merged_fds.handle;
+    }
+    assert(array_allocations == 2);
+    delta_fds.values.assign(static_cast<size_t>(size), -1);
+    return &delta_fds.handle;
   };
   jni.SetIntArrayRegion = [](JNIEnv *, jintArray array, jsize start,
                              jsize count, const jint *values) {
@@ -220,7 +228,7 @@ JNINativeInterface fd_jni() {
     std::copy(values, values + count, dest.begin() + start);
   };
   jni.DeleteLocalRef = [](JNIEnv *, jobject array) {
-    assert(array == &merged_fds.handle);
+    assert(array == &merged_fds.handle || array == &delta_fds.handle);
     ++array_deletions;
   };
   return jni;
@@ -301,6 +309,90 @@ void exercise_fork_fd_sweep() {
   assert(close(ignored_fd) == 0 && close(exempted_fd) == 0);
   std::vector<jint>().swap(initial_fds.values);
   std::vector<jint>().swap(merged_fds.values);
+  std::vector<jint>().swap(delta_fds.values);
+}
+
+void exercise_high_fd_and_fdsan_sweep() {
+  fixture_snapshot_fds();
+  const int seed_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  assert(seed_fd >= 0);
+  const int high_fd1 = fcntl(seed_fd, F_DUPFD_CLOEXEC, 32);
+  const int high_fd2 = fcntl(seed_fd, F_DUPFD_CLOEXEC, 48);
+  assert(close(seed_fd) == 0 && high_fd1 >= 32 && high_fd2 >= 48);
+
+  JNINativeInterface jni = fd_jni();
+  JNIEnv env{&jni};
+  ZygiskContext ctx;
+  ctx.env = &env;
+  ctx.pid = 0;
+  assert(ctx.allowed_fds.try_reset(8));
+  assert(mark_allowed(&ctx, high_fd1) &&
+         static_cast<size_t>(high_fd1) < ctx.allowed_fds.size() &&
+         ctx.allowed_fds[high_fd1]);
+
+  // Verify ingest_fds_to_ignore grows allowed_fds and refreshes ignored_fds
+  // when a module replaces *args.fds_to_ignore during preAppSpecialize.
+  assert(ctx.allowed_fds.try_reset(8));
+  initial_fds.values = {high_fd1};
+  jintArray ignored = &initial_fds.handle;
+  ctx.fds_to_ignore = &ignored;
+  reset_array_fault(ArrayFault::None);
+  assert(ingest_fds_to_ignore(&ctx));
+  assert(static_cast<size_t>(high_fd1) < ctx.allowed_fds.size() &&
+         ctx.allowed_fds[high_fd1] && ctx.ignored_fds.size() == 1 &&
+         ctx.ignored_fds[0] == high_fd1);
+
+  assert(ctx.allowed_fds.try_copy(fd_context.allowed_fds));
+  delta_fds.values = {high_fd2};
+  ignored = &delta_fds.handle;
+  assert(ingest_fds_to_ignore(&ctx));
+  assert(ctx.ignored_fds.size() == 1 && ctx.ignored_fds[0] == high_fd2 &&
+         ctx.allowed_fds[high_fd2]);
+  reset_array_fault(ArrayFault::None);
+  ctx_sanitize_fds_or_exit(&ctx);
+  assert(array_allocations == 0);
+  assert(fcntl(high_fd2, F_GETFD) >= 0);
+  assert(fcntl(high_fd1, F_GETFD) == -1 && errno == EBADF);
+  assert(close(high_fd2) == 0);
+  std::vector<jint>().swap(initial_fds.values);
+  std::vector<jint>().swap(delta_fds.values);
+
+#if defined(__ANDROID__)
+  fixture_snapshot_fds();
+  const int ignored_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  const int exempted_fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+  const int tagged_fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+  assert(ignored_fd >= 0 && exempted_fd >= 0 && tagged_fd >= 0);
+  const uint64_t tag =
+      android_fdsan_create_owner_tag(ANDROID_FDSAN_OWNER_TYPE_GENERIC_00,
+                                     0x595aULL);
+  android_fdsan_exchange_owner_tag(tagged_fd, 0, tag);
+
+  ZygiskContext fdsan_ctx;
+  fdsan_ctx.env = &env;
+  fdsan_ctx.pid = 0;
+  assert(fdsan_ctx.allowed_fds.try_copy(fd_context.allowed_fds));
+  initial_fds.values = {ignored_fd};
+  jintArray fdsan_ignored = &initial_fds.handle;
+  fdsan_ctx.fds_to_ignore = &fdsan_ignored;
+  g_ctx = &fdsan_ctx;
+  assert(zygisk_exempt_fd(exempted_fd));
+  reset_array_fault(ArrayFault::None);
+  ctx_sanitize_fds_or_exit(&fdsan_ctx);
+  g_ctx = nullptr;
+  assert(array_allocations == 2 && fdsan_ignored == &delta_fds.handle);
+  assert((delta_fds.values ==
+          std::vector<jint>{ignored_fd, exempted_fd, tagged_fd}));
+  assert(android_fdsan_get_owner_tag(tagged_fd) == tag);
+  char byte = 1;
+  assert(read(tagged_fd, &byte, 1) == 0);
+  assert(read(exempted_fd, &byte, 1) == 1 && byte == 0);
+  assert(android_fdsan_close_with_tag(tagged_fd, tag) == 0);
+  assert(close(ignored_fd) == 0 && close(exempted_fd) == 0);
+  std::vector<jint>().swap(initial_fds.values);
+  std::vector<jint>().swap(merged_fds.values);
+  std::vector<jint>().swap(delta_fds.values);
+#endif
 }
 
 template <typename... Args> void unexpected_specialize(Args...) { _exit(99); }
@@ -315,7 +407,8 @@ void invoke_usap_wrapper(ZygoteMethodIndex idx, Args... args) {
 
 void exercise_usap_and_jni_exception_guards() {
   for (ZygoteMethodIndex idx :
-       {kSpecializeLegacy, kSpecializeSysprop, kSpecializeCgroup}) {
+       {kSpecializeLegacy, kSpecializeSysprop, kSpecializeGrapheneSysprop,
+        kSpecializeCgroup, kSpecializeGrapheneCgroup}) {
     for (bool null_env : {true, false}) {
       const pid_t child = fork();
       assert(child >= 0);
@@ -326,6 +419,7 @@ void exercise_usap_and_jni_exception_guards() {
         JNIEnv *env = null_env ? nullptr : &env_obj;
         jint uid = 10000, gid = uid, flags = 0, mount = 0;
         jintArray gids = nullptr;
+        jlongArray extra = nullptr;
         jobjectArray limits = nullptr, data = nullptr;
         jstring text = nullptr;
         jboolean no = JNI_FALSE;
@@ -340,10 +434,18 @@ void exercise_usap_and_jni_exception_guards() {
           invoke_usap_wrapper(idx, env, static_cast<jclass>(nullptr), uid, gid,
                               gids, flags, limits, mount, text, text, no, text,
                               text, no, data, data, no, no, no);
-        } else {
+        } else if (idx == kSpecializeGrapheneSysprop) {
+          invoke_usap_wrapper(idx, env, static_cast<jclass>(nullptr), extra,
+                              uid, gid, gids, flags, limits, mount, text, text,
+                              no, text, text, no, data, data, no, no, no);
+        } else if (idx == kSpecializeCgroup) {
           invoke_usap_wrapper(idx, env, static_cast<jclass>(nullptr), uid, uid,
                               gid, gids, flags, limits, mount, text, text, no,
                               text, text, no, data, data, no, no, no);
+        } else {
+          invoke_usap_wrapper(idx, env, static_cast<jclass>(nullptr), extra,
+                              uid, uid, gid, gids, flags, limits, mount, text,
+                              text, no, text, text, no, data, data, no, no, no);
         }
         _exit(98);
       }
@@ -535,6 +637,7 @@ void fixture_exempt_fds() {
   jclass clazz = nullptr;
   jint uid = 10000, gid = uid, flags = 0, mount = 0;
   jintArray gids = nullptr;
+  jlongArray extra = nullptr;
   jobjectArray limits = nullptr, data = nullptr;
   jstring text = nullptr;
   jboolean no = JNI_FALSE;
@@ -544,12 +647,19 @@ void fixture_exempt_fds() {
   exercise_specialize(kSpecializeSysprop, env, clazz, uid, gid, gids, flags,
                       limits, mount, text, text, no, text, text, no, data, data,
                       no, no, no);
+  exercise_specialize(kSpecializeGrapheneSysprop, env, clazz, extra, uid, gid,
+                      gids, flags, limits, mount, text, text, no, text, text,
+                      no, data, data, no, no, no);
   exercise_specialize(kSpecializeCgroup, env, clazz, uid, uid, gid, gids, flags,
                       limits, mount, text, text, no, text, text, no, data, data,
                       no, no, no);
+  exercise_specialize(kSpecializeGrapheneCgroup, env, clazz, extra, uid, uid,
+                      gid, gids, flags, limits, mount, text, text, no, text,
+                      text, no, data, data, no, no, no);
   exercise_fork_fd_sweep();
+  exercise_high_fd_and_fdsan_sweep();
   exercise_usap_and_jni_exception_guards();
-  puts("PASS exemptFd: three specialize signatures, callback lifetime, module "
-       "fork dispatch, JNI failures, child isolation and fd "
+  puts("PASS exemptFd: five specialize signatures, callback lifetime, module "
+       "fork dispatch, high-fd/fdsan, JNI failures, child isolation and fd "
        "preservation/cleanup");
 }

@@ -15,11 +15,13 @@
 #include <cstring>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <link.h>
 #include <malloc.h>
 #include <sched.h>
 #include <string_view>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
@@ -55,9 +57,14 @@ void yz_jni_entry_6();
 void yz_jni_entry_7();
 void yz_jni_entry_8();
 void yz_jni_entry_9();
+void yz_jni_entry_10();
+void yz_jni_entry_11();
+void yz_jni_entry_12();
+void yz_jni_entry_13();
+void yz_jni_entry_14();
 
 /* Target slots read by the entry stubs in jni_entry.S. */
-__attribute__((visibility("hidden"))) void *g_yz_jni_targets[10] = {};
+__attribute__((visibility("hidden"))) void *g_yz_jni_targets[15] = {};
 }
 #endif
 
@@ -166,8 +173,8 @@ int find_runtime_header(dl_phdr_info *info, size_t, void *data) {
     if (ph.p_type != PT_LOAD || ph.p_offset != 0 || ph.p_flags != PF_R ||
         ph.p_filesz == 0)
       continue;
-    uintptr_t segment = static_cast<uintptr_t>(
-        static_cast<ElfW(Addr)>(info->dlpi_addr + ph.p_vaddr));
+    uintptr_t segment = static_cast<uintptr_t>(info->dlpi_addr) +
+                        static_cast<uintptr_t>(ph.p_vaddr);
     if (ph.p_filesz > UINTPTR_MAX - segment ||
         segment + ph.p_filesz > UINTPTR_MAX - (page_size - 1))
       continue;
@@ -447,7 +454,11 @@ struct ZygiskContext {
   jboolean *child_zygote = nullptr;
   jintArray *fds_to_ignore = nullptr; // app fork only -- the exempt channel
   bool skip_fd_sanitize = false;
+  android_fdsan_error_level saved_fdsan_level =
+      ANDROID_FDSAN_ERROR_LEVEL_DISABLED;
+  bool has_saved_fdsan_level = false;
   yukizygisk::CheckedBitmap allowed_fds;
+  yukizygisk::CheckedVector<int> ignored_fds;
   yukizygisk::CheckedVector<int> exempted_fds;
 };
 
@@ -537,12 +548,16 @@ bool yz_app_zygote_can_unmap(JNIEnv *env, jstring nice_name, jint uid) {
     env->ExceptionClear();
     return false;
   }
-  const size_t len = strlen(name);
-  constexpr char kSuffix[] = "_zygote";
-  constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
-  const bool named_app_zygote = len > kSuffixLen + 1 &&
-                                strcmp(name + len - kSuffixLen, kSuffix) == 0 &&
-                                memchr(name, '.', len - kSuffixLen) != nullptr;
+  const std::string_view view(name);
+  size_t suffix_len = 0;
+  if (ends_with(view, "_zygote_4k"))
+    suffix_len = sizeof("_zygote_4k") - 1;
+  else if (ends_with(view, "_zygote"))
+    suffix_len = sizeof("_zygote") - 1;
+  const bool named_app_zygote =
+      suffix_len != 0 && view.size() > suffix_len + 1 &&
+      view.substr(0, view.size() - suffix_len).find('.') !=
+          std::string_view::npos;
   const int app_id = static_cast<int>(uid % 100000);
   const bool app_uid = app_id >= 10000 && app_id <= 19999;
   if (named_app_zygote)
@@ -559,24 +574,34 @@ bool is_app_uid(int uid) {
   return app_id >= 10000 && app_id <= 19999;
 }
 
-void prepare_app_child_mount_clean(int uid) {
+bool prepare_app_child_mount_clean(int uid) {
   /* webview_zygote (UID 1053) and non-app system UIDs stay on upstream
    * kernel_umount governed by the superuser allowlist/umount profile. */
   const bool isolated = is_isolated(uid);
   if (!isolated && !is_app_uid(uid))
-    return;
+    return false;
   if (!isolated && !zygisk_process_on_denylist() &&
       !zygisk_modules_force_denylist_unmount())
-    return;
+    return false;
   if (current_thread_count() != 1) {
     ZLOGI("clean-mnt-ns: deferring to kernel_umount (threads!=1)");
-    return;
+    return false;
   }
-  (void)zygisk_enter_clean_mount_ns();
+  return zygisk_enter_clean_mount_ns();
+}
+
+void clear_current_ctx() {
+  if (g_ctx != nullptr) {
+    yukizygisk::CheckedBitmap().swap(g_ctx->allowed_fds);
+    yukizygisk::CheckedVector<int>().swap(g_ctx->exempted_fds);
+    yukizygisk::CheckedVector<int>().swap(g_ctx->ignored_fds);
+    g_ctx = nullptr;
+  }
 }
 
 void finish_app_child(JNIEnv *env, bool can_unmap, bool isolated) {
   // Retire child-only state; zygotes that inject descendants keep their hooks.
+  clear_current_ctx();
   if (!can_unmap)
     return;
   zygisk_discard_preloaded_modules();
@@ -601,6 +626,10 @@ int new_fork() {
       }
       errno = saved_errno;
     }
+    if (g_ctx->pid == 0 && g_ctx->has_saved_fdsan_level &&
+        &android_fdsan_set_error_level != nullptr) {
+      android_fdsan_set_error_level(ANDROID_FDSAN_ERROR_LEVEL_DISABLED);
+    }
     return g_ctx->pid;
   }
   if (g_fork_armed.load(std::memory_order_acquire) && g_zygote_pid != 0 &&
@@ -624,9 +653,41 @@ size_t fd_table_size() {
   return n > 0 ? static_cast<size_t>(n) : 1024;
 }
 
-void mark_allowed(ZygiskContext *ctx, int fd) {
-  if (fd >= 0 && static_cast<size_t>(fd) < ctx->allowed_fds.size())
-    ctx->allowed_fds.set(fd, true);
+bool ensure_allowed_fd_capacity(ZygiskContext *ctx, int fd) {
+  if (ctx == nullptr || fd < 0)
+    return false;
+  const size_t need = static_cast<size_t>(fd) + 1U;
+  if (need <= ctx->allowed_fds.size())
+    return true;
+  if (fd >= 1048576)
+    return false;
+  size_t next = !ctx->allowed_fds.empty() ? ctx->allowed_fds.size() : 1024U;
+  while (next < need) {
+    if (next > SIZE_MAX / 2U) {
+      next = need;
+      break;
+    }
+    next *= 2U;
+  }
+  yukizygisk::CheckedBitmap grown;
+  if (!grown.try_reset(next))
+    return false;
+  const size_t old_size = ctx->allowed_fds.size();
+  for (size_t i = 0; i < old_size; ++i) {
+    if (ctx->allowed_fds[i])
+      grown.set(i, true);
+  }
+  ctx->allowed_fds.swap(grown);
+  return true;
+}
+
+bool mark_allowed(ZygiskContext *ctx, int fd) {
+  if (ctx == nullptr || fd < 0)
+    return true;
+  if (!ensure_allowed_fd_capacity(ctx, fd))
+    return false;
+  ctx->allowed_fds.set(fd, true);
+  return true;
 }
 
 bool set_fifo_ui_scheduler(int policy, int priority) {
@@ -644,6 +705,17 @@ bool set_fifo_ui_scheduler(int policy, int priority) {
   _exit(127);
 }
 
+bool parse_proc_fd_name(const char *name, int dfd, int &out_fd) {
+  if (name == nullptr || name[0] < '0' || name[0] > '9')
+    return false;
+  char *end = nullptr;
+  const long val = strtol(name, &end, 10);
+  if (end == nullptr || *end != '\0' || val < 0 || val > INT_MAX || val == dfd)
+    return false;
+  out_fd = static_cast<int>(val);
+  return true;
+}
+
 /* Real fork; child snapshots native fds. */
 void ctx_fork_pre(ZygiskContext *ctx, bool fifo_ui = false) {
   // An empty bitmap cannot represent a failed snapshot. Reserve it while
@@ -656,6 +728,11 @@ void ctx_fork_pre(ZygiskContext *ctx, bool fifo_ui = false) {
     return;
   }
   prepare_parent_pre_fork();
+  if (&android_fdsan_get_error_level != nullptr &&
+      &android_fdsan_set_error_level != nullptr) {
+    ctx->saved_fdsan_level = android_fdsan_get_error_level();
+    ctx->has_saved_fdsan_level = true;
+  }
   if (fifo_ui)
     set_fifo_ui_scheduler(SCHED_FIFO, 1);
   ctx->fork_attempted = true;
@@ -683,10 +760,14 @@ void ctx_fork_pre(ZygiskContext *ctx, bool fifo_ui = false) {
     return; // zygote
   if (DIR *d = opendir("/proc/self/fd")) {
     int dfd = dirfd(d);
-    while (dirent *e = readdir(d))
-      mark_allowed(ctx, atoi(e->d_name));
-    if (dfd >= 0 && static_cast<size_t>(dfd) < ctx->allowed_fds.size())
-      ctx->allowed_fds.set(dfd, false);
+    while (dirent *e = readdir(d)) {
+      int fd = -1;
+      if (parse_proc_fd_name(e->d_name, dfd, fd) && !mark_allowed(ctx, fd)) {
+        closedir(d);
+        ZLOGE("failed to record inherited file descriptor %d", fd);
+        _exit(127);
+      }
+    }
     closedir(d);
   }
 }
@@ -697,104 +778,310 @@ void reconcile_fifo_ui_scheduler(ZygiskContext *ctx, bool armed, bool enabled) {
     abort_fifo_ui_scheduler(ctx->env);
 }
 
-/* Drop inherited module fds. */
-int close_inherited_module_fds() {
+bool is_fd_exempted(const ZygiskContext *ctx, int fd) {
+  if (ctx == nullptr)
+    return false;
+  return std::find(ctx->exempted_fds.begin(), ctx->exempted_fds.end(), fd) !=
+             ctx->exempted_fds.end() ||
+         std::find(ctx->ignored_fds.begin(), ctx->ignored_fds.end(), fd) !=
+             ctx->ignored_fds.end();
+}
+
+bool ingest_fds_to_ignore(ZygiskContext *ctx) {
+  if (ctx == nullptr || ctx->pid != 0 || ctx->fds_to_ignore == nullptr ||
+      *ctx->fds_to_ignore == nullptr)
+    return true;
+  JNIEnv *env = ctx->env;
+  if (env == nullptr || env->ExceptionCheck())
+    return false;
+  jintArray old = *ctx->fds_to_ignore;
+  const jsize old_len = env->GetArrayLength(old);
+  if (env->ExceptionCheck() || old_len < 0)
+    return false;
+  ctx->ignored_fds.clear();
+  constexpr jsize kChunkSize = 64;
+  jint values[kChunkSize];
+  for (jsize offset = 0; offset < old_len;) {
+    const jsize count = std::min(kChunkSize, old_len - offset);
+    env->GetIntArrayRegion(old, offset, count, values);
+    if (env->ExceptionCheck())
+      return false;
+    for (jsize i = 0; i < count; ++i) {
+      const int fd = values[i];
+      if (fd < 0)
+        continue;
+      if (std::find(ctx->ignored_fds.begin(), ctx->ignored_fds.end(), fd) ==
+              ctx->ignored_fds.end() &&
+          !ctx->ignored_fds.try_push_back(fd))
+        return false;
+      if (!mark_allowed(ctx, fd))
+        return false;
+    }
+    offset += count;
+  }
+  return true;
+}
+
+bool redirect_fd_inplace(int src_fd, int dst_fd) {
+  if (src_fd < 0 || dst_fd < 0)
+    return false;
+  if (src_fd == dst_fd)
+    return true;
+  const int fd_flags = fcntl(dst_fd, F_GETFD);
+  const int dup_flags =
+      (fd_flags >= 0 && (fd_flags & FD_CLOEXEC) != 0) ? O_CLOEXEC : 0;
+  return dup3(src_fd, dst_fd, dup_flags) == dst_fd;
+}
+
+bool neutralize_child_fd(ZygiskContext *ctx, int fd, bool keep_slot = false) {
+  if (fd < 0 || is_fd_exempted(ctx, fd))
+    return false;
+  const uint64_t tag =
+#if defined(__ANDROID__)
+      android_fdsan_get_owner_tag(fd);
+#else
+      0;
+#endif
+  if (!keep_slot && tag == 0) {
+    if (close(fd) == 0 || errno == EBADF) {
+      if (ctx != nullptr && static_cast<size_t>(fd) < ctx->allowed_fds.size())
+        ctx->allowed_fds.set(fd, false);
+      return true;
+    }
+  }
+  int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+  if (null_fd < 0)
+    null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  if (null_fd < 0)
+    return false;
+  const bool ok = redirect_fd_inplace(null_fd, fd);
+  if (null_fd != fd)
+    close(null_fd);
+  if (!ok)
+    return false;
+  if (ctx != nullptr) {
+    if (!mark_allowed(ctx, fd))
+      return false;
+    if (ctx->fds_to_ignore != nullptr && !is_fd_exempted(ctx, fd))
+      (void)ctx->exempted_fds.try_push_back(fd);
+  }
+  return true;
+}
+
+bool is_system_partition_path(std::string_view path) {
+  if (ends_with(path, " (deleted)"))
+    return false;
+  constexpr std::string_view kPrefixes[] = {
+      "/system/", "/vendor/", "/product/", "/system_ext/",
+      "/odm/",    "/apex/",   "/oem/"};
+  for (const auto prefix : kPrefixes) {
+    if (path.size() > prefix.size() && path.substr(0, prefix.size()) == prefix)
+      return true;
+  }
+  return false;
+}
+
+/* Drop inherited module fds without tripping fdsan owners. */
+int close_inherited_module_fds(ZygiskContext *ctx) {
   DIR *d = opendir("/proc/self/fd");
   if (d == nullptr)
     return 0;
-  int dfd = dirfd(d);
+  const int dfd = dirfd(d);
   int closed = 0;
-  char target[256];
+  char target[PATH_MAX];
   for (dirent *e; (e = readdir(d)) != nullptr;) {
-    int fd = atoi(e->d_name);
-    if (fd < 0 || fd == dfd)
+    int fd = -1;
+    if (!parse_proc_fd_name(e->d_name, dfd, fd))
       continue;
-    ssize_t n = readlinkat(dfd, e->d_name, target, sizeof(target) - 1);
-    if (n <= 0)
+    const ssize_t n = readlinkat(dfd, e->d_name, target, sizeof(target) - 1);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(target) - 1)
       continue;
     target[n] = '\0';
-    if (strstr(target, "/data/adb/modules") != nullptr) {
-      close(fd);
+    if (strstr(target, "/data/adb/modules") != nullptr &&
+        neutralize_child_fd(ctx, fd, true))
       ++closed;
-    }
   }
   closedir(d);
   return closed;
 }
 
-/* Apply exemptFd and close non-native fds in the child. */
-bool ctx_sanitize_fds(ZygiskContext *ctx) {
+/* Rebind overlaid system files or neutralize missing overlay files after
+ * entering the clean mount namespace. */
+void reconcile_clean_mount_ns_fds(ZygiskContext *ctx) {
+  DIR *d = opendir("/proc/self/fd");
+  if (d == nullptr)
+    return;
+  const int dfd = dirfd(d);
+  char target[PATH_MAX];
+  for (dirent *e; (e = readdir(d)) != nullptr;) {
+    int fd = -1;
+    if (!parse_proc_fd_name(e->d_name, dfd, fd))
+      continue;
+    if (is_fd_exempted(ctx, fd))
+      continue;
+    const ssize_t n = readlinkat(dfd, e->d_name, target, sizeof(target) - 1);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(target) - 1)
+      continue;
+    target[n] = '\0';
+    const std::string_view path(target, static_cast<size_t>(n));
+    if (path.find("/data/adb/modules") != std::string_view::npos) {
+      (void)neutralize_child_fd(ctx, fd, true);
+      continue;
+    }
+    if (!is_system_partition_path(path))
+      continue;
+    const int fl = fcntl(fd, F_GETFL);
+    if (fl < 0)
+      continue;
+    const bool is_path_fd = (fl & O_PATH) != 0;
+    if (!is_path_fd && (fl & O_ACCMODE) != O_RDONLY)
+      continue;
+    struct stat fd_st{};
+    if (fstat(fd, &fd_st) != 0)
+      continue;
+    if (!is_path_fd && !S_ISREG(fd_st.st_mode))
+      continue;
+    struct stat clean_st{};
+    if (stat(target, &clean_st) == 0) {
+      if (clean_st.st_dev == fd_st.st_dev && clean_st.st_ino == fd_st.st_ino)
+        continue;
+      bool rebound = false;
+      if (is_path_fd) {
+        if ((clean_st.st_mode & S_IFMT) == (fd_st.st_mode & S_IFMT)) {
+          const int clean_fd = open(target, O_PATH | O_CLOEXEC);
+          if (clean_fd >= 0) {
+            struct stat reopened_st{};
+            if (fstat(clean_fd, &reopened_st) == 0 &&
+                (reopened_st.st_mode & S_IFMT) == (fd_st.st_mode & S_IFMT)) {
+              rebound = redirect_fd_inplace(clean_fd, fd);
+            }
+            if (clean_fd != fd)
+              close(clean_fd);
+          }
+        }
+        if (rebound && ctx != nullptr && ctx->fds_to_ignore != nullptr &&
+            !is_fd_exempted(ctx, fd)) {
+          (void)mark_allowed(ctx, fd);
+          (void)ctx->exempted_fds.try_push_back(fd);
+        }
+      } else if (S_ISREG(clean_st.st_mode)) {
+        const off64_t off = lseek64(fd, 0, SEEK_CUR);
+        const int clean_fd =
+            open(target, O_RDONLY | O_CLOEXEC | (fl & O_NONBLOCK));
+        if (clean_fd >= 0) {
+          struct stat reopened_st{};
+          const bool ok_type = fstat(clean_fd, &reopened_st) == 0 &&
+                               S_ISREG(reopened_st.st_mode);
+          const bool ok_off =
+              off >= 0 && (off == 0 || lseek64(clean_fd, off, SEEK_SET) == off);
+          if (ok_type && ok_off)
+            rebound = redirect_fd_inplace(clean_fd, fd);
+          if (clean_fd != fd)
+            close(clean_fd);
+        }
+      }
+      if (!rebound)
+        (void)neutralize_child_fd(ctx, fd, true);
+    } else if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP) {
+      (void)neutralize_child_fd(ctx, fd, true);
+    }
+  }
+  closedir(d);
+}
+
+bool append_exempted_fds_delta(ZygiskContext *ctx, size_t start_index) {
   if (ctx->pid != 0)
     return true;
   JNIEnv *env = ctx->env;
   if (env == nullptr || env->ExceptionCheck())
     return false;
+  if (ctx->fds_to_ignore == nullptr)
+    return true;
 
-  if (ctx->fds_to_ignore != nullptr) {
-    jintArray old = *ctx->fds_to_ignore;
-    const jsize old_len = old != nullptr ? env->GetArrayLength(old) : 0;
-    if (old != nullptr && env->ExceptionCheck())
-      return false;
-    if (old_len < 0 ||
-        ctx->exempted_fds.size() > static_cast<size_t>(INT_MAX - old_len)) {
-      ZLOGE("JNI descriptor array is too large");
-      return false;
-    }
-    jintArray merged = nullptr;
-    if (!ctx->exempted_fds.empty()) {
-      merged = env->NewIntArray(
-          static_cast<jsize>(old_len + ctx->exempted_fds.size()));
-      if (merged == nullptr || env->ExceptionCheck()) {
-        if (merged != nullptr)
-          env->DeleteLocalRef(merged);
-        return false;
-      }
-    }
-    const auto failed = [&]() {
+  const size_t total_exempt = ctx->exempted_fds.size();
+  const size_t delta =
+      start_index < total_exempt ? total_exempt - start_index : 0U;
+  jintArray old = *ctx->fds_to_ignore;
+  const jsize old_len = old != nullptr ? env->GetArrayLength(old) : 0;
+  if (old != nullptr && env->ExceptionCheck())
+    return false;
+  if (old_len < 0 || delta > static_cast<size_t>(INT_MAX - old_len)) {
+    ZLOGE("JNI descriptor array is too large");
+    return false;
+  }
+  jintArray merged = nullptr;
+  if (delta > 0U) {
+    merged = env->NewIntArray(static_cast<jsize>(old_len + delta));
+    if (merged == nullptr || env->ExceptionCheck()) {
       if (merged != nullptr)
         env->DeleteLocalRef(merged);
       return false;
-    };
-    constexpr jsize kChunkSize = 64;
-    jint values[kChunkSize];
-    for (jsize offset = 0; offset < old_len;) {
-      const jsize count = std::min(kChunkSize, old_len - offset);
-      env->GetIntArrayRegion(old, offset, count, values);
-      if (env->ExceptionCheck())
-        return failed();
-      if (merged != nullptr) {
-        env->SetIntArrayRegion(merged, offset, count, values);
-        if (env->ExceptionCheck())
-          return failed();
-      }
-      for (jsize i = 0; i < count; ++i)
-        mark_allowed(ctx, values[i]);
-      offset += count;
-    }
-    if (merged != nullptr) {
-      env->SetIntArrayRegion(merged, old_len,
-                             static_cast<jsize>(ctx->exempted_fds.size()),
-                             ctx->exempted_fds.data());
-      if (env->ExceptionCheck())
-        return failed();
-      for (int fd : ctx->exempted_fds)
-        mark_allowed(ctx, fd);
-      *ctx->fds_to_ignore = merged;
     }
   }
+  const auto failed = [&]() {
+    if (merged != nullptr)
+      env->DeleteLocalRef(merged);
+    return false;
+  };
+  constexpr jsize kChunkSize = 64;
+  jint values[kChunkSize];
+  for (jsize offset = 0; offset < old_len;) {
+    const jsize count = std::min(kChunkSize, old_len - offset);
+    env->GetIntArrayRegion(old, offset, count, values);
+    if (env->ExceptionCheck())
+      return failed();
+    if (merged != nullptr) {
+      env->SetIntArrayRegion(merged, offset, count, values);
+      if (env->ExceptionCheck())
+        return failed();
+    }
+    for (jsize i = 0; i < count; ++i) {
+      if (!mark_allowed(ctx, values[i]))
+        return failed();
+    }
+    offset += count;
+  }
+  if (merged != nullptr) {
+    env->SetIntArrayRegion(merged, old_len, static_cast<jsize>(delta),
+                           ctx->exempted_fds.data() + start_index);
+    if (env->ExceptionCheck())
+      return failed();
+    for (size_t i = start_index; i < total_exempt; ++i) {
+      if (!mark_allowed(ctx, ctx->exempted_fds[i]))
+        return failed();
+    }
+    *ctx->fds_to_ignore = merged;
+  }
+  return true;
+}
+
+bool merge_exempted_fds(ZygiskContext *ctx) {
+  return append_exempted_fds_delta(ctx, 0U);
+}
+
+/* Apply exemptFd and neutralize non-native fds in the child. */
+bool ctx_sanitize_fds(ZygiskContext *ctx) {
+  if (ctx->pid != 0)
+    return true;
+  const size_t merged_exempt_count = ctx->exempted_fds.size();
+  if (!merge_exempted_fds(ctx))
+    return false;
 
   if (DIR *d = opendir("/proc/self/fd")) {
     int dfd = dirfd(d);
     while (dirent *e = readdir(d)) {
-      int fd = atoi(e->d_name);
-      if (fd < 0 || fd == dfd)
+      int fd = -1;
+      if (!parse_proc_fd_name(e->d_name, dfd, fd))
         continue;
       if (static_cast<size_t>(fd) >= ctx->allowed_fds.size() ||
           !ctx->allowed_fds[fd])
-        close(fd);
+        (void)neutralize_child_fd(ctx, fd);
     }
     closedir(d);
   }
+  if (ctx->exempted_fds.size() > merged_exempt_count &&
+      !append_exempted_fds_delta(ctx, merged_exempt_count))
+    return false;
   return true;
 }
 
@@ -807,17 +1094,104 @@ void ctx_sanitize_fds_or_exit(ZygiskContext *ctx) {
   }
 }
 
+void merge_exempted_fds_or_exit(ZygiskContext *ctx) {
+  if (!ctx->exempted_fds.empty() && !merge_exempted_fds(ctx)) {
+    ZLOGE("failed to update ignored child file descriptors");
+    _exit(127);
+  }
+}
+
+void prepare_forked_app_child(JNIEnv *env, ZygiskContext &ctx,
+                              zygisk::AppSpecializeArgs &args, jint &uid,
+                              jint orig_uid, jint *cgroup_uid,
+                              jstring nice_name, jboolean is_child_zygote,
+                              bool &can_unmap, bool &run_modules) {
+  can_unmap = ctx.pid == 0 && (!is_child_zygote ||
+                               yz_app_zygote_can_unmap(env, nice_name, uid));
+  run_modules = ctx.pid == 0 && !is_isolated(uid) && !is_child_zygote;
+  const int decision = forked_decision(ctx.pid == 0, uid);
+  if (decision == 2)
+    run_modules = false;
+  if (run_modules) {
+    if (!ingest_fds_to_ignore(&ctx)) {
+      ZLOGE("failed to ingest ignored file descriptors");
+      _exit(127);
+    }
+    zygisk_load_modules(env);
+    zygisk_run_app_pre(&args);
+    if (cgroup_uid != nullptr && uid != orig_uid && *cgroup_uid == orig_uid)
+      *cgroup_uid = uid;
+    if (!ingest_fds_to_ignore(&ctx)) {
+      ZLOGE("failed to refresh ignored file descriptors");
+      _exit(127);
+    }
+    ctx_sanitize_fds_or_exit(&ctx);
+  } else if (ctx.pid == 0) {
+    if (!ingest_fds_to_ignore(&ctx)) {
+      ZLOGE("failed to ingest ignored file descriptors");
+      _exit(127);
+    }
+    if (can_unmap)
+      zygisk_discard_preloaded_modules();
+    close_inherited_module_fds(&ctx);
+  }
+  if (ctx.pid == 0 && prepare_app_child_mount_clean(uid)) {
+    const size_t exempted_before_reconcile = ctx.exempted_fds.size();
+    reconcile_clean_mount_ns_fds(&ctx);
+    if (run_modules && ctx.exempted_fds.size() > exempted_before_reconcile &&
+        !append_exempted_fds_delta(&ctx, exempted_before_reconcile)) {
+      ZLOGE("failed to update reconciled child file descriptors");
+      _exit(127);
+    }
+  }
+  if (!run_modules && ctx.pid == 0)
+    merge_exempted_fds_or_exit(&ctx);
+}
+
+void prepare_specialized_app_child(JNIEnv *env, ZygiskContext &ctx,
+                                   zygisk::AppSpecializeArgs &args, jint &uid,
+                                   jint orig_uid, jint *cgroup_uid,
+                                   jstring nice_name, jboolean is_child_zygote,
+                                   bool &can_unmap, bool &run_modules) {
+  run_modules = !is_isolated(uid) && !is_child_zygote;
+  can_unmap = !is_child_zygote || yz_app_zygote_can_unmap(env, nice_name, uid);
+  const int decision = forked_decision(true, uid);
+  if (decision == 2)
+    run_modules = false;
+  if (run_modules) {
+    zygisk_load_modules(env);
+    zygisk_run_app_pre(&args);
+    if (cgroup_uid != nullptr && uid != orig_uid && *cgroup_uid == orig_uid)
+      *cgroup_uid = uid;
+    if (env == nullptr || env->ExceptionCheck()) {
+      ZLOGE("aborting child after USAP pre-specialize JNI failure");
+      _exit(127);
+    }
+  } else {
+    if (can_unmap)
+      zygisk_discard_preloaded_modules();
+    close_inherited_module_fds(&ctx);
+  }
+  if (prepare_app_child_mount_clean(uid))
+    reconcile_clean_mount_ns_fds(&ctx);
+}
+
 /* Replacement zygote natives. */
 enum ZygoteMethodIndex : size_t {
   kForkLegacy,
   kForkFifo,
   kForkSysprop,
   kForkCgroup,
+  kForkGrapheneFifo,
+  kForkGrapheneCgroup,
   kSpecializeLegacy,
   kSpecializeSysprop,
+  kSpecializeGrapheneSysprop,
   kSpecializeCgroup,
+  kSpecializeGrapheneCgroup,
   kForkSystemServer,
   kInitNativeState,
+  kInitNativeStateGraphene,
   kNativeZygoteInit,
   kZygoteMethodCount,
 };
@@ -827,7 +1201,7 @@ bool g_zygote_uses_fallback = false;
 bool g_zygote_primary = false;
 
 #if defined(__aarch64__) || defined(__arm__)
-static_assert(kZygoteMethodCount == 10, "jni_entry.S provides ten stubs");
+static_assert(kZygoteMethodCount == 15, "jni_entry.S provides fifteen stubs");
 /* Installed through RegisterNatives so the caller context is captured. */
 void *const kYzJniEntryTable[kZygoteMethodCount] = {
     reinterpret_cast<void *>(yz_jni_entry_0),
@@ -840,6 +1214,11 @@ void *const kYzJniEntryTable[kZygoteMethodCount] = {
     reinterpret_cast<void *>(yz_jni_entry_7),
     reinterpret_cast<void *>(yz_jni_entry_8),
     reinterpret_cast<void *>(yz_jni_entry_9),
+    reinterpret_cast<void *>(yz_jni_entry_10),
+    reinterpret_cast<void *>(yz_jni_entry_11),
+    reinterpret_cast<void *>(yz_jni_entry_12),
+    reinterpret_cast<void *>(yz_jni_entry_13),
+    reinterpret_cast<void *>(yz_jni_entry_14),
 };
 #endif
 
@@ -858,6 +1237,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              jobjectArray pkg_data_info_list,
              jobjectArray allowlisted_data_info, jboolean mount_data_dirs,
              jboolean mount_storage_dirs) -> jint {
+           const jint orig_uid = uid;
            zygisk::AppSpecializeArgs args(
                uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
                nice_name, instruction_set, app_data_dir);
@@ -873,33 +1253,23 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            ctx.fds_to_ignore = &fds_to_ignore;
            ctx.child_zygote = &is_child_zygote;
            g_ctx = &ctx;
-           ctx_fork_pre(&ctx); // real fork; child snapshots fds
+           ctx_fork_pre(&ctx);
            ScopedIoacGuard pre_guard(ctx.pid == 0);
-           const bool can_unmap =
-               ctx.pid == 0 && (!is_child_zygote ||
-                                yz_app_zygote_can_unmap(env, nice_name, uid));
-           bool run_modules =
-               ctx.pid == 0 && !is_isolated(uid) && !is_child_zygote;
-           int decision = forked_decision(ctx.pid == 0, uid);
-           if (decision == 2) // denylist + force mode: do not inject
-             run_modules = false;
-           if (run_modules) {
-             zygisk_load_modules(env); // dlopen + onLoad here, in the child
-             zygisk_run_app_pre(&args);
-             ctx_sanitize_fds_or_exit(&ctx);
-           } else if (ctx.pid == 0) {
-             if (can_unmap)
-               zygisk_discard_preloaded_modules();
-             close_inherited_module_fds();
-           }
-           if (ctx.pid == 0)
-             prepare_app_child_mount_clean(uid);
+           bool can_unmap = false;
+           bool run_modules = false;
+           prepare_forked_app_child(env, ctx, args, uid, orig_uid, nullptr,
+                                    nice_name, is_child_zygote, can_unmap,
+                                    run_modules);
            auto orig = reinterpret_cast<jint (*)(
                JNIEnv *, jclass, jint, jint, jintArray, jint, jobjectArray,
                jint, jstring, jstring, jintArray, jintArray, jboolean, jstring,
                jstring, jboolean, jobjectArray, jobjectArray, jboolean,
                jboolean)>(g_zygote_methods[kForkLegacy].fnPtr);
            pre_guard.restore();
+           if (ctx.pid == 0 && ctx.has_saved_fdsan_level &&
+               &android_fdsan_set_error_level != nullptr) {
+             android_fdsan_set_error_level(ctx.saved_fdsan_level);
+           }
            ctx.intercept_runtime_fork = true;
            jint pid =
                orig(env, clazz, uid, gid, gids, runtime_flags, rlimits,
@@ -913,8 +1283,6 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_run_app_post(env, &args);
            if (ctx.pid == 0)
              finish_app_child(env, can_unmap, is_isolated(uid));
-           if (is_child_zygote && ctx.pid == 0)
-             close_inherited_module_fds();
            g_ctx = nullptr;
            return pid;
          })},
@@ -931,6 +1299,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              jobjectArray allowlisted_data_info, jboolean mount_data_dirs,
              jboolean mount_storage_dirs,
              jboolean mount_sysprop_overrides) -> jint {
+           const jint orig_uid = uid;
            zygisk::AppSpecializeArgs args(
                uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
                nice_name, instruction_set, app_data_dir);
@@ -951,25 +1320,11 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
                is_top_app == JNI_TRUE && use_fifo_ui == JNI_TRUE;
            ctx_fork_pre(&ctx, fifo_ui);
            ScopedIoacGuard pre_guard(ctx.pid == 0);
-           const bool can_unmap =
-               ctx.pid == 0 && (!is_child_zygote ||
-                                yz_app_zygote_can_unmap(env, nice_name, uid));
-           bool run_modules =
-               ctx.pid == 0 && !is_isolated(uid) && !is_child_zygote;
-           int decision = forked_decision(ctx.pid == 0, uid);
-           if (decision == 2)
-             run_modules = false;
-           if (run_modules) {
-             zygisk_load_modules(env);
-             zygisk_run_app_pre(&args);
-             ctx_sanitize_fds_or_exit(&ctx);
-           } else if (ctx.pid == 0) {
-             if (can_unmap)
-               zygisk_discard_preloaded_modules();
-             close_inherited_module_fds();
-           }
-           if (ctx.pid == 0)
-             prepare_app_child_mount_clean(uid);
+           bool can_unmap = false;
+           bool run_modules = false;
+           prepare_forked_app_child(env, ctx, args, uid, orig_uid, nullptr,
+                                    nice_name, is_child_zygote, can_unmap,
+                                    run_modules);
            reconcile_fifo_ui_scheduler(&ctx, fifo_ui,
                                        is_top_app == JNI_TRUE &&
                                            use_fifo_ui == JNI_TRUE);
@@ -980,6 +1335,10 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
                jboolean, jboolean, jboolean)>(
                g_zygote_methods[kForkFifo].fnPtr);
            pre_guard.restore();
+           if (ctx.pid == 0 && ctx.has_saved_fdsan_level &&
+               &android_fdsan_set_error_level != nullptr) {
+             android_fdsan_set_error_level(ctx.saved_fdsan_level);
+           }
            ctx.intercept_runtime_fork = true;
            jint pid = orig(
                env, clazz, uid, gid, gids, runtime_flags, rlimits,
@@ -993,8 +1352,6 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_run_app_post(env, &args);
            if (ctx.pid == 0)
              finish_app_child(env, can_unmap, is_isolated(uid));
-           if (is_child_zygote && ctx.pid == 0)
-             close_inherited_module_fds();
            g_ctx = nullptr;
            return pid;
          })},
@@ -1011,6 +1368,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              jobjectArray allowlisted_data_info, jboolean mount_data_dirs,
              jboolean mount_storage_dirs,
              jboolean mount_sysprop_overrides) -> jint {
+           const jint orig_uid = uid;
            zygisk::AppSpecializeArgs args(
                uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
                nice_name, instruction_set, app_data_dir);
@@ -1027,33 +1385,23 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            ctx.fds_to_ignore = &fds_to_ignore;
            ctx.child_zygote = &is_child_zygote;
            g_ctx = &ctx;
-           ctx_fork_pre(&ctx); // real fork; child snapshots fds
+           ctx_fork_pre(&ctx);
            ScopedIoacGuard pre_guard(ctx.pid == 0);
-           const bool can_unmap =
-               ctx.pid == 0 && (!is_child_zygote ||
-                                yz_app_zygote_can_unmap(env, nice_name, uid));
-           bool run_modules =
-               ctx.pid == 0 && !is_isolated(uid) && !is_child_zygote;
-           int decision = forked_decision(ctx.pid == 0, uid);
-           if (decision == 2) // denylist + force mode: do not inject
-             run_modules = false;
-           if (run_modules) {
-             zygisk_load_modules(env); // dlopen + onLoad here, in the child
-             zygisk_run_app_pre(&args);
-             ctx_sanitize_fds_or_exit(&ctx);
-           } else if (ctx.pid == 0) {
-             if (can_unmap)
-               zygisk_discard_preloaded_modules();
-             close_inherited_module_fds(); // isolated: drop inherited leaks
-           }
-           if (ctx.pid == 0)
-             prepare_app_child_mount_clean(uid);
+           bool can_unmap = false;
+           bool run_modules = false;
+           prepare_forked_app_child(env, ctx, args, uid, orig_uid, nullptr,
+                                    nice_name, is_child_zygote, can_unmap,
+                                    run_modules);
            auto orig = reinterpret_cast<jint (*)(
                JNIEnv *, jclass, jint, jint, jintArray, jint, jobjectArray,
                jint, jstring, jstring, jintArray, jintArray, jboolean, jstring,
                jstring, jboolean, jobjectArray, jobjectArray, jboolean,
                jboolean, jboolean)>(g_zygote_methods[kForkSysprop].fnPtr);
            pre_guard.restore();
+           if (ctx.pid == 0 && ctx.has_saved_fdsan_level &&
+               &android_fdsan_set_error_level != nullptr) {
+             android_fdsan_set_error_level(ctx.saved_fdsan_level);
+           }
            ctx.intercept_runtime_fork = true;
            jint pid = orig(env, clazz, uid, gid, gids, runtime_flags, rlimits,
                            mount_external, se_info, nice_name, fds_to_close,
@@ -1067,8 +1415,6 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_run_app_post(env, &args);
            if (ctx.pid == 0)
              finish_app_child(env, can_unmap, is_isolated(uid));
-           if (is_child_zygote && ctx.pid == 0)
-             close_inherited_module_fds();
            g_ctx = nullptr;
            return pid;
          })},
@@ -1086,6 +1432,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              jobjectArray allowlisted_data_info, jboolean mount_data_dirs,
              jboolean mount_storage_dirs,
              jboolean mount_sysprop_overrides) -> jint {
+           const jint orig_uid = uid;
            zygisk::AppSpecializeArgs args(
                uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
                nice_name, instruction_set, app_data_dir);
@@ -1106,25 +1453,11 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
                is_top_app == JNI_TRUE && use_fifo_ui == JNI_TRUE;
            ctx_fork_pre(&ctx, fifo_ui);
            ScopedIoacGuard pre_guard(ctx.pid == 0);
-           const bool can_unmap =
-               ctx.pid == 0 && (!is_child_zygote ||
-                                yz_app_zygote_can_unmap(env, nice_name, uid));
-           bool run_modules =
-               ctx.pid == 0 && !is_isolated(uid) && !is_child_zygote;
-           int decision = forked_decision(ctx.pid == 0, uid);
-           if (decision == 2)
-             run_modules = false;
-           if (run_modules) {
-             zygisk_load_modules(env);
-             zygisk_run_app_pre(&args);
-             ctx_sanitize_fds_or_exit(&ctx);
-           } else if (ctx.pid == 0) {
-             if (can_unmap)
-               zygisk_discard_preloaded_modules();
-             close_inherited_module_fds();
-           }
-           if (ctx.pid == 0)
-             prepare_app_child_mount_clean(uid);
+           bool can_unmap = false;
+           bool run_modules = false;
+           prepare_forked_app_child(env, ctx, args, uid, orig_uid, &cgroup_uid,
+                                    nice_name, is_child_zygote, can_unmap,
+                                    run_modules);
            reconcile_fifo_ui_scheduler(&ctx, fifo_ui,
                                        is_top_app == JNI_TRUE &&
                                            use_fifo_ui == JNI_TRUE);
@@ -1135,6 +1468,10 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
                jobjectArray, jboolean, jboolean, jboolean)>(
                g_zygote_methods[kForkCgroup].fnPtr);
            pre_guard.restore();
+           if (ctx.pid == 0 && ctx.has_saved_fdsan_level &&
+               &android_fdsan_set_error_level != nullptr) {
+             android_fdsan_set_error_level(ctx.saved_fdsan_level);
+           }
            ctx.intercept_runtime_fork = true;
            jint pid = orig(
                env, clazz, uid, cgroup_uid, gid, gids, runtime_flags, rlimits,
@@ -1148,8 +1485,147 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              zygisk_run_app_post(env, &args);
            if (ctx.pid == 0)
              finish_app_child(env, can_unmap, is_isolated(uid));
-           if (is_child_zygote && ctx.pid == 0)
-             close_inherited_module_fds();
+           g_ctx = nullptr;
+           return pid;
+         })},
+    {"nativeForkAndSpecialize",
+     "([JII[II[[IILjava/lang/String;Ljava/lang/String;[I[IZLjava/lang/String;"
+     "Ljava/lang/String;ZZ[Ljava/lang/String;[Ljava/lang/String;ZZZ)I",
+     reinterpret_cast<void *>(
+         +[](JNIEnv *env, jclass clazz, jlongArray extra_args, jint uid,
+             jint gid, jintArray gids, jint runtime_flags, jobjectArray rlimits,
+             jint mount_external, jstring se_info, jstring nice_name,
+             jintArray fds_to_close, jintArray fds_to_ignore,
+             jboolean is_child_zygote, jstring instruction_set,
+             jstring app_data_dir, jboolean is_top_app, jboolean use_fifo_ui,
+             jobjectArray pkg_data_info_list,
+             jobjectArray allowlisted_data_info, jboolean mount_data_dirs,
+             jboolean mount_storage_dirs,
+             jboolean mount_sysprop_overrides) -> jint {
+           const jint orig_uid = uid;
+           zygisk::AppSpecializeArgs args(
+               uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
+               nice_name, instruction_set, app_data_dir);
+           args.fds_to_ignore = &fds_to_ignore;
+           args.is_child_zygote = &is_child_zygote;
+           args.is_top_app = &is_top_app;
+           args.pkg_data_info_list = &pkg_data_info_list;
+           args.whitelisted_data_info_list = &allowlisted_data_info;
+           args.mount_data_dirs = &mount_data_dirs;
+           args.mount_storage_dirs = &mount_storage_dirs;
+           args.mount_sysprop_overrides = &mount_sysprop_overrides;
+           ZygiskContext ctx;
+           ctx.env = env;
+           ctx.fds_to_ignore = &fds_to_ignore;
+           ctx.child_zygote = &is_child_zygote;
+           g_ctx = &ctx;
+           const bool fifo_ui =
+               is_top_app == JNI_TRUE && use_fifo_ui == JNI_TRUE;
+           ctx_fork_pre(&ctx, fifo_ui);
+           ScopedIoacGuard pre_guard(ctx.pid == 0);
+           bool can_unmap = false;
+           bool run_modules = false;
+           prepare_forked_app_child(env, ctx, args, uid, orig_uid, nullptr,
+                                    nice_name, is_child_zygote, can_unmap,
+                                    run_modules);
+           reconcile_fifo_ui_scheduler(&ctx, fifo_ui,
+                                       is_top_app == JNI_TRUE &&
+                                           use_fifo_ui == JNI_TRUE);
+           auto orig = reinterpret_cast<jint (*)(
+               JNIEnv *, jclass, jlongArray, jint, jint, jintArray, jint,
+               jobjectArray, jint, jstring, jstring, jintArray, jintArray,
+               jboolean, jstring, jstring, jboolean, jboolean, jobjectArray,
+               jobjectArray, jboolean, jboolean, jboolean)>(
+               g_zygote_methods[kForkGrapheneFifo].fnPtr);
+           pre_guard.restore();
+           if (ctx.pid == 0 && ctx.has_saved_fdsan_level &&
+               &android_fdsan_set_error_level != nullptr) {
+             android_fdsan_set_error_level(ctx.saved_fdsan_level);
+           }
+           ctx.intercept_runtime_fork = true;
+           jint pid = orig(
+               env, clazz, extra_args, uid, gid, gids, runtime_flags, rlimits,
+               mount_external, se_info, nice_name, fds_to_close, fds_to_ignore,
+               is_child_zygote, instruction_set, app_data_dir, is_top_app,
+               use_fifo_ui, pkg_data_info_list, allowlisted_data_info,
+               mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides);
+           ctx.intercept_runtime_fork = false;
+           ScopedIoacGuard post_guard(ctx.pid == 0);
+           if (run_modules)
+             zygisk_run_app_post(env, &args);
+           if (ctx.pid == 0)
+             finish_app_child(env, can_unmap, is_isolated(uid));
+           g_ctx = nullptr;
+           return pid;
+         })},
+    {"nativeForkAndSpecialize",
+     "([JIII[II[[IILjava/lang/String;Ljava/lang/String;[I[IZLjava/lang/String;"
+     "Ljava/lang/String;ZZ[Ljava/lang/String;[Ljava/lang/String;ZZZ)I",
+     reinterpret_cast<void *>(
+         +[](JNIEnv *env, jclass clazz, jlongArray extra_args, jint uid,
+             jint cgroup_uid, jint gid, jintArray gids, jint runtime_flags,
+             jobjectArray rlimits, jint mount_external, jstring se_info,
+             jstring nice_name, jintArray fds_to_close, jintArray fds_to_ignore,
+             jboolean is_child_zygote, jstring instruction_set,
+             jstring app_data_dir, jboolean is_top_app, jboolean use_fifo_ui,
+             jobjectArray pkg_data_info_list,
+             jobjectArray allowlisted_data_info, jboolean mount_data_dirs,
+             jboolean mount_storage_dirs,
+             jboolean mount_sysprop_overrides) -> jint {
+           const jint orig_uid = uid;
+           zygisk::AppSpecializeArgs args(
+               uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
+               nice_name, instruction_set, app_data_dir);
+           args.fds_to_ignore = &fds_to_ignore;
+           args.is_child_zygote = &is_child_zygote;
+           args.is_top_app = &is_top_app;
+           args.pkg_data_info_list = &pkg_data_info_list;
+           args.whitelisted_data_info_list = &allowlisted_data_info;
+           args.mount_data_dirs = &mount_data_dirs;
+           args.mount_storage_dirs = &mount_storage_dirs;
+           args.mount_sysprop_overrides = &mount_sysprop_overrides;
+           ZygiskContext ctx;
+           ctx.env = env;
+           ctx.fds_to_ignore = &fds_to_ignore;
+           ctx.child_zygote = &is_child_zygote;
+           g_ctx = &ctx;
+           const bool fifo_ui =
+               is_top_app == JNI_TRUE && use_fifo_ui == JNI_TRUE;
+           ctx_fork_pre(&ctx, fifo_ui);
+           ScopedIoacGuard pre_guard(ctx.pid == 0);
+           bool can_unmap = false;
+           bool run_modules = false;
+           prepare_forked_app_child(env, ctx, args, uid, orig_uid, &cgroup_uid,
+                                    nice_name, is_child_zygote, can_unmap,
+                                    run_modules);
+           reconcile_fifo_ui_scheduler(&ctx, fifo_ui,
+                                       is_top_app == JNI_TRUE &&
+                                           use_fifo_ui == JNI_TRUE);
+           auto orig = reinterpret_cast<jint (*)(
+               JNIEnv *, jclass, jlongArray, jint, jint, jint, jintArray, jint,
+               jobjectArray, jint, jstring, jstring, jintArray, jintArray,
+               jboolean, jstring, jstring, jboolean, jboolean, jobjectArray,
+               jobjectArray, jboolean, jboolean, jboolean)>(
+               g_zygote_methods[kForkGrapheneCgroup].fnPtr);
+           pre_guard.restore();
+           if (ctx.pid == 0 && ctx.has_saved_fdsan_level &&
+               &android_fdsan_set_error_level != nullptr) {
+             android_fdsan_set_error_level(ctx.saved_fdsan_level);
+           }
+           ctx.intercept_runtime_fork = true;
+           jint pid =
+               orig(env, clazz, extra_args, uid, cgroup_uid, gid, gids,
+                    runtime_flags, rlimits, mount_external, se_info, nice_name,
+                    fds_to_close, fds_to_ignore, is_child_zygote,
+                    instruction_set, app_data_dir, is_top_app, use_fifo_ui,
+                    pkg_data_info_list, allowlisted_data_info, mount_data_dirs,
+                    mount_storage_dirs, mount_sysprop_overrides);
+           ctx.intercept_runtime_fork = false;
+           ScopedIoacGuard post_guard(ctx.pid == 0);
+           if (run_modules)
+             zygisk_run_app_post(env, &args);
+           if (ctx.pid == 0)
+             finish_app_child(env, can_unmap, is_isolated(uid));
            g_ctx = nullptr;
            return pid;
          })},
@@ -1165,6 +1641,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              jobjectArray pkg_data_info_list,
              jobjectArray allowlisted_data_info, jboolean mount_data_dirs,
              jboolean mount_storage_dirs) -> void {
+           const jint orig_uid = uid;
            zygisk::AppSpecializeArgs args(
                uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
                nice_name, instruction_set, app_data_dir);
@@ -1181,23 +1658,11 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            g_ctx = &ctx;
            enter_child_log_mode();
            ScopedIoacGuard pre_guard(true);
-           bool run_modules = !is_isolated(uid) && !is_child_zygote;
-           const bool can_unmap =
-               !is_child_zygote || yz_app_zygote_can_unmap(env, nice_name, uid);
-           int decision = forked_decision(true, uid);
-           if (decision == 2) // denylist + force mode: do not inject
-             run_modules = false;
-           if (run_modules) {
-             zygisk_load_modules(env);
-             zygisk_run_app_pre(&args);
-             if (env == nullptr || env->ExceptionCheck()) {
-               ZLOGE("aborting child after USAP pre-specialize JNI failure");
-               _exit(127);
-             }
-           } else if (can_unmap) {
-             zygisk_discard_preloaded_modules();
-           }
-           prepare_app_child_mount_clean(uid);
+           bool can_unmap = false;
+           bool run_modules = false;
+           prepare_specialized_app_child(env, ctx, args, uid, orig_uid, nullptr,
+                                         nice_name, is_child_zygote, can_unmap,
+                                         run_modules);
            pre_guard.restore();
            reinterpret_cast<void (*)(
                JNIEnv *, jclass, jint, jint, jintArray, jint, jobjectArray,
@@ -1211,8 +1676,8 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            ScopedIoacGuard post_guard(true);
            if (run_modules)
              zygisk_run_app_post(env, &args);
-           g_ctx = nullptr;
            finish_app_child(env, can_unmap, is_isolated(uid));
+           g_ctx = nullptr;
          })},
     {"nativeSpecializeAppProcess",
      "(II[II[[IILjava/lang/String;Ljava/lang/String;ZLjava/lang/String;"
@@ -1226,6 +1691,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              jobjectArray allowlisted_data_info, jboolean mount_data_dirs,
              jboolean mount_storage_dirs,
              jboolean mount_sysprop_overrides) -> void {
+           const jint orig_uid = uid;
            zygisk::AppSpecializeArgs args(
                uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
                nice_name, instruction_set, app_data_dir);
@@ -1243,23 +1709,11 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            g_ctx = &ctx;
            enter_child_log_mode();
            ScopedIoacGuard pre_guard(true);
-           bool run_modules = !is_isolated(uid) && !is_child_zygote;
-           const bool can_unmap =
-               !is_child_zygote || yz_app_zygote_can_unmap(env, nice_name, uid);
-           int decision = forked_decision(true, uid);
-           if (decision == 2) // denylist + force mode: do not inject
-             run_modules = false;
-           if (run_modules) {
-             zygisk_load_modules(env);
-             zygisk_run_app_pre(&args);
-             if (env == nullptr || env->ExceptionCheck()) {
-               ZLOGE("aborting child after USAP pre-specialize JNI failure");
-               _exit(127);
-             }
-           } else if (can_unmap) {
-             zygisk_discard_preloaded_modules();
-           }
-           prepare_app_child_mount_clean(uid);
+           bool can_unmap = false;
+           bool run_modules = false;
+           prepare_specialized_app_child(env, ctx, args, uid, orig_uid, nullptr,
+                                         nice_name, is_child_zygote, can_unmap,
+                                         run_modules);
            pre_guard.restore();
            reinterpret_cast<void (*)(
                JNIEnv *, jclass, jint, jint, jintArray, jint, jobjectArray,
@@ -1274,15 +1728,15 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            ScopedIoacGuard post_guard(true);
            if (run_modules)
              zygisk_run_app_post(env, &args);
-           g_ctx = nullptr;
            finish_app_child(env, can_unmap, is_isolated(uid));
+           g_ctx = nullptr;
          })},
     {"nativeSpecializeAppProcess",
-     "(III[II[[IILjava/lang/String;Ljava/lang/String;ZLjava/lang/String;"
+     "([JII[II[[IILjava/lang/String;Ljava/lang/String;ZLjava/lang/String;"
      "Ljava/lang/String;Z[Ljava/lang/String;[Ljava/lang/String;ZZZ)V",
      reinterpret_cast<void *>(
-         +[](JNIEnv *env, jclass clazz, jint uid, jint cgroup_uid, jint gid,
-             jintArray gids, jint runtime_flags, jobjectArray rlimits,
+         +[](JNIEnv *env, jclass clazz, jlongArray extra_args, jint uid,
+             jint gid, jintArray gids, jint runtime_flags, jobjectArray rlimits,
              jint mount_external, jstring se_info, jstring nice_name,
              jboolean is_child_zygote, jstring instruction_set,
              jstring app_data_dir, jboolean is_top_app,
@@ -1290,6 +1744,7 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              jobjectArray allowlisted_data_info, jboolean mount_data_dirs,
              jboolean mount_storage_dirs,
              jboolean mount_sysprop_overrides) -> void {
+           const jint orig_uid = uid;
            zygisk::AppSpecializeArgs args(
                uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
                nice_name, instruction_set, app_data_dir);
@@ -1307,30 +1762,18 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            g_ctx = &ctx;
            enter_child_log_mode();
            ScopedIoacGuard pre_guard(true);
-           bool run_modules = !is_isolated(uid) && !is_child_zygote;
-           const bool can_unmap =
-               !is_child_zygote || yz_app_zygote_can_unmap(env, nice_name, uid);
-           int decision = forked_decision(true, uid);
-           if (decision == 2)
-             run_modules = false;
-           if (run_modules) {
-             zygisk_load_modules(env);
-             zygisk_run_app_pre(&args);
-             if (env == nullptr || env->ExceptionCheck()) {
-               ZLOGE("aborting child after USAP pre-specialize JNI failure");
-               _exit(127);
-             }
-           } else if (can_unmap) {
-             zygisk_discard_preloaded_modules();
-           }
-           prepare_app_child_mount_clean(uid);
+           bool can_unmap = false;
+           bool run_modules = false;
+           prepare_specialized_app_child(env, ctx, args, uid, orig_uid, nullptr,
+                                         nice_name, is_child_zygote, can_unmap,
+                                         run_modules);
            pre_guard.restore();
            reinterpret_cast<void (*)(
-               JNIEnv *, jclass, jint, jint, jint, jintArray, jint,
+               JNIEnv *, jclass, jlongArray, jint, jint, jintArray, jint,
                jobjectArray, jint, jstring, jstring, jboolean, jstring, jstring,
                jboolean, jobjectArray, jobjectArray, jboolean, jboolean,
-               jboolean)>(g_zygote_methods[kSpecializeCgroup].fnPtr)(
-               env, clazz, uid, cgroup_uid, gid, gids, runtime_flags, rlimits,
+               jboolean)>(g_zygote_methods[kSpecializeGrapheneSysprop].fnPtr)(
+               env, clazz, extra_args, uid, gid, gids, runtime_flags, rlimits,
                mount_external, se_info, nice_name, is_child_zygote,
                instruction_set, app_data_dir, is_top_app, pkg_data_info_list,
                allowlisted_data_info, mount_data_dirs, mount_storage_dirs,
@@ -1338,8 +1781,113 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            ScopedIoacGuard post_guard(true);
            if (run_modules)
              zygisk_run_app_post(env, &args);
-           g_ctx = nullptr;
            finish_app_child(env, can_unmap, is_isolated(uid));
+           g_ctx = nullptr;
+         })},
+    {"nativeSpecializeAppProcess",
+     "(III[II[[IILjava/lang/String;Ljava/lang/String;ZLjava/lang/String;"
+     "Ljava/lang/String;Z[Ljava/lang/String;[Ljava/lang/String;ZZZ)V",
+     reinterpret_cast<
+         void *>(+[](JNIEnv *env, jclass clazz, jint uid, jint cgroup_uid,
+                     jint gid, jintArray gids, jint runtime_flags,
+                     jobjectArray rlimits, jint mount_external, jstring se_info,
+                     jstring nice_name, jboolean is_child_zygote,
+                     jstring instruction_set, jstring app_data_dir,
+                     jboolean is_top_app, jobjectArray pkg_data_info_list,
+                     jobjectArray allowlisted_data_info,
+                     jboolean mount_data_dirs, jboolean mount_storage_dirs,
+                     jboolean mount_sysprop_overrides) -> void {
+       const jint orig_uid = uid;
+       zygisk::AppSpecializeArgs args(uid, gid, gids, runtime_flags, rlimits,
+                                      mount_external, se_info, nice_name,
+                                      instruction_set, app_data_dir);
+       args.is_child_zygote = &is_child_zygote;
+       args.is_top_app = &is_top_app;
+       args.pkg_data_info_list = &pkg_data_info_list;
+       args.whitelisted_data_info_list = &allowlisted_data_info;
+       args.mount_data_dirs = &mount_data_dirs;
+       args.mount_storage_dirs = &mount_storage_dirs;
+       args.mount_sysprop_overrides = &mount_sysprop_overrides;
+       ZygiskContext ctx;
+       ctx.env = env;
+       ctx.child_zygote = &is_child_zygote;
+       ctx.skip_fd_sanitize = true;
+       g_ctx = &ctx;
+       enter_child_log_mode();
+       ScopedIoacGuard pre_guard(true);
+       bool can_unmap = false;
+       bool run_modules = false;
+       prepare_specialized_app_child(env, ctx, args, uid, orig_uid, &cgroup_uid,
+                                     nice_name, is_child_zygote, can_unmap,
+                                     run_modules);
+       pre_guard.restore();
+       reinterpret_cast<void (*)(
+           JNIEnv *, jclass, jint, jint, jint, jintArray, jint, jobjectArray,
+           jint, jstring, jstring, jboolean, jstring, jstring, jboolean,
+           jobjectArray, jobjectArray, jboolean, jboolean, jboolean)>(
+           g_zygote_methods[kSpecializeCgroup].fnPtr)(
+           env, clazz, uid, cgroup_uid, gid, gids, runtime_flags, rlimits,
+           mount_external, se_info, nice_name, is_child_zygote, instruction_set,
+           app_data_dir, is_top_app, pkg_data_info_list, allowlisted_data_info,
+           mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides);
+       ScopedIoacGuard post_guard(true);
+       if (run_modules)
+         zygisk_run_app_post(env, &args);
+       finish_app_child(env, can_unmap, is_isolated(uid));
+       g_ctx = nullptr;
+     })},
+    {"nativeSpecializeAppProcess",
+     "([JIII[II[[IILjava/lang/String;Ljava/lang/String;ZLjava/lang/String;"
+     "Ljava/lang/String;Z[Ljava/lang/String;[Ljava/lang/String;ZZZ)V",
+     reinterpret_cast<void *>(
+         +[](JNIEnv *env, jclass clazz, jlongArray extra_args, jint uid,
+             jint cgroup_uid, jint gid, jintArray gids, jint runtime_flags,
+             jobjectArray rlimits, jint mount_external, jstring se_info,
+             jstring nice_name, jboolean is_child_zygote,
+             jstring instruction_set, jstring app_data_dir, jboolean is_top_app,
+             jobjectArray pkg_data_info_list,
+             jobjectArray allowlisted_data_info, jboolean mount_data_dirs,
+             jboolean mount_storage_dirs,
+             jboolean mount_sysprop_overrides) -> void {
+           const jint orig_uid = uid;
+           zygisk::AppSpecializeArgs args(
+               uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
+               nice_name, instruction_set, app_data_dir);
+           args.is_child_zygote = &is_child_zygote;
+           args.is_top_app = &is_top_app;
+           args.pkg_data_info_list = &pkg_data_info_list;
+           args.whitelisted_data_info_list = &allowlisted_data_info;
+           args.mount_data_dirs = &mount_data_dirs;
+           args.mount_storage_dirs = &mount_storage_dirs;
+           args.mount_sysprop_overrides = &mount_sysprop_overrides;
+           ZygiskContext ctx;
+           ctx.env = env;
+           ctx.child_zygote = &is_child_zygote;
+           ctx.skip_fd_sanitize = true;
+           g_ctx = &ctx;
+           enter_child_log_mode();
+           ScopedIoacGuard pre_guard(true);
+           bool can_unmap = false;
+           bool run_modules = false;
+           prepare_specialized_app_child(
+               env, ctx, args, uid, orig_uid, &cgroup_uid, nice_name,
+               is_child_zygote, can_unmap, run_modules);
+           pre_guard.restore();
+           reinterpret_cast<void (*)(
+               JNIEnv *, jclass, jlongArray, jint, jint, jint, jintArray, jint,
+               jobjectArray, jint, jstring, jstring, jboolean, jstring, jstring,
+               jboolean, jobjectArray, jobjectArray, jboolean, jboolean,
+               jboolean)>(g_zygote_methods[kSpecializeGrapheneCgroup].fnPtr)(
+               env, clazz, extra_args, uid, cgroup_uid, gid, gids,
+               runtime_flags, rlimits, mount_external, se_info, nice_name,
+               is_child_zygote, instruction_set, app_data_dir, is_top_app,
+               pkg_data_info_list, allowlisted_data_info, mount_data_dirs,
+               mount_storage_dirs, mount_sysprop_overrides);
+           ScopedIoacGuard post_guard(true);
+           if (run_modules)
+             zygisk_run_app_post(env, &args);
+           finish_app_child(env, can_unmap, is_isolated(uid));
+           g_ctx = nullptr;
          })},
     /* system_server fork. */
     {"nativeForkSystemServer", "(II[II[[IJJ)I",
@@ -1366,6 +1914,10 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
            reinterpret_cast<jint (*)(JNIEnv *, jclass, jint, jint, jintArray,
                                      jint, jobjectArray, jlong, jlong)>(
                g_zygote_methods[kForkSystemServer].fnPtr);
+       if (ctx.pid == 0 && ctx.has_saved_fdsan_level &&
+           &android_fdsan_set_error_level != nullptr) {
+         android_fdsan_set_error_level(ctx.saved_fdsan_level);
+       }
        ctx.intercept_runtime_fork = true;
        jint pid = orig(env, clazz, uid, gid, gids, runtime_flags, rlimits,
                        permitted_capabilities, effective_capabilities);
@@ -1386,12 +1938,38 @@ std::array<JNINativeMethod, kZygoteMethodCount> g_zygote_methods = {{
              g_zygote_primary ? "primary" : "secondary");
        retire_parent_bootstrap_plt();
      })},
+    {"nativeInitNativeState", "(ZLjava/lang/String;Ljava/lang/String;)V",
+     reinterpret_cast<void *>(+[](JNIEnv *env, jclass clazz,
+                                  jboolean is_exec_spawning,
+                                  jstring j_socket_name,
+                                  jstring j_usap_pool_socket_name) -> void {
+       bool primary = false;
+       if (j_socket_name != nullptr) {
+         const char *name = env->GetStringUTFChars(j_socket_name, nullptr);
+         if (name != nullptr) {
+           primary = std::strcmp(name, "zygote") == 0 ||
+                     std::strcmp(name, "zygote64") == 0;
+           env->ReleaseStringUTFChars(j_socket_name, name);
+         } else {
+           env->ExceptionClear();
+         }
+       }
+       reinterpret_cast<void (*)(JNIEnv *, jclass, jboolean, jstring, jstring)>(
+           g_zygote_methods[kInitNativeStateGraphene].fnPtr)(
+           env, clazz, is_exec_spawning, j_socket_name,
+           j_usap_pool_socket_name);
+       g_zygote_primary = primary;
+       ZLOGI("zygote native state: %s",
+             g_zygote_primary ? "primary" : "secondary");
+       retire_parent_bootstrap_plt();
+     })},
     // ZygoteInit calls this before applicationInit; childZygoteInit skips it.
     {"nativeZygoteInit", "()V",
      reinterpret_cast<void *>(+[](JNIEnv *env, jclass clazz) -> void {
        reinterpret_cast<void (*)(JNIEnv *, jclass)>(
            g_zygote_methods[kNativeZygoteInit].fnPtr)(env, clazz);
-       if (g_zygote_pid != 0 && getpid() != g_zygote_pid) {
+       if (g_app_specialize_hooks_complete && g_zygote_pid != 0 &&
+           getpid() != g_zygote_pid) {
          ScopedIoacGuard post_guard(true);
          finish_app_child(env, true, is_isolated(getuid()));
        }
@@ -1653,20 +2231,35 @@ bool restore_jni_hooks(JNIEnv *env, int owner) {
   return restored;
 }
 
-/* Drop the spent AT_ENTRY stub. */
+/* Drop the spent AT_ENTRY stub (4K through 64K kernel page sizes). */
 void yz_unmap_injection_stub() {
   zygisk_cleanup_tango_stub();
   for (auto &m : yukizygisk::MapInfo::Scan()) {
+    const uintptr_t len = m.end > m.start ? (m.end - m.start) : 0;
     if ((m.perms & (PROT_READ | PROT_WRITE | PROT_EXEC)) !=
             (PROT_READ | PROT_WRITE | PROT_EXEC) ||
-        !m.path.empty() || m.end - m.start != 0x1000)
+        !m.is_private || m.inode != 0 || !m.path.empty() || len < 0x1000)
       continue;
-    if (*reinterpret_cast<volatile uint32_t *>(m.start + 0x800) != 0x52414e21u)
-      continue;
-    munmap(reinterpret_cast<void *>(m.start), m.end - m.start);
-    ZLOGI("unmapped kernel injection stub @%p",
-          reinterpret_cast<void *>(m.start));
-    return;
+    for (uintptr_t p = m.start; p <= m.end - 0x1000; p += 0x1000) {
+      if (*reinterpret_cast<volatile uint32_t *>(p + 0x800) != 0x52414e21u)
+        continue;
+      const uint32_t stub_size =
+          *reinterpret_cast<volatile uint32_t *>(p + 0x804);
+      if (stub_size < 0x1000u || stub_size > 0x10000u ||
+          (stub_size & (stub_size - 1u)) != 0 || (p & (stub_size - 1u)) != 0 ||
+          stub_size > m.end - p)
+        continue;
+      const auto *entry = reinterpret_cast<const char *>(p + 0xd00);
+      constexpr char kEntryBootstrap[] = "yuki_bootstrap";
+      constexpr char kEntryDirect[] = "zygisk_core_entry_direct";
+      if (std::memcmp(entry, kEntryBootstrap, sizeof(kEntryBootstrap)) != 0 &&
+          std::memcmp(entry, kEntryDirect, sizeof(kEntryDirect)) != 0)
+        continue;
+      munmap(reinterpret_cast<void *>(p), stub_size);
+      ZLOGI("unmapped kernel injection stub @%p (len=0x%x)",
+            reinterpret_cast<void *>(p), stub_size);
+      return;
+    }
   }
 }
 
@@ -1709,14 +2302,19 @@ void hook_zygote_jni() {
   hook_jni_methods(env, kZygoteInitClass,
                    g_zygote_methods.data() + kNativeZygoteInit, 1,
                    YUKIIHOOK_C_UNHOOK_DISCARD_COW_PAGES, -1, kNativeZygoteInit);
-  const bool fork_hooked = g_zygote_methods[kForkLegacy].fnPtr != nullptr ||
-                           g_zygote_methods[kForkSysprop].fnPtr != nullptr ||
-                           g_zygote_methods[kForkFifo].fnPtr != nullptr ||
-                           g_zygote_methods[kForkCgroup].fnPtr != nullptr;
+  const bool fork_hooked =
+      g_zygote_methods[kForkLegacy].fnPtr != nullptr ||
+      g_zygote_methods[kForkSysprop].fnPtr != nullptr ||
+      g_zygote_methods[kForkFifo].fnPtr != nullptr ||
+      g_zygote_methods[kForkCgroup].fnPtr != nullptr ||
+      g_zygote_methods[kForkGrapheneFifo].fnPtr != nullptr ||
+      g_zygote_methods[kForkGrapheneCgroup].fnPtr != nullptr;
   const bool specialize_hooked =
       g_zygote_methods[kSpecializeLegacy].fnPtr != nullptr ||
       g_zygote_methods[kSpecializeSysprop].fnPtr != nullptr ||
-      g_zygote_methods[kSpecializeCgroup].fnPtr != nullptr;
+      g_zygote_methods[kSpecializeGrapheneSysprop].fnPtr != nullptr ||
+      g_zygote_methods[kSpecializeCgroup].fnPtr != nullptr ||
+      g_zygote_methods[kSpecializeGrapheneCgroup].fnPtr != nullptr;
   const bool system_server_hooked =
       g_zygote_methods[kForkSystemServer].fnPtr != nullptr;
   g_app_specialize_hooks_complete = fork_hooked && specialize_hooked;
@@ -1860,10 +2458,12 @@ void zygisk_hook_jni_methods(JNIEnv *env, const char *cls,
 bool zygisk_exempt_fd(int fd) {
   if (g_ctx == nullptr || fd < 0)
     return false;
-  // Existing children do not run the fork path's fd sweep. Their contexts
-  // keep pid == -1 so module-initiated forks still reach the real fork.
-  if (g_ctx->skip_fd_sanitize)
+  if (is_fd_exempted(g_ctx, fd))
     return true;
+  // USAP skips the fork fd sweep, but reconcile_clean_mount_ns_fds still
+  // consults exempted_fds to avoid neutralizing module-exempted descriptors.
+  if (g_ctx->skip_fd_sanitize)
+    return g_ctx->exempted_fds.try_push_back(fd);
   if (g_ctx->fds_to_ignore == nullptr)
     return false;
   return g_ctx->exempted_fds.try_push_back(fd);
@@ -1923,10 +2523,6 @@ bool zygisk_release_hook_storage() {
   yukizygisk::CheckedVector<JniHookRecord>().swap(g_jni_hooks);
   g_runtime_image.path = decltype(g_runtime_image.path){};
   g_art_image.path = decltype(g_art_image.path){};
-  if (g_ctx != nullptr) {
-    yukizygisk::CheckedBitmap().swap(g_ctx->allowed_fds);
-    yukizygisk::CheckedVector<int>().swap(g_ctx->exempted_fds);
-    g_ctx = nullptr;
-  }
+  clear_current_ctx();
   return true;
 }
