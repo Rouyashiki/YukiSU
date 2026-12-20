@@ -699,10 +699,12 @@ void ksu_uts_view_on_setresuid(uid_t old_uid, uid_t new_uid)
 	struct ksu_uts_template scoped;
 	struct uts_namespace *current_uts;
 	const struct cred *old_cred;
+	const struct cred *cred;
 	long ret;
 
 	(void)old_uid;
-	if (!is_appuid(new_uid) && !is_isolated_process(new_uid))
+	if (!is_appuid(new_uid) && new_uid != WEBVIEW_ZYGOTE_UID &&
+	    !is_isolated_process(new_uid))
 		return;
 	if (!READ_ONCE(deny_scoped_active))
 		return;
@@ -710,7 +712,8 @@ void ksu_uts_view_on_setresuid(uid_t old_uid, uid_t new_uid)
 		return;
 	if (!is_isolated_process(new_uid) && !ksu_uid_should_umount(new_uid))
 		goto out;
-	if (!is_zygote(get_current_cred()))
+	cred = current_cred();
+	if (!is_zygote(cred) && !is_zygote_next(cred))
 		goto out;
 	if (!current || (current->flags & PF_KTHREAD) || !current->fs ||
 	    !current->nsproxy || !current->nsproxy->uts_ns)

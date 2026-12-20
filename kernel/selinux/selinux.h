@@ -16,6 +16,7 @@ struct cred;
 #define KSU_LEGACY_SU_CONTEXT "u:r:" KSU_LEGACY_SU_DOMAIN ":s0"
 #define KSU_FILE_CONTEXT "u:object_r:" KERNEL_SU_FILE ":s0"
 #define ZYGOTE_CONTEXT "u:r:zygote:s0"
+#define ZYGOTE_NEXT_CONTEXT "u:r:zygote_next:s0"
 #define INIT_CONTEXT "u:r:init:s0"
 #define ADBD_CONTEXT "u:r:adbd:s0"
 
@@ -31,12 +32,17 @@ bool is_task_ksu_domain(const struct cred *cred);
 bool is_ksu_domain(void);
 
 bool is_zygote(const struct cred *cred);
+bool is_zygote_next(const struct cred *cred);
 
 bool is_init(const struct cred *cred);
 bool is_adbd(const struct cred *cred);
 
 void apply_kernelsu_rules(void);
 void cache_sid(void);
+struct selinux_policy;
+void ksu_sid_cache_on_policy_publish(const struct selinux_policy *old_pol,
+				     const struct selinux_policy *new_pol,
+				     bool types_changed);
 bool ksu_selinux_get_avc_spoof(void);
 int ksu_selinux_set_avc_spoof(bool enabled);
 void ksu_selinux_exit_avc_spoof(void);

@@ -34,6 +34,8 @@ void on_post_fs_data(void)
 	ksu_observer_init();
 	// sanity check, this may influence the performance
 	ksu_stop_input_hook_runtime();
+	// Refresh SID cache after policy transitions complete.
+	cache_sid();
 	// Keep this as a fallback in case second_stage sid cache is delayed.
 	ksu_file_sid = ksu_get_ksu_file_sid();
 	pr_info("ksu_file sid: %u\n", ksu_file_sid);

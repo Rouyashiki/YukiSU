@@ -4,6 +4,7 @@
 #include <linux/compiler.h>
 #include <linux/dcache.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/kdev_t.h>
 #include <linux/kernel.h>
 #include <linux/limits.h>
@@ -11,10 +12,12 @@
 #include <linux/namei.h>
 #include <linux/nsproxy.h>
 #include <linux/path.h>
+#include <linux/pid_namespace.h>
 #include <linux/printk.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/sort.h>
@@ -106,6 +109,9 @@ static const struct ksu_feature_handler unshare_mnt_handler = {
     .set_handler = unshare_mnt_feature_set,
 };
 
+extern int path_mount(const char *dev_name, struct path *path,
+		      const char *type_page, unsigned long flags,
+		      void *data_page);
 extern int path_umount(struct path *path, int flags);
 
 static int ksu_umount_mnt(const char *mnt, struct path *path, int flags)
@@ -386,7 +392,70 @@ struct umount_tw {
 	struct callback_head cb;
 	enum ksu_umount_scan_source source;
 	struct file *mountinfo;
+	bool isolate_shared_mnt_ns;
 };
+
+static bool ksu_is_global_mnt_ns(struct mnt_namespace *ns)
+{
+	struct task_struct *init_proc;
+	bool is_global = false;
+
+	if (!ns)
+		return false;
+	if (init_task.nsproxy && ns == init_task.nsproxy->mnt_ns)
+		return true;
+
+	rcu_read_lock();
+	init_proc = pid_task(find_pid_ns(1, &init_pid_ns), PIDTYPE_PID);
+	if (init_proc)
+		get_task_struct(init_proc);
+	rcu_read_unlock();
+	if (init_proc) {
+		task_lock(init_proc);
+		if (init_proc->nsproxy && init_proc->nsproxy->mnt_ns == ns)
+			is_global = true;
+		task_unlock(init_proc);
+		put_task_struct(init_proc);
+	}
+	return is_global;
+}
+
+static bool ksu_isolate_shared_mnt_ns(void)
+{
+	struct mnt_namespace *old_ns;
+	struct path root_path;
+	long ret;
+	int pm_ret;
+
+	if ((current->flags & PF_EXITING) || !current->fs ||
+	    !current->nsproxy || !current->nsproxy->mnt_ns)
+		return false;
+	if (!thread_group_empty(current))
+		pr_warn_ratelimited(
+		    "umount isolate called on multithreaded task pid %d\n",
+		    current->pid);
+
+	old_ns = current->nsproxy->mnt_ns;
+	ret = ksyscall(unshare, CLONE_NEWNS);
+	if (ret) {
+		pr_warn("umount isolate unshare failed for pid %d: %ld\n",
+			current->pid, ret);
+		return false;
+	}
+	if (!current->nsproxy || !current->nsproxy->mnt_ns ||
+	    current->nsproxy->mnt_ns == old_ns)
+		return false;
+
+	get_fs_root(current->fs, &root_path);
+	pm_ret = path_mount(NULL, &root_path, NULL, MS_SLAVE | MS_REC, NULL);
+	path_put(&root_path);
+	if (pm_ret < 0) {
+		pr_warn("umount isolate MS_SLAVE failed for pid %d: %d\n",
+			current->pid, pm_ret);
+		return false;
+	}
+	return true;
+}
 
 static void ksu_umount_mount_list(void)
 {
@@ -406,7 +475,14 @@ static void umount_tw_func(struct callback_head *cb)
 	struct umount_tw *tw = container_of(cb, struct umount_tw, cb);
 	const struct cred *saved = override_creds(ksu_cred);
 	bool signature_mismatch = false;
+	bool in_global_mnt_ns =
+	    current->nsproxy && ksu_is_global_mnt_ns(current->nsproxy->mnt_ns);
 	int scanned = -EINVAL;
+
+	if (tw->isolate_shared_mnt_ns || in_global_mnt_ns) {
+		if (!ksu_isolate_shared_mnt_ns())
+			goto out_cleanup;
+	}
 
 	if (tw->source == KSU_UMOUNT_SCAN_PARENT) {
 		struct file *f = tw->mountinfo;
@@ -430,6 +506,7 @@ static void umount_tw_func(struct callback_head *cb)
 					    current->pid, ret);
 	}
 
+out_cleanup:
 	revert_creds(saved);
 
 	if (tw->mountinfo)
@@ -438,10 +515,17 @@ static void umount_tw_func(struct callback_head *cb)
 	module_put(THIS_MODULE);
 }
 
-static bool ksu_parent_scan_context(struct task_struct *parent)
+static bool ksu_parent_scan_context(struct task_struct *parent,
+				    bool *shared_with_parent)
 {
 	const struct cred *cred;
+	bool parent_zygote = false;
+	bool parent_zygote_next = false;
+	bool same_mnt_ns = false;
 	bool valid;
+
+	if (shared_with_parent)
+		*shared_with_parent = false;
 
 	rcu_read_lock();
 	valid = pid_alive(parent) &&
@@ -451,20 +535,32 @@ static bool ksu_parent_scan_context(struct task_struct *parent)
 		return false;
 
 	cred = get_task_cred(parent);
-	valid = is_zygote(cred);
+	parent_zygote = is_zygote(cred);
+	if (!parent_zygote)
+		parent_zygote_next = is_zygote_next(cred);
 	put_cred(cred);
-	if (!valid)
+	if (!parent_zygote && !parent_zygote_next)
 		return false;
 
 	task_lock(parent);
 	valid = parent->nsproxy && parent->nsproxy->mnt_ns &&
-		current->nsproxy && current->nsproxy->mnt_ns &&
-		current->nsproxy->mnt_ns != parent->nsproxy->mnt_ns;
+		current->nsproxy && current->nsproxy->mnt_ns;
+	if (valid) {
+		same_mnt_ns =
+		    current->nsproxy->mnt_ns == parent->nsproxy->mnt_ns;
+		if (parent_zygote && same_mnt_ns)
+			valid = false;
+	}
 	task_unlock(parent);
+	if (valid && shared_with_parent)
+		*shared_with_parent = same_mnt_ns;
 	return valid;
 }
 
-static struct file *ksu_open_parent_mountinfo(bool *fallback_safe)
+static struct file *ksu_open_parent_mountinfo(bool from_zygote_next,
+					      bool in_global_mnt_ns,
+					      bool *fallback_safe,
+					      bool *shared_with_parent)
 {
 	struct task_struct *parent;
 	const struct cred *saved;
@@ -472,7 +568,8 @@ static struct file *ksu_open_parent_mountinfo(bool *fallback_safe)
 	char path[48];
 	pid_t pid;
 
-	*fallback_safe = false;
+	*fallback_safe = from_zygote_next && in_global_mnt_ns;
+	*shared_with_parent = false;
 	rcu_read_lock();
 	parent = rcu_dereference(current->real_parent);
 	if (parent)
@@ -481,12 +578,12 @@ static struct file *ksu_open_parent_mountinfo(bool *fallback_safe)
 	if (!parent)
 		return ERR_PTR(-ESRCH);
 
-	if (!ksu_parent_scan_context(parent)) {
+	if (!ksu_parent_scan_context(parent, shared_with_parent)) {
 		f = ERR_PTR(-EPERM);
 		goto out;
 	}
 
-	pid = task_tgid_vnr(parent);
+	pid = task_tgid_nr_ns(parent, &init_pid_ns);
 	if (pid <= 0) {
 		f = ERR_PTR(-ESRCH);
 		goto out;
@@ -500,10 +597,11 @@ static struct file *ksu_open_parent_mountinfo(bool *fallback_safe)
 	if (IS_ERR(f))
 		goto out;
 
-	if (!ksu_parent_scan_context(parent)) {
+	if (!ksu_parent_scan_context(parent, shared_with_parent)) {
 		filp_close(f, NULL);
 		f = ERR_PTR(-ESRCH);
-		*fallback_safe = false;
+		*fallback_safe = from_zygote_next && in_global_mnt_ns;
+		*shared_with_parent = false;
 	}
 
 out:
@@ -516,6 +614,10 @@ int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
 	struct file *mountinfo;
 	struct umount_tw *tw;
 	bool fallback_safe;
+	bool shared_with_parent = false;
+	bool in_global_mnt_ns;
+	bool from_zygote;
+	bool from_zygote_next;
 
 #ifdef CONFIG_KSU_YUKIZYGISK
 	if (ksu_yukizygisk_consume_clean_mnt_ns(current)) {
@@ -556,16 +658,27 @@ int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
 	// because some su apps may setuid to untrusted_app but they are in
 	// global mount namespace when we umount for such process, that is a
 	// disaster! also handle case 4 and 5
-	bool is_zygote_child = is_zygote(get_current_cred());
-	if (!is_zygote_child) {
+	const struct cred *cred = current_cred();
+	from_zygote = is_zygote(cred);
+	from_zygote_next = !from_zygote && is_zygote_next(cred);
+	if (!from_zygote && !from_zygote_next) {
 		pr_info("handle umount ignore non zygote child: %d\n",
 			current->pid);
+		return 0;
+	}
+	if (!current->nsproxy || !current->nsproxy->mnt_ns) {
+		return 0;
+	}
+	in_global_mnt_ns = ksu_is_global_mnt_ns(current->nsproxy->mnt_ns);
+	if (in_global_mnt_ns && !from_zygote_next) {
 		return 0;
 	}
 	// umount the target mnt
 	pr_info("handle umount for uid: %d, pid: %d\n", new_uid, current->pid);
 
-	mountinfo = ksu_open_parent_mountinfo(&fallback_safe);
+	mountinfo =
+	    ksu_open_parent_mountinfo(from_zygote_next, in_global_mnt_ns,
+				      &fallback_safe, &shared_with_parent);
 	if (IS_ERR(mountinfo) && !fallback_safe) {
 		pr_warn("handle umount rejected unsafe parent mountinfo: %ld\n",
 			PTR_ERR(mountinfo));
@@ -577,6 +690,7 @@ int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
 		goto close_mountinfo;
 
 	tw->cb.func = umount_tw_func;
+	tw->isolate_shared_mnt_ns = in_global_mnt_ns || shared_with_parent;
 	if (IS_ERR(mountinfo)) {
 		tw->source = KSU_UMOUNT_SCAN_NONE;
 		tw->mountinfo = NULL;

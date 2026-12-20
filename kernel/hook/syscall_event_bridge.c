@@ -51,7 +51,8 @@ long __nocfi ksu_hook_faccessat(int orig_nr, const struct pt_regs *regs)
 	return ksu_syscall_table[orig_nr](regs);
 }
 
-// Unmark init's children that are not zygote, stub_zygote, adbd, or ksud.
+// Unmark init's children that are not zygote, zygote_next, stub_zygote, adbd,
+// or ksud.
 static void ksu_handle_init_mark_tracker(const char __user *filename_user)
 {
 	char path[64];
@@ -74,7 +75,8 @@ static void ksu_handle_init_mark_tracker(const char __user *filename_user)
 		escape_to_root_for_init();
 	} else if (likely(strstr(path, "/app_process") == NULL &&
 			  strstr(path, "/adbd") == NULL &&
-			  strstr(path, "/stub_zygote") == NULL)) {
+			  strstr(path, "/stub_zygote") == NULL &&
+			  strstr(path, "/zygote_next") == NULL)) {
 		ksu_mark_task(current, false);
 	}
 }

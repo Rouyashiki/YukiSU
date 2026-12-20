@@ -59,7 +59,7 @@ struct selinux_policy *ksu_detach_backup_sepolicy(void)
 static void reset_avc_cache(u32 seqno);
 
 static void publish_policy(struct selinux_policy *pol,
-			   struct selinux_policy *old_pol)
+			   struct selinux_policy *old_pol, bool types_changed)
 {
 	lockdep_assert_held(&selinux_state.policy_mutex);
 	pol->latest_granting = old_pol->latest_granting + 1;
@@ -67,6 +67,7 @@ static void publish_policy(struct selinux_policy *pol,
 				   old_pol->latest_granting,
 				   pol->latest_granting);
 	rcu_assign_pointer(selinux_state.policy, pol);
+	ksu_sid_cache_on_policy_publish(old_pol, pol, types_changed);
 	synchronize_rcu();
 	ksu_destroy_sepolicy(old_pol);
 	reset_avc_cache(pol->latest_granting);
@@ -723,7 +724,7 @@ static int ksu_file_load_policy_allow_sid(struct file *file, u32 ssid,
 		goto out_unlock;
 	}
 
-	publish_policy(pol, old_pol);
+	publish_policy(pol, old_pol, false);
 
 add_leases:
 	ksu_temp_av_add_locked(&file_key, add_av, 1);
@@ -898,7 +899,7 @@ ksu_file_load_policy_allow_execmem_sid(u32 ssid,
 
 	pr_info("file_load_policy: allow src=%s process added=0x%x\n", src_name,
 		add_av);
-	publish_policy(pol, old_pol);
+	publish_policy(pol, old_pol, false);
 
 out_unlock:
 	kfree(new_lease);
@@ -1095,7 +1096,7 @@ int ksu_file_load_policy_restore(const struct ksu_file_load_policy *state)
 		file_clear_av, dir_clear_av, tmpfs_clear_av,
 		release_process ? state->process_added_av : 0,
 		state->process_lease_refs);
-	publish_policy(pol, old_pol);
+	publish_policy(pol, old_pol, false);
 	ksu_temp_av_release_locked(&file_key, state->added_av,
 				   state->file_lease_refs);
 	ksu_temp_av_release_locked(&tmpfs_key, state->tmpfs_added_av,
@@ -1670,7 +1671,7 @@ int ksu_selinux_set_avc_spoof(bool enabled)
 			goto out_unlock;
 		}
 
-		publish_policy(pol, old_pol);
+		publish_policy(pol, old_pol, false);
 		avc_spoof_journal_free(&avc_spoof_journal);
 		avc_spoof_journal = delta;
 		WRITE_ONCE(avc_spoof_applied, true);
@@ -1696,7 +1697,7 @@ int ksu_selinux_set_avc_spoof(bool enabled)
 			goto out_unlock;
 		}
 
-		publish_policy(pol, old_pol);
+		publish_policy(pol, old_pol, false);
 		avc_spoof_journal_free(&avc_spoof_journal);
 		WRITE_ONCE(avc_spoof_applied, false);
 		pr_info("avc_spoof: restored policydb auditdeny state\n");
@@ -1708,7 +1709,8 @@ out_unlock:
 }
 
 static int avc_spoof_reapply_and_publish_locked(struct selinux_policy *pol,
-						struct selinux_policy *old_pol)
+						struct selinux_policy *old_pol,
+						bool types_changed)
 {
 	struct ksu_avc_spoof_journal new_journal = {};
 	int ret;
@@ -1721,7 +1723,7 @@ static int avc_spoof_reapply_and_publish_locked(struct selinux_policy *pol,
 		return ret;
 	}
 
-	publish_policy(pol, old_pol);
+	publish_policy(pol, old_pol, types_changed);
 	avc_spoof_journal_free(&avc_spoof_journal);
 	avc_spoof_journal = new_journal;
 	return 0;
@@ -1778,7 +1780,7 @@ void apply_kernelsu_rules(void)
 
 	// YukiZygisk system_server trampolines.
 	ksu_allow(db, "system_server", "system_server", "process", "execmem");
-	publish_policy(pol, old_pol);
+	publish_policy(pol, old_pol, true);
 out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
 }
@@ -2189,14 +2191,16 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	}
 
 	if (resync_avc_spoof) {
-		ret = avc_spoof_reapply_and_publish_locked(pol, old_pol);
+		ret = avc_spoof_reapply_and_publish_locked(pol, old_pol, true);
 		if (ret)
 			goto out_drop_new_policy;
 	} else {
-		publish_policy(pol, old_pol);
+		publish_policy(pol, old_pol, true);
 	}
 	ret = success_cmd_count;
-	goto out_unlock;
+	mutex_unlock(&selinux_state.policy_mutex);
+	cache_sid();
+	goto out_free;
 
 out_drop_new_policy:
 	ksu_destroy_sepolicy(pol);
@@ -2312,6 +2316,7 @@ int yz_fixed_policy_apply(const struct yz_fixed_policy_config *config,
 			  struct yz_fixed_policy_status *detail)
 {
 	struct selinux_policy *policy, *old;
+	bool published = false;
 	int ret;
 
 	if (!smp_load_acquire(&selinux_state.initialized))
@@ -2353,18 +2358,24 @@ int yz_fixed_policy_apply(const struct yz_fixed_policy_config *config,
 		ret = avc_spoof_restore_locked(&policy->policydb,
 					       &avc_spoof_journal);
 		if (!ret)
-			ret = avc_spoof_reapply_and_publish_locked(policy, old);
+			ret = avc_spoof_reapply_and_publish_locked(policy, old,
+								   true);
 		if (ret) {
 			ksu_destroy_sepolicy(policy);
 			goto unlock;
 		}
 	} else {
-		publish_policy(policy, old);
+		publish_policy(policy, old, true);
 	}
+	published = true;
 applied:
 	yz_fixed_boot_config = config;
 	yz_fixed_generation = policy->latest_granting;
 	yz_fixed_rules_status = (struct yz_fixed_policy_status){};
+	mutex_unlock(&selinux_state.policy_mutex);
+	if (published)
+		cache_sid();
+	return ret;
 unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
 	return ret;
