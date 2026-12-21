@@ -1847,9 +1847,9 @@ int exec_common_scripts(const std::string& stage_dir, ScriptWait wait, std::stri
     }
     int result = 0;
 
-    struct dirent* entry;
+    struct dirent* entry = nullptr;
     while ((entry = readdir(dir)) != nullptr) {
-        if (entry->d_name[0] == '.')
+        if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0)
             continue;
         const std::string script = dir_path + entry->d_name;
         if (!is_executable_file(script))

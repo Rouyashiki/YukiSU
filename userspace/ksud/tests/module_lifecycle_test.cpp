@@ -549,18 +549,26 @@ void check_module_list_configs() {
     (void)get_managed_features();
 
     assert(exec_stage_script("service", ScriptWait::forever()) == 0);
-    // Common scripts must skip subdirectories and non-executable files.
+    // Common scripts must skip subdirectories and non-executable files while
+    // executing regular executable scripts, including dot-prefixed hooks.
     put("/launched");
     fs::create_directories(fs::path(ADB_DIR) / "service.d/subdir");
     assert(chmod((fs::path(ADB_DIR) / "service.d/subdir").c_str(), 0755) == 0);
+    fs::create_directories(fs::path(ADB_DIR) / "service.d/.hidden_dir");
+    assert(chmod((fs::path(ADB_DIR) / "service.d/.hidden_dir").c_str(), 0755) == 0);
     put(fs::path(ADB_DIR) / "service.d/nonexec.sh");
     assert(chmod((fs::path(ADB_DIR) / "service.d/nonexec.sh").c_str(), 0644) == 0);
+    put(fs::path(ADB_DIR) / "service.d/.nonexec.sh");
+    assert(chmod((fs::path(ADB_DIR) / "service.d/.nonexec.sh").c_str(), 0600) == 0);
+    put(fs::path(ADB_DIR) / "service.d/.cleanup.sh");
+    assert(chmod((fs::path(ADB_DIR) / "service.d/.cleanup.sh").c_str(), 0700) == 0);
     put(fs::path(ADB_DIR) / "service.d/run.sh");
     assert(chmod((fs::path(ADB_DIR) / "service.d/run.sh").c_str(), 0755) == 0);
     assert(exec_common_scripts("service.d", ScriptWait::forever()) == 0);
-    const auto common_ran = launched();
-    assert(common_ran.size() == 1);
-    assert(common_ran.front().find("/data/adb/service.d/run.sh") != std::string::npos);
+    auto common_ran = launched();
+    std::sort(common_ran.begin(), common_ran.end());
+    assert((common_ran == std::vector<std::string>{"/data/adb/service.d/.cleanup.sh",
+                                                   "/data/adb/service.d/run.sh"}));
 
     // Undo-uninstall is idempotent on existing modules and fails for missing modules.
     assert(module_undo_uninstall("zygisknextsu") == 0);
