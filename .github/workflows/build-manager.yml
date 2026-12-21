@@ -106,7 +106,14 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          submodules: recursive
+
+      - name: Checkout submodules
+        working-directory: .
+        run: |
+          set -euo pipefail
+          git submodule sync --recursive
+          git submodule update --init --recursive --depth 1 --jobs 8 || \
+            git submodule update --init --recursive --jobs 8
 
       - name: Determine manager variant for telegram bot
         id: determine
@@ -169,8 +176,25 @@ jobs:
           echo "ANDROID_NDK_HOME=$ndk_root" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ndk_root" >> "$GITHUB_ENV"
 
-      - name: Build standalone BusyBox
+      - name: Compute BusyBox cache key
+        id: busybox_key
+        working-directory: .
         run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD:userspace/ksud/third_party/ndk-busybox)
+          echo "submodule_sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache standalone BusyBox
+        id: busybox_cache
+        uses: actions/cache@v6
+        with:
+          path: manager/app/src/main/jniLibs/arm64-v8a/libbusybox.so
+          key: busybox-${{ runner.os }}-arm64-v8a-android31-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ steps.busybox_key.outputs.submodule_sha }}-${{ hashFiles('userspace/busybox/**') }}
+
+      - name: Build standalone BusyBox
+        if: steps.busybox_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
           cmake -S ../userspace/busybox -B ../userspace/busybox/build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 \
@@ -179,9 +203,12 @@ jobs:
           mkdir -p app/src/main/jniLibs/arm64-v8a
           cp ../userspace/busybox/build/busybox app/src/main/jniLibs/arm64-v8a/libbusybox.so
 
+      - name: Verify standalone BusyBox binary
+        run: test -s app/src/main/jniLibs/arm64-v8a/libbusybox.so
+
       - name: Build with Gradle
         if: ${{ steps.determine.outputs.SKIP != 'true' }}
-        run: ./gradlew lintDebug lintRelease assembleRelease --build-cache --no-daemon -PABI=arm64-v8a
+        run: ./gradlew assembleRelease --build-cache --no-daemon -PABI=arm64-v8a
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -195,9 +222,34 @@ jobs:
           name: "${{ steps.determine.outputs.title }}-mappings-arm64-v8a"
           path: "manager/app/build/outputs/mapping/release/"
 
+  lint-manager:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./manager
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Lint with Gradle
+        run: ./gradlew lintDebug lintRelease --build-cache --no-daemon -PABI=arm64-v8a
+
   repack-manager:
-    needs: [build-manager, build-ksud, generate-key]
-    if: github.event_name != 'pull_request' && always() && needs.build-manager.result == 'success' && needs.build-ksud.result == 'success' && needs.generate-key.result == 'success'
+    needs: [build-manager, lint-manager, build-ksud, generate-key]
+    if: github.event_name != 'pull_request' && always() && needs.build-manager.result == 'success' && needs.lint-manager.result == 'success' && needs.build-ksud.result == 'success' && needs.generate-key.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
