@@ -34,14 +34,53 @@ jobs:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
-        submodules: recursive
+        fetch-tags: true
 
-    - name: Setup Android SDK and pinned NDK
+    - name: Checkout ksud submodules
+      shell: bash
+      run: |
+        set -euo pipefail
+        ksud_submodules=(
+          userspace/ksud/third_party/MagiskbootAlone
+          userspace/ksud/third_party/avbctlAlone
+          userspace/ksud/third_party/bootctlAlone
+          userspace/ksud/third_party/lua
+          userspace/ksud/third_party/mbedtls
+          userspace/ksud/third_party/mkbootfsAlone
+          userspace/ksud/third_party/readelf_toyboxAlone
+          userspace/ksud/third_party/resetpropAlone
+          userspace/ksud/third_party/xz
+        )
+        git submodule sync -- "${ksud_submodules[@]}"
+        git submodule update --init --depth 1 --jobs 8 -- "${ksud_submodules[@]}" || \
+          git submodule update --init --jobs 8 -- "${ksud_submodules[@]}"
+        git -C userspace/ksud/third_party/MagiskbootAlone submodule sync -- external/lz4
+        git -C userspace/ksud/third_party/MagiskbootAlone submodule update --init --depth 1 -- external/lz4 || \
+          git -C userspace/ksud/third_party/MagiskbootAlone submodule update --init -- external/lz4
+
+    - name: Check preinstalled NDK
+      id: ndk_check
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+        ndk_root="$sdk_root/ndk/$ANDROID_NDK_VERSION"
+        if [ -x "$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+          echo "hit=true" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_NDK_HOME=$ndk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk_root" >> "$GITHUB_ENV"
+        else
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Setup Android SDK and pinned NDK (fallback)
+      if: steps.ndk_check.outputs.hit != 'true'
       uses: android-actions/setup-android@v4
       with:
-        packages: platform-tools ndk;30.0.16248370
+        packages: ndk;30.0.16248370
 
-    - name: Select pinned NDK
+    - name: Select pinned NDK (fallback)
+      if: steps.ndk_check.outputs.hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -114,17 +153,29 @@ jobs:
           echo "YukiZygisk payload: disabled"
           exit 0
         fi
-        artifact="yukizygisk-aarch64-linux-android"
+        base_artifact="yukizygisk-${{ inputs.target }}"
+        arm64_dir="${base_artifact}-arm64-v8a"
+        armv7_dir="${base_artifact}-armeabi-v7a"
         mkdir -p ./userspace/ksud/assets
-        for asset in zygiskd64 zygiskd32 \
-          libzygisk64.so libzygisk32.so \
-          libyloader64.so libyloader32.so \
-          libyukizncore64.so libyukizncore32.so; do
-          if [ ! -f "$artifact/$asset" ]; then
-            echo "::error::YukiZygisk artifact missing: $artifact/$asset"
+
+        stage_asset() {
+          local name="$1"
+          local split_dir="$2"
+          if [ -f "$split_dir/$name" ]; then
+            cp "$split_dir/$name" ./userspace/ksud/assets/
+          elif [ -f "$base_artifact/$name" ]; then
+            cp "$base_artifact/$name" ./userspace/ksud/assets/
+          else
+            echo "::error::YukiZygisk artifact missing: $name (checked $split_dir and $base_artifact)"
             exit 1
           fi
-          cp "$artifact/$asset" ./userspace/ksud/assets/
+        }
+
+        for asset in zygiskd64 libzygisk64.so libyloader64.so libyukizncore64.so; do
+          stage_asset "$asset" "$arm64_dir"
+        done
+        for asset in zygiskd32 libzygisk32.so libyloader32.so libyukizncore32.so; do
+          stage_asset "$asset" "$armv7_dir"
         done
 
         echo "YukiZygisk payload staged into ksud/assets:"
@@ -137,21 +188,11 @@ jobs:
           ./userspace/ksud/assets/libyukizncore64.so \
           ./userspace/ksud/assets/libyukizncore32.so
 
-    # - name: Install UPX
-    #   run: |
-    #     UPX_VERSION="4.2.4"
-    #     wget -q "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz"
-    #     tar -xf "upx-${UPX_VERSION}-amd64_linux.tar.xz"
-    #     sudo mv "upx-${UPX_VERSION}-amd64_linux/upx" /usr/local/bin/
-    #     rm -rf "upx-${UPX_VERSION}-amd64_linux" "upx-${UPX_VERSION}-amd64_linux.tar.xz"
-    #     upx --version | head -1
-
     - name: Build ksud
       run: |
         cd userspace/ksud
         mkdir -p build && cd build
         
-        # Cross-compile using Android NDK toolchain
         TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
         export CC="$TOOLCHAIN/bin/${{ steps.target.outputs.android_target }}-clang"
         export CXX="$TOOLCHAIN/bin/${{ steps.target.outputs.android_target }}-clang++"
@@ -172,7 +213,6 @@ jobs:
 
         ninja
         
-        # Show binary info
         ls -lh ksud
         file ksud
         if [ "${{ inputs.pack_yukizygisk }}" = "true" ]; then
@@ -188,6 +228,7 @@ jobs:
             echo "  $asset"
           done
         fi
+
     - name: Import GPG key
       if: github.event_name != 'pull_request'
       env:

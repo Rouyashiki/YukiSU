@@ -10,6 +10,14 @@ on:
         required: false
         type: string
         default: ubuntu-latest
+      build_payload:
+        required: false
+        type: boolean
+        default: true
+      run_tests:
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       target:
@@ -22,6 +30,14 @@ on:
         required: false
         type: string
         default: ubuntu-latest
+      build_payload:
+        required: false
+        type: boolean
+        default: true
+      run_tests:
+        required: false
+        type: boolean
+        default: true
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -29,19 +45,67 @@ env:
 
 jobs:
   build:
+    if: inputs.build_payload
+    name: build (${{ matrix.abi }})
     runs-on: ${{ inputs.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            android_target: aarch64-linux-android31
+            suffix: "64"
+            verify_inject: "true"
+          - abi: armeabi-v7a
+            android_target: armv7a-linux-androideabi31
+            suffix: "32"
+            verify_inject: "false"
     steps:
+      - name: Validate package target
+        run: |
+          case "${{ inputs.target }}" in
+            aarch64-linux-android|aarch64) ;;
+            *)
+              echo "YukiZygisk workflow supports aarch64 only, got: ${{ inputs.target }}"
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-          submodules: recursive
+          fetch-depth: 1
 
-      - name: Setup Android SDK and pinned NDK
+      - name: Checkout YukiZygisk submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          git submodule sync --recursive userspace/zygisk/third_party/yukiconnector
+          git submodule update --init --recursive --depth 1 --jobs 4 -- userspace/zygisk/third_party/yukiconnector || \
+            git submodule update --init --recursive --jobs 4 -- userspace/zygisk/third_party/yukiconnector
+
+      - name: Check preinstalled NDK
+        id: ndk_check
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          ndk_root="$sdk_root/ndk/$ANDROID_NDK_VERSION"
+          if [ -x "$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "ANDROID_NDK_HOME=$ndk_root" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_ROOT=$ndk_root" >> "$GITHUB_ENV"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Android SDK and pinned NDK (fallback)
+        if: steps.ndk_check.outputs.hit != 'true'
         uses: android-actions/setup-android@v4
         with:
-          packages: platform-tools ndk;30.0.16248370
+          packages: ndk;30.0.16248370
 
-      - name: Select pinned NDK
+      - name: Select pinned NDK (fallback)
+        if: steps.ndk_check.outputs.hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -52,96 +116,93 @@ jobs:
           echo "ANDROID_NDK_HOME=$ndk_root" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ndk_root" >> "$GITHUB_ENV"
 
-      - name: Determine target settings
-        id: target
-        run: |
-          case "${{ inputs.target }}" in
-            aarch64-linux-android|aarch64)
-              echo "abi=arm64-v8a" >> "$GITHUB_OUTPUT"
-              echo "android_target=aarch64-linux-android31" >> "$GITHUB_OUTPUT"
-              echo "daemon_target=aarch64-linux-android31" >> "$GITHUB_OUTPUT"
-              echo "abi32=armeabi-v7a" >> "$GITHUB_OUTPUT"
-              echo "android_target32=armv7a-linux-androideabi31" >> "$GITHUB_OUTPUT"
-              echo "daemon_target32=armv7a-linux-androideabi31" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "YukiZygisk workflow supports aarch64 only, got: ${{ inputs.target }}"
-              exit 1
-              ;;
-          esac
-
-      - name: Build YukiZygisk payload
+      - name: Build YukiZygisk (${{ matrix.abi }})
+        shell: bash
         run: |
           set -euo pipefail
-          python3 userspace/zygisk/inject/generate.py --ndk "$ANDROID_NDK_HOME"
+          if [ "${{ matrix.verify_inject }}" = "true" ]; then
+            python3 userspace/zygisk/inject/generate.py --ndk "$ANDROID_NDK_HOME"
+          fi
           core_dir="$PWD/userspace/zygisk/core"
           daemon_dir="$PWD/userspace/zygisk/daemon"
           TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
           export AR="$TOOLCHAIN/bin/llvm-ar"
           export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
           export STRIP="$TOOLCHAIN/bin/llvm-strip"
+          export CC="$TOOLCHAIN/bin/${{ matrix.android_target }}-clang"
+          export CXX="$TOOLCHAIN/bin/${{ matrix.android_target }}-clang++"
 
           build_payload() {
             local source_dir="$1"
-            local abi="$2"
-            local android_target="$3"
-            local build_dir="$4"
-            export CC="$TOOLCHAIN/bin/${android_target}-clang"
-            export CXX="$TOOLCHAIN/bin/${android_target}-clang++"
+            local build_dir="$2"
             cmake -S "$source_dir" -B "$build_dir" \
               -G Ninja \
               -DCMAKE_SYSTEM_NAME=Android \
-              -DCMAKE_ANDROID_ARCH_ABI="$abi" \
+              -DCMAKE_ANDROID_ARCH_ABI="${{ matrix.abi }}" \
               -DCMAKE_ANDROID_NDK="$ANDROID_NDK_HOME" \
               -DCMAKE_SYSTEM_VERSION=31 \
               -DCMAKE_C_COMPILER="$CC" \
               -DCMAKE_CXX_COMPILER="$CXX" \
               -DCMAKE_BUILD_TYPE=Release \
               -DYUKISU_ENABLE_CLANG_TIDY=OFF
-            cmake --build "$build_dir"
+            cmake --build "$build_dir" --parallel
           }
 
-          build_payload "$core_dir" "${{ steps.target.outputs.abi }}" \
-            "${{ steps.target.outputs.android_target }}" "$core_dir/build"
-          build_payload "$daemon_dir" "${{ steps.target.outputs.abi }}" \
-            "${{ steps.target.outputs.daemon_target }}" "$daemon_dir/build"
-          build_payload "$core_dir" "${{ steps.target.outputs.abi32 }}" \
-            "${{ steps.target.outputs.android_target32 }}" "$core_dir/build-armv7"
-          build_payload "$daemon_dir" "${{ steps.target.outputs.abi32 }}" \
-            "${{ steps.target.outputs.daemon_target32 }}" "$daemon_dir/build-armv7"
+          build_payload "$core_dir" "$core_dir/build-${{ matrix.abi }}"
+          build_payload "$daemon_dir" "$daemon_dir/build-${{ matrix.abi }}"
 
-          dist="$core_dir/dist"
+          dist="$core_dir/dist-${{ matrix.abi }}"
           rm -rf "$dist"
           mkdir -p "$dist"
-          cp "$daemon_dir"/build/zygiskd64 \
-            "$daemon_dir"/build-armv7/zygiskd32 \
-            "$core_dir"/build/libzygisk64.so \
-            "$core_dir"/build/libyloader64.so \
-            "$core_dir"/build/libyukizncore64.so \
-            "$core_dir"/build-armv7/libzygisk32.so \
-            "$core_dir"/build-armv7/libyloader32.so \
-            "$core_dir"/build-armv7/libyukizncore32.so "$dist/"
-          for asset in zygiskd64 zygiskd32 \
-            libzygisk64.so libzygisk32.so \
-            libyloader64.so libyloader32.so \
-            libyukizncore64.so libyukizncore32.so; do
+          suffix="${{ matrix.suffix }}"
+          cp "$daemon_dir/build-${{ matrix.abi }}/zygiskd${suffix}" \
+            "$core_dir/build-${{ matrix.abi }}/libzygisk${suffix}.so" \
+            "$core_dir/build-${{ matrix.abi }}/libyloader${suffix}.so" \
+            "$core_dir/build-${{ matrix.abi }}/libyukizncore${suffix}.so" "$dist/"
+          for asset in "zygiskd${suffix}" "libzygisk${suffix}.so" \
+            "libyloader${suffix}.so" "libyukizncore${suffix}.so"; do
             test -s "$dist/$asset"
           done
           ls -lh "$dist"/*
           file "$dist"/*
 
+      - name: Upload YukiZygisk (${{ matrix.abi }}) artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: yukizygisk-${{ inputs.target }}-${{ matrix.abi }}
+          path: userspace/zygisk/core/dist-${{ matrix.abi }}/*
+          if-no-files-found: error
+
+  host-tests:
+    if: inputs.run_tests
+    name: host-tests
+    runs-on: ${{ inputs.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Checkout YukiZygisk submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          git submodule sync --recursive userspace/zygisk/third_party/yukiconnector
+          git submodule update --init --recursive --depth 1 --jobs 4 -- userspace/zygisk/third_party/yukiconnector || \
+            git submodule update --init --recursive --jobs 4 -- userspace/zygisk/third_party/yukiconnector
+
       - name: Run host tests
         shell: bash
         run: |
           set -euo pipefail
-          python3 userspace/zygisk/tests/run_caller_anchor_tests.py --build-dir "${RUNNER_TEMP}/su_ca"
-          python3 userspace/zygisk/tests/run_soinfo_layout_tests.py --build-dir "${RUNNER_TEMP}/su_sl"
-          sudo python3 userspace/zygisk/tests/run_mount_ns_tests.py
+          python3 userspace/zygisk/tests/run_caller_anchor_tests.py --build-dir "${RUNNER_TEMP}/su_ca" &
+          pid_ca=$!
+          python3 userspace/zygisk/tests/run_soinfo_layout_tests.py --build-dir "${RUNNER_TEMP}/su_sl" &
+          pid_sl=$!
+          sudo python3 userspace/zygisk/tests/run_mount_ns_tests.py &
+          pid_ns=$!
+          rc=0
+          wait "$pid_ca" || rc=1
+          wait "$pid_sl" || rc=1
+          wait "$pid_ns" || rc=1
+          test "$rc" -eq 0
           sudo python3 userspace/zygisk/tests/run_host_tests.py
-
-      - name: Upload YukiZygisk artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: yukizygisk-${{ inputs.target }}
-          path: userspace/zygisk/core/dist/*
-          if-no-files-found: error

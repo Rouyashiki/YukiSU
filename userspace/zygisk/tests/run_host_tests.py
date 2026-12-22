@@ -1,12 +1,18 @@
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import tempfile
 
 
 def run(*args):
-    subprocess.run(args, check=True)
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.returncode != 0:
+        sys.stderr.write(f'FAILED command: {" ".join(map(str, args))}\n{result.stdout}\n')
+        raise subprocess.CalledProcessError(result.returncode, args, output=result.stdout)
+    return result.stdout
 
 
 if os.geteuid() != 0:
@@ -126,57 +132,113 @@ int main() {
 '''
 with tempfile.TemporaryDirectory(prefix='yz-host-tests-') as temporary:
     build = Path(temporary)
-    status = build / 'fixed-policy-status'
-    run(compiler, *flags, '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
-        '-include', 'linux/types.h', '-I' + str(root / 'userspace/ksud/src'),
-        str(root / 'userspace/zygisk/tests/fixed_policy_status_test.cpp'), '-o', str(status))
-    report = subprocess.check_output([status], text=True)
-    assert 'error -13' in report and 'source=domain target=test_daemon class=fd missing_av=0x4' in report
-    denied = subprocess.check_output([status, 'denied'], text=True)
-    assert 'Fixed SELinux policy denied access' in denied
-    assert 'source=netd target=yukizygisk_file class=file missing_av=0x44412' in denied
-    assert 'Fixed SELinux policy' not in subprocess.check_output([status, 'legacy'], text=True)
-    assert 'Native modules: disabled' in subprocess.check_output([status, 'native-disabled'], text=True)
-    replay = build / 'crash_protection_test'
-    run(compiler, *flags, str(root / 'userspace/zygisk/tests/crash_protection_test.cpp'),
-        str(root / 'userspace/zygisk/daemon/crash_monitor.cpp'),
-        '-Wl,--wrap=flock', '-Wl,--wrap=fsync', '-Wl,--wrap=unlinkat', '-o', str(replay))
-    run(str(replay))
-    catalog_binary = build / 'catalog_test'
-    run(compiler, *flags,
-        str(root / 'userspace/zygisk/tests/catalog_test.cpp'),
-        str(root / 'userspace/zygisk/daemon/catalog.cpp'),
-        str(root / 'userspace/zygisk/daemon/crash_monitor.cpp'),
-        '-o', str(catalog_binary))
-    run(str(catalog_binary))
-    fixture = os.environ.get('YZ_TOMBSTONE_FIXTURE')
-    if fixture:
-        run(str(replay), fixture)
+    workers = min(8, os.cpu_count() or 4)
+    endpoint = root / 'userspace/zygisk/endpoint.cpp'
+    crash_monitor_obj = build / 'crash_monitor.o'
+    catalog_obj = build / 'catalog.o'
+    endpoint_obj = build / 'endpoint.o'
+
+    with ThreadPoolExecutor(max_workers=3) as precompile_pool:
+        pre_futures = [
+            precompile_pool.submit(
+                run, compiler, *flags, '-pthread', '-c',
+                str(root / 'userspace/zygisk/daemon/crash_monitor.cpp'),
+                '-o', str(crash_monitor_obj)),
+            precompile_pool.submit(
+                run, compiler, *flags, '-pthread', '-c',
+                str(root / 'userspace/zygisk/daemon/catalog.cpp'),
+                '-o', str(catalog_obj)),
+            precompile_pool.submit(
+                run, compiler, *flags, '-pthread', '-c',
+                str(endpoint), '-o', str(endpoint_obj)),
+        ]
+        for fut in pre_futures:
+            fut.result()
+
+    tasks = []
+
+    def add_task(name, fn):
+        tasks.append((name, fn))
+
+    def task_fixed_policy_status():
+        status = build / 'fixed-policy-status'
+        out = run(compiler, *flags, '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+                  '-include', 'linux/types.h', '-I' + str(root / 'userspace/ksud/src'),
+                  str(root / 'userspace/zygisk/tests/fixed_policy_status_test.cpp'), '-o', str(status))
+        report = subprocess.check_output([status], text=True)
+        assert 'error -13' in report and 'source=domain target=test_daemon class=fd missing_av=0x4' in report
+        denied = subprocess.check_output([status, 'denied'], text=True)
+        assert 'Fixed SELinux policy denied access' in denied
+        assert 'source=netd target=yukizygisk_file class=file missing_av=0x44412' in denied
+        assert 'Fixed SELinux policy' not in subprocess.check_output([status, 'legacy'], text=True)
+        assert 'Native modules: disabled' in subprocess.check_output([status, 'native-disabled'], text=True)
+        return out
+
+    add_task('fixed_policy_status', task_fixed_policy_status)
+
+    def task_crash_protection():
+        replay = build / 'crash_protection_test'
+        out = run(compiler, *flags, str(root / 'userspace/zygisk/tests/crash_protection_test.cpp'),
+                  str(crash_monitor_obj),
+                  '-Wl,--wrap=flock', '-Wl,--wrap=fsync', '-Wl,--wrap=unlinkat', '-o', str(replay))
+        out += run(str(replay))
+        fixture = os.environ.get('YZ_TOMBSTONE_FIXTURE')
+        if fixture:
+            out += run(str(replay), fixture)
+        return out
+
+    add_task('crash_protection_test', task_crash_protection)
+
+    def task_catalog():
+        catalog_binary = build / 'catalog_test'
+        out = run(compiler, *flags,
+                  str(root / 'userspace/zygisk/tests/catalog_test.cpp'),
+                  str(catalog_obj), str(crash_monitor_obj),
+                  '-o', str(catalog_binary))
+        return out + run(str(catalog_binary))
+
+    add_task('catalog_test', task_catalog)
+
     source = build / 'netlink_test.cpp'
     source.write_text(netlink)
-    binary = build / 'netlink_test'
-    run(compiler, *flags, str(source), '-o', str(binary))
-    run(str(binary))
+
+    def task_netlink():
+        binary = build / 'netlink_test'
+        return run(compiler, *flags, str(source), '-o', str(binary)) + run(str(binary))
+
+    add_task('netlink_test', task_netlink)
+
     payload_assets = os.environ.get('YZ_PAYLOAD_ASSETS')
     if payload_assets:
-        migration = build / 'payload_migration_test'
-        run(compiler, *flags, '-include', 'linux/types.h',
-            str(root / 'userspace/zygisk/tests/payload_migration_test.cpp'),
-            str(root / 'userspace/ksud/src/core/assets.cpp'),
-            str(root / 'userspace/ksud/src/yukizygisk_snapshot.cpp'),
-            '-o', str(migration))
-        run(str(migration), payload_assets)
-    endpoint = root / 'userspace/zygisk/endpoint.cpp'
-    binary = build / 'endpoint_test'
-    run(compiler, *flags, '-pthread',
-        str(root / 'userspace/zygisk/tests/endpoint_test.cpp'), str(endpoint),
-        '-Wl,--wrap=connect', '-o', str(binary))
-    run(str(binary))
+        def task_payload_migration():
+            migration = build / 'payload_migration_test'
+            out = run(compiler, *flags, '-include', 'linux/types.h',
+                      str(root / 'userspace/zygisk/tests/payload_migration_test.cpp'),
+                      str(root / 'userspace/ksud/src/core/assets.cpp'),
+                      str(root / 'userspace/ksud/src/yukizygisk_snapshot.cpp'),
+                      '-o', str(migration))
+            return out + run(str(migration), payload_assets)
+
+        add_task('payload_migration_test', task_payload_migration)
+
+    def task_endpoint():
+        binary = build / 'endpoint_test'
+        out = run(compiler, *flags, '-pthread',
+                  str(root / 'userspace/zygisk/tests/endpoint_test.cpp'), str(endpoint_obj),
+                  '-Wl,--wrap=connect', '-o', str(binary))
+        return out + run(str(binary))
+
+    add_task('endpoint_test', task_endpoint)
+
     load_config = root / 'userspace/zygisk/tests/load_config_test.cpp'
     if load_config.is_file():
-        binary = build / 'load_config_test'
-        run(compiler, *flags, '-pthread', str(load_config), str(endpoint), '-o', str(binary))
-        run(str(binary))
+        def task_load_config():
+            binary = build / 'load_config_test'
+            out = run(compiler, *flags, '-pthread', str(load_config), str(endpoint_obj), '-o', str(binary))
+            return out + run(str(binary))
+
+        add_task('load_config_test', task_load_config)
+
     batch_cache = root / 'userspace/zygisk/tests/batch_cache_test.cpp'
     if batch_cache.is_file():
         types_begin = daemon.index('struct CachedModuleImage {')
@@ -185,12 +247,16 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-') as temporary:
         cache_end = daemon.index('/* Receive one fd via SCM_RIGHTS. */', cache_begin)
         (build / 'daemon_cache_slice.inc').write_text(
             daemon[types_begin:types_end] + '\n' + daemon[cache_begin:cache_end])
-        binary = build / 'batch_cache_test'
-        run(compiler, *flags, '-pthread', '-I' + str(build), str(batch_cache),
-            str(root / 'userspace/zygisk/daemon/catalog.cpp'),
-            str(root / 'userspace/zygisk/daemon/crash_monitor.cpp'),
-            '-o', str(binary))
-        run(str(binary))
+
+        def task_batch_cache():
+            binary = build / 'batch_cache_test'
+            out = run(compiler, *flags, '-pthread', '-I' + str(build), str(batch_cache),
+                      str(catalog_obj), str(crash_monitor_obj),
+                      '-o', str(binary))
+            return out + run(str(binary))
+
+        add_task('batch_cache_test', task_batch_cache)
+
     daemon_src = (root / 'userspace/zygisk/daemon/zygiskd.cpp').read_text()
     slot_start = daemon_src.index('ReportedZygoteGeneration &ensure_reported_zygote_slot(')
     note_start = daemon_src.index('void note_reported_zygote_module(', slot_start)
@@ -376,15 +442,18 @@ int main() {
   return 0;
 }
 ''')
-    child_fast_path_bin = build / 'child_fast_path_test'
-    run(compiler, *flags, '-I' + str(build),
-        '-I' + str(root / 'userspace/zygisk/core/src'),
-        '-DYUKIZYGISK_RUNTIME_LOG=1', '-DYUKIZYGISK_LOG_SOURCE=1',
-        '-fno-builtin-malloc', '-Wl,--wrap=malloc',
-        str(child_fast_path_test),
-        str(root / 'userspace/zygisk/core/src/runtime_log.cpp'),
-        '-o', str(child_fast_path_bin))
-    run(str(child_fast_path_bin))
+    def task_child_fast_path():
+        child_fast_path_bin = build / 'child_fast_path_test'
+        out = run(compiler, *flags, '-I' + str(build),
+                  '-I' + str(root / 'userspace/zygisk/core/src'),
+                  '-DYUKIZYGISK_RUNTIME_LOG=1', '-DYUKIZYGISK_LOG_SOURCE=1',
+                  '-fno-builtin-malloc', '-Wl,--wrap=malloc',
+                  str(child_fast_path_test),
+                  str(root / 'userspace/zygisk/core/src/runtime_log.cpp'),
+                  '-o', str(child_fast_path_bin))
+        return out + run(str(child_fast_path_bin))
+
+    add_task('child_fast_path_test', task_child_fast_path)
 
     linker_src = (root / 'userspace/zygisk/core/src/linker_runtime.cpp').read_text()
     assert 'pthread_key_create' not in linker_src and 'pthread_key_delete' not in linker_src
@@ -630,42 +699,67 @@ int main() {
   return 0;
 }
 ''')
-    p1_bin = build / 'p1_runtime_hygiene_test'
-    run(compiler, *flags, '-pthread', '-I' + str(build),
-        '-Wl,--wrap=pthread_key_create', '-Wl,--wrap=pthread_key_delete',
-        '-Wl,--wrap=madvise', str(p1_test), '-o', str(p1_bin))
-    run(str(p1_bin))
+    def task_p1_runtime_hygiene():
+        p1_bin = build / 'p1_runtime_hygiene_test'
+        out = run(compiler, *flags, '-pthread', '-I' + str(build),
+                  '-Wl,--wrap=pthread_key_create', '-Wl,--wrap=pthread_key_delete',
+                  '-Wl,--wrap=madvise', str(p1_test), '-o', str(p1_bin))
+        return out + run(str(p1_bin))
+
+    add_task('p1_runtime_hygiene_test', task_p1_runtime_hygiene)
 
     yukilinker = root / 'userspace/zygisk/third_party/yukiconnector/third_party/yukilinker'
     cfi_src = (yukilinker / 'src/bionic/cfi_shadow.cpp').read_text()
     cfi_begin = cfi_src.index('constexpr uintptr_t kCfiShadowGranularity')
     cfi_end = cfi_src.index('\n}  // namespace yukilinker::bionic::detail', cfi_begin)
     (build / 'cfi_shadow_under_test.inc').write_text(cfi_src[cfi_begin:cfi_end] + '\n')
-    cfi_bin = build / 'cfi_shadow_test'
-    run(compiler, *flags, '-I' + str(build),
-        str(root / 'userspace/zygisk/tests/cfi_shadow_test.cpp'), '-o', str(cfi_bin))
-    run(str(cfi_bin))
+
+    def task_cfi_shadow():
+        cfi_bin = build / 'cfi_shadow_test'
+        out = run(compiler, *flags, '-I' + str(build),
+                  str(root / 'userspace/zygisk/tests/cfi_shadow_test.cpp'), '-o', str(cfi_bin))
+        return out + run(str(cfi_bin))
+
+    add_task('cfi_shadow_test', task_cfi_shadow)
 
     _host_machine = platform.machine().lower()
     _barrier_arch = 'arm64' if _host_machine in ('aarch64', 'arm64') else (
         'arm32' if _host_machine.startswith('arm') else 'x86')
-    scope_bin = build / 'module_exception_scope_test'
-    run(compiler, *flags, '-pthread', '-fexceptions', '-fno-rtti',
-        '-I' + str(root), '-I' + str(yukilinker / 'include'),
-        str(yukilinker / 'src/runtime/module_exception_bridge.cpp'),
-        str(yukilinker / f'src/arch/{_barrier_arch}/call_barrier.S'),
-        str(root / 'userspace/zygisk/tests/module_exception_scope_test.cpp'),
-        '-o', str(scope_bin))
-    run(str(scope_bin))
 
-    ioac_bin = build / 'ioac_guard_test'
-    run(compiler, *flags,
-        str(root / 'userspace/zygisk/tests/ioac_guard_test.cpp'),
-        '-o', str(ioac_bin))
-    run(str(ioac_bin))
+    def task_module_exception_scope():
+        scope_bin = build / 'module_exception_scope_test'
+        out = run(compiler, *flags, '-pthread', '-fexceptions', '-fno-rtti',
+                  '-I' + str(root), '-I' + str(yukilinker / 'include'),
+                  str(yukilinker / 'src/runtime/module_exception_bridge.cpp'),
+                  str(yukilinker / f'src/arch/{_barrier_arch}/call_barrier.S'),
+                  str(root / 'userspace/zygisk/tests/module_exception_scope_test.cpp'),
+                  '-o', str(scope_bin))
+        return out + run(str(scope_bin))
 
-    tcd_bin = build / 'text_cow_discard_test'
-    run(compiler, *flags,
-        str(root / 'userspace/zygisk/tests/text_cow_discard_test.cpp'),
-        '-o', str(tcd_bin))
-    run(str(tcd_bin))
+    add_task('module_exception_scope_test', task_module_exception_scope)
+
+    def task_ioac_guard():
+        ioac_bin = build / 'ioac_guard_test'
+        out = run(compiler, *flags,
+                  str(root / 'userspace/zygisk/tests/ioac_guard_test.cpp'),
+                  '-o', str(ioac_bin))
+        return out + run(str(ioac_bin))
+
+    add_task('ioac_guard_test', task_ioac_guard)
+
+    def task_text_cow_discard():
+        tcd_bin = build / 'text_cow_discard_test'
+        out = run(compiler, *flags,
+                  str(root / 'userspace/zygisk/tests/text_cow_discard_test.cpp'),
+                  '-o', str(tcd_bin))
+        return out + run(str(tcd_bin))
+
+    add_task('text_cow_discard_test', task_text_cow_discard)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        submitted = [(name, pool.submit(fn)) for name, fn in tasks]
+        for name, fut in submitted:
+            output = fut.result()
+            if output:
+                sys.stdout.write(output)
+                sys.stdout.flush()

@@ -82,6 +82,15 @@ jobs:
     uses: ./.github/workflows/yukizygisk.yml
     with:
       target: aarch64-linux-android
+      build_payload: true
+      run_tests: false
+
+  test-yukizygisk:
+    uses: ./.github/workflows/yukizygisk.yml
+    with:
+      target: aarch64-linux-android
+      build_payload: false
+      run_tests: true
 
   build-ksud:
     needs: [build-lkm, build-ksuinit, build-yukizygisk]
@@ -111,9 +120,28 @@ jobs:
         working-directory: .
         run: |
           set -euo pipefail
-          git submodule sync --recursive
-          git submodule update --init --recursive --depth 1 --jobs 8 || \
-            git submodule update --init --recursive --jobs 8
+          top_submodules=(
+            userspace/ksud/third_party/MagiskbootAlone
+            userspace/ksud/third_party/avbctlAlone
+            userspace/ksud/third_party/bootctlAlone
+            userspace/ksud/third_party/lua
+            userspace/ksud/third_party/mbedtls
+            userspace/ksud/third_party/mkbootfsAlone
+            userspace/ksud/third_party/ndk-busybox
+            userspace/ksud/third_party/readelf_toyboxAlone
+            userspace/ksud/third_party/resetpropAlone
+            userspace/ksud/third_party/xz
+            userspace/zygisk/third_party/yukiconnector
+          )
+          git submodule sync -- "${top_submodules[@]}"
+          git submodule update --init --depth 1 --jobs 8 -- "${top_submodules[@]}" || \
+            git submodule update --init --jobs 8 -- "${top_submodules[@]}"
+          git -C userspace/ksud/third_party/MagiskbootAlone submodule sync -- external/lz4
+          git -C userspace/ksud/third_party/MagiskbootAlone submodule update --init --depth 1 -- external/lz4 || \
+            git -C userspace/ksud/third_party/MagiskbootAlone submodule update --init -- external/lz4
+          git -C userspace/zygisk/third_party/yukiconnector submodule sync --recursive
+          git -C userspace/zygisk/third_party/yukiconnector submodule update --init --recursive --depth 1 --jobs 4 || \
+            git -C userspace/zygisk/third_party/yukiconnector submodule update --init --recursive --jobs 4
 
       - name: Determine manager variant for telegram bot
         id: determine
@@ -160,12 +188,30 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Setup Android SDK
+      - name: Check preinstalled NDK
+        id: ndk_check
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          ndk_root="$sdk_root/ndk/$ANDROID_NDK_VERSION"
+          if [ -x "$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ] && \
+             [ -f "$sdk_root/licenses/android-sdk-license" ]; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "ANDROID_NDK_HOME=$ndk_root" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_ROOT=$ndk_root" >> "$GITHUB_ENV"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Android SDK (fallback)
+        if: steps.ndk_check.outputs.hit != 'true'
         uses: android-actions/setup-android@v4
         with:
           packages: platform-tools ndk;30.0.16248370
 
-      - name: Select pinned NDK
+      - name: Select pinned NDK (fallback)
+        if: steps.ndk_check.outputs.hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -248,8 +294,8 @@ jobs:
         run: ./gradlew lintDebug lintRelease --build-cache --no-daemon -PABI=arm64-v8a
 
   repack-manager:
-    needs: [build-manager, lint-manager, build-ksud, generate-key]
-    if: github.event_name != 'pull_request' && always() && needs.build-manager.result == 'success' && needs.lint-manager.result == 'success' && needs.build-ksud.result == 'success' && needs.generate-key.result == 'success'
+    needs: [build-manager, lint-manager, test-yukizygisk, build-ksud, generate-key]
+    if: github.event_name != 'pull_request' && always() && needs.build-manager.result == 'success' && needs.lint-manager.result == 'success' && needs.test-yukizygisk.result == 'success' && needs.build-ksud.result == 'success' && needs.generate-key.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
