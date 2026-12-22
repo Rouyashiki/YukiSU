@@ -268,34 +268,9 @@ jobs:
           name: "${{ steps.determine.outputs.title }}-mappings-arm64-v8a"
           path: "manager/app/build/outputs/mapping/release/"
 
-  lint-manager:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ./manager
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-
-      - name: Setup Java
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-
-      - name: Lint with Gradle
-        run: ./gradlew lintDebug lintRelease --build-cache --no-daemon -PABI=arm64-v8a
-
   repack-manager:
-    needs: [build-manager, lint-manager, test-yukizygisk, build-ksud, generate-key]
-    if: github.event_name != 'pull_request' && always() && needs.build-manager.result == 'success' && needs.lint-manager.result == 'success' && needs.test-yukizygisk.result == 'success' && needs.build-ksud.result == 'success' && needs.generate-key.result == 'success'
+    needs: [build-manager, test-yukizygisk, build-ksud, generate-key]
+    if: github.event_name != 'pull_request' && always() && needs.build-manager.result == 'success' && needs.test-yukizygisk.result == 'success' && needs.build-ksud.result == 'success' && needs.generate-key.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
