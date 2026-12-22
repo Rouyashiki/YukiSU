@@ -25,7 +25,6 @@
 #include <ctime>
 #include <filesystem>
 #include <optional>
-#include <sstream>
 #include <string_view>
 #include <vector>
 
@@ -1293,14 +1292,24 @@ int boot_patch_impl(const std::vector<std::string>& args) {
             cleanup();
             return 1;
         }
-        std::istringstream entries(*existing);
-        for (std::string entry; entries >> entry;) {
-            const auto key = entry.substr(0, entry.find('='));
+        constexpr std::string_view kWhitespace = " \t\r\n\v\f";
+        const std::string_view text(*existing);
+        size_t cursor = 0;
+        while (cursor < text.size()) {
+            const size_t start = text.find_first_not_of(kWhitespace, cursor);
+            if (start == std::string_view::npos)
+                break;
+            const size_t finish = text.find_first_of(kWhitespace, start);
+            const std::string_view token = finish == std::string_view::npos
+                                               ? text.substr(start)
+                                               : text.substr(start, finish - start);
+            cursor = finish == std::string_view::npos ? text.size() : finish;
+            const auto key = token.substr(0, token.find('='));
             if (key == "allow_shell" || key == "norc" || key == "preinit" ||
                 key == "force_feature" || key == "block_modules" ||
                 (have_boot_uts_config && key.compare(0, 9, "uts_boot_") == 0))
                 continue;
-            ksu_config.push_back(std::move(entry));
+            ksu_config.emplace_back(token);
         }
     }
     if (bundled_lkm)

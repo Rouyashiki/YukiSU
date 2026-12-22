@@ -73,7 +73,6 @@ add_test(NAME kagami_mount_gate COMMAND ${Python3_EXECUTABLE}
 set_tests_properties(kagami_mount_gate PROPERTIES TIMEOUT 20)
 
 find_package(LibLZMA REQUIRED)
-find_package(ZLIB REQUIRED)
 set(ASSET_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/assets")
 file(MAKE_DIRECTORY "${ASSET_FIXTURE}")
 string(REPEAT "first-kernel-payload" 9000 first)
@@ -95,7 +94,7 @@ add_executable(asset_data_test ../asset_data_test.cpp
 target_include_directories(asset_data_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}"
     "${KSUD_ROOT}/src" "${KSUD_ROOT}/../.." "${KSUD_ROOT}/third_party/mbedtls/include")
 target_compile_definitions(asset_data_test PRIVATE MBEDTLS_CONFIG_FILE="asset_mbedtls_config.h")
-target_link_libraries(asset_data_test PRIVATE LibLZMA::LibLZMA ZLIB::ZLIB)
+target_link_libraries(asset_data_test PRIVATE LibLZMA::LibLZMA)
 target_link_options(asset_data_test PRIVATE -Wl,--wrap=mbedtls_sha256)
 add_test(NAME asset_data COMMAND asset_data_test "${ASSET_FIXTURE}")
 set_tests_properties(asset_data PROPERTIES TIMEOUT 20)

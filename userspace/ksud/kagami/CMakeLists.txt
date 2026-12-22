@@ -7,5 +7,5 @@ set(KAGAMI_SOURCES
     src/mount/overlayfs.cpp src/mount/storage.cpp src/embedded.cpp)
 add_library(ksud_kagami_objs OBJECT ${KAGAMI_SOURCES})
 target_include_directories(ksud_kagami_objs BEFORE PRIVATE include src ../src ../../..)
-target_compile_options(ksud_kagami_objs PRIVATE -fexceptions)
+target_compile_options(ksud_kagami_objs PRIVATE -O2 -fexceptions -funwind-tables)
 yukisu_enable_clang_tidy(ksud_kagami_objs CXX)

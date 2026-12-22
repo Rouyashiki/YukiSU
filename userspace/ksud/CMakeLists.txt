@@ -73,7 +73,8 @@ set(_COMMON_COMPILE_FLAGS
     -fvisibility=hidden          # Hide all symbols by default, shrink export table
     -fvisibility-inlines-hidden  # Hide inline function symbols
     -fno-rtti                    # Disable RTTI (no dynamic_cast/typeid usage in codebase)
-    -fno-asynchronous-unwind-tables  # Remove async unwind tables (C++ exceptions still work)
+    -fno-unwind-tables           # Override NDK default -funwind-tables on -fno-exceptions TUs
+    -fno-asynchronous-unwind-tables  # Remove async unwind tables
     -fmerge-all-constants        # Merge identical constants across translation units
     -fno-ident                   # Don't embed compiler version string into .comment section
     -fno-stack-protector         # Remove stack canary checks (unnecessary for root daemon)
@@ -116,7 +117,7 @@ else()
         " -Wl,--strip-all"            # Strip all symbols
         " -Wl,--exclude-libs,ALL"     # Don't export symbols from static libraries
         " -Wl,-O2"                    # Linker optimization level 2 (string table optimization etc.)
-        " -Wl,--lto-O3"              # LTO at O3 level (compile with Oz, but LTO pass uses O3 for aggressive inlining/elimination)
+        " -Wl,--lto-O2"               # LTO at O2 level (same binary size as O3, faster LTO codegen)
         " -Wl,--hash-style=gnu"       # GNU hash is more compact than sysv
         " -Wl,--build-id=none"        # Remove build-id note section
         " -Wl,-z,norelro"             # Remove RELRO segment (root tool doesn't need this security feature)
@@ -124,7 +125,7 @@ else()
 endif()
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}${_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
 
-foreach(source IN ITEMS lua/lua.h mbedtls/CMakeLists.txt mbedtls/framework/CMakeLists.txt
+foreach(source IN ITEMS lua/lua.h mbedtls/library/sha256.c
                         MagiskbootAlone/external/lz4/lib/lz4.c)
     if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/${source}")
         message(FATAL_ERROR
@@ -134,15 +135,7 @@ foreach(source IN ITEMS lua/lua.h mbedtls/CMakeLists.txt mbedtls/framework/CMake
 endforeach()
 
 include(cmake/Lua.cmake)
-
-# mbedTLS - SHA1/SHA256 + X.509/RSA/ECDSA (for MagiskbootAlone AVB and flash_partition SHA256)
-set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
-set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
-set(DISABLE_PACKAGE_CONFIG_AND_INSTALL ON CACHE BOOL "" FORCE)
-set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)  # avoid -Werror vs -fno-semantic-interposition on Apple Clang
-set(mbedtls_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls")
-add_subdirectory("${mbedtls_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/third_party/mbedtls")
-
+include(cmake/MbedTLS.cmake)
 include(cmake/ArchiveLibraries.cmake)
 
 set(LZ4_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/MagiskbootAlone/external/lz4/lib")
@@ -258,7 +251,8 @@ foreach(source IN LISTS AVBCTL_ALONE_SOURCES)
 endforeach()
 set_property(SOURCE ${AVBCTL_ALONE_SOURCES} APPEND PROPERTY
     COMPILE_DEFINITIONS _FILE_OFFSET_BITS=64)
-set_property(SOURCE ${AVBCTL_ALONE_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
+set_property(SOURCE ${AVBCTL_ALONE_SOURCES} APPEND PROPERTY
+    COMPILE_OPTIONS -fexceptions -funwind-tables)
 message(STATUS "avbctlAlone: building avbctl into ksud (multi-call)")
 set(RESETPROP_ALONE_DIR ${MAGISKTOOLS_ALONE_DIR}/resetpropAlone)
 set(MKBOOTFS_ALONE_DIR ${MAGISKTOOLS_ALONE_DIR}/mkbootfsAlone)
@@ -415,7 +409,7 @@ endif()
 # compilation database supplies the real target sysroot and flags to clang-tidy.
 list(APPEND KSUD_OUR_SOURCES ${REPO_ROOT}/userspace/common/cxx_slim.cpp)
 add_library(ksud_our_objs OBJECT ${KSUD_OUR_SOURCES})
-target_link_libraries(ksud_our_objs PRIVATE zip liblzma)
+target_link_libraries(ksud_our_objs PRIVATE liblzma)
 add_dependencies(ksud_our_objs ksud_version)
 target_include_directories(ksud_our_objs PRIVATE ${KSUD_INCLUDE_DIRS})
 target_compile_definitions(ksud_our_objs PRIVATE ${KSUD_DEFINES})
@@ -428,7 +422,12 @@ target_compile_options(ksud_our_objs PRIVATE ${KSUD_DEVIRT_FLAGS} -fno-exception
 set_source_files_properties(
     src/plugin/lua_engine.cpp
     src/boot/ramdisk_editor.cpp
-    PROPERTIES COMPILE_OPTIONS -fexceptions
+    PROPERTIES COMPILE_OPTIONS "-fexceptions;-funwind-tables"
+)
+set_source_files_properties(
+    src/archive_zip.cpp
+    src/xz_range.c
+    PROPERTIES COMPILE_OPTIONS "-O2"
 )
 yukisu_enable_clang_tidy(ksud_our_objs CXX)
 
@@ -464,6 +463,24 @@ if(MAGISKBOOT_ALONE_AVAILABLE)
     target_compile_features(ksud_thirdparty_objs PUBLIC cxx_std_17)
     target_compile_definitions(ksud_thirdparty_objs PRIVATE USE_LIBLZMA=1)
     target_link_libraries(ksud_thirdparty_objs PRIVATE liblzma)
+    set_source_files_properties(
+        ${MAGISKBOOT_ALONE_DIR}/src/base_host.cpp
+        ${MAGISKBOOT_ALONE_DIR}/src/boot_ramdisk.cpp
+        ${MAGISKBOOT_ALONE_DIR}/src/bootimg.cpp
+        ${MAGISKBOOT_ALONE_DIR}/src/chromeos.cpp
+        ${MAGISKBOOT_ALONE_DIR}/src/zimage.cpp
+        ${MAGISKBOOT_ALONE_DIR}/src/boot_crypto.cpp
+        ${MAGISKBOOT_ALONE_DIR}/src/cpio.cpp
+        ${MAGISKBOOT_ALONE_DIR}/src/magiskboot_main.cpp
+        PROPERTIES COMPILE_OPTIONS "-fexceptions;-funwind-tables"
+    )
+    set_source_files_properties(
+        ${LZ4_LIB_DIR}/lz4.c
+        ${LZ4_LIB_DIR}/lz4frame.c
+        ${LZ4_LIB_DIR}/lz4hc.c
+        ${LZ4_LIB_DIR}/xxhash.c
+        PROPERTIES COMPILE_OPTIONS "-O2"
+    )
 endif()
 
 # Executable: link object libs
@@ -484,7 +501,7 @@ if(NOT ANDROID)
     target_link_libraries(ksud PRIVATE pthread)
 endif()
 
-target_link_libraries(ksud PRIVATE lua z zip liblzma mbedx509 mbedcrypto dl m)
+target_link_libraries(ksud PRIVATE lua z liblzma mbedx509 mbedcrypto dl m)
 if(ANDROID)
     target_link_libraries(ksud PRIVATE log)
     target_link_options(ksud PRIVATE
@@ -498,18 +515,22 @@ endif()
 # Post-build Size Compression
 # ============================================================================
 
-# llvm-strip: more precise than --strip-all, removes .comment / .note misc sections
-find_program(LLVM_STRIP llvm-strip)
+# llvm-strip: more precise than --strip-all, removes .comment misc sections
+get_filename_component(_LLVM_TOOLCHAIN_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+find_program(LLVM_STRIP NAMES llvm-strip HINTS "${_LLVM_TOOLCHAIN_BIN}" NO_DEFAULT_PATH)
+if(NOT LLVM_STRIP)
+    find_program(LLVM_STRIP NAMES llvm-strip)
+endif()
+if(NOT LLVM_STRIP AND CMAKE_STRIP)
+    set(LLVM_STRIP "${CMAKE_STRIP}")
+endif()
 if(LLVM_STRIP)
     add_custom_command(TARGET ksud POST_BUILD
         COMMAND ${LLVM_STRIP}
             --strip-all                  # Remove all symbols
             --remove-section=.comment    # Remove compiler version info
-            --remove-section=.note       # Remove note section
-            --remove-section=.note.android.ident
-            --remove-section=.note.gnu.build-id
             $<TARGET_FILE:ksud>
-        COMMENT "llvm-strip: removing all debug info & note sections..."
+        COMMENT "llvm-strip: removing all debug info & comment sections..."
     )
 endif()
 

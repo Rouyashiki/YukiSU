@@ -40,10 +40,8 @@ ksud builds its third-party dependencies from **git submodules** in this directo
 
 ### ZIP and XZ libraries
 
-- **libzip 1.12**: `libzip/`, BSD-3-Clause, https://github.com/Rouyashiki/libzip
 - **liblzma 5.8.4**: `xz/`, 0BSD, https://github.com/Rouyashiki/xz
-- **libbzip2 1.0.8**: `bzip2/`, bzip2 BSD-style license, https://github.com/Rouyashiki/bzip2
-- **Purpose**: Shared ZIP reader for modules, plugins and AK3; native XZ resource decoding.
+- **Purpose**: Shared read-only ZIP reader (`src/archive_zip.cpp`, built on NDK `zlib` and `liblzma`) for modules, plugins and AK3; native XZ resource decoding with CRC-32, CRC-64 and SHA-256 checks.
 - **Build**: Local submodule sources compiled by `../cmake/ArchiveLibraries.cmake`.
 - **Init/update**: `git submodule update --init --recursive`
 - **Audit**: Exact revisions and license inputs are recorded in `manager/licenses/native-inputs.json` at the repository root.
@@ -63,10 +61,7 @@ ksud builds its third-party dependencies from **git submodules** in this directo
 - **License**: Apache-2.0 OR GPL-2.0-or-later
 - **Path**: `mbedtls/`
 - **Source**: https://github.com/Rouyashiki/mbedtls
-- **Version**: 3.6.2
-- **Purpose**: Cryptographic hashes, X.509 and RSA/ECDSA support
-- **Nested dependency**: `mbedtls/framework` uses
-  https://github.com/Rouyashiki/mbedtls-framework at the revision pinned by Mbed TLS.
+- **Purpose**: Minimal legacy crypto, X.509 and RSA/ECDSA subset compiled directly by `../cmake/MbedTLS.cmake` with `../cmake/ksud_mbedtls_config.h` (omitting TLS, PSA Crypto, and nested `framework`).
 
 ### LZ4 fallback
 
@@ -76,10 +71,11 @@ https://github.com/Rouyashiki/lz4) if that copy is absent.
 
 ### Management
 
-Submodules are declared in the root `.gitmodules`, with Mbed TLS's nested
-framework declared in its own `.gitmodules`. The ksud CMake build does not
-download dependency sources. MagiskbootAlone's separate standalone build has
-its own dependency configuration; ksud compiles its source files directly.
+Submodules are declared in the root `.gitmodules`. The ksud CMake build compiles
+the minimal Mbed TLS subset directly without initializing `mbedtls/framework`
+and does not download dependency sources. MagiskbootAlone's separate standalone
+build has its own dependency configuration; ksud compiles its source files
+directly.
 
 When updating a Git tag or submodule, also review the app's
 [open-source inventory](../../../../manager/licenses/README.md), including

@@ -935,25 +935,11 @@
     "texts": [
       "mbedtls.txt"
     ],
-    "evidence": "userspace/ksud/third_party/mbedtls/LICENSE; both Mbed TLS and its nested framework use Rouyashiki forks, with their revisions recorded in the generated open_source/inputs.json. The default configuration disables Everest and p256-m implementations; their generated static archives contain no defined symbols. They do not introduce additional runtime code in this build.",
+    "evidence": "userspace/ksud/third_party/mbedtls/LICENSE; userspace/ksud/cmake/MbedTLS.cmake and ksud_mbedtls_config.h compile only the minimal legacy crypto and X.509 certificate subset from the Rouyashiki Mbed TLS fork (with revision recorded in open_source/inputs.json), omitting the TLS stack, nested framework, Everest and p256-m.",
     "sourceTexts": [
       "userspace/ksud/third_party/mbedtls/LICENSE"
     ],
     "versionFrom": "userspace/ksud/third_party/mbedtls"
-  },
-  {
-    "id": "libzip",
-    "name": "libzip",
-    "license": "BSD-3-Clause",
-    "source": "https://github.com/Rouyashiki/libzip/tree/{revision}",
-    "texts": [
-      "libzip.txt"
-    ],
-    "evidence": "userspace/ksud/third_party/libzip/CMakeLists.txt and LICENSE; userspace/ksud/cmake/ArchiveLibraries.cmake selects the compiled features. The submodule revision is recorded in the generated open_source/inputs.json.",
-    "sourceTexts": [
-      "userspace/ksud/third_party/libzip/LICENSE"
-    ],
-    "versionFrom": "userspace/ksud/third_party/libzip"
   },
   {
     "id": "lz4",
@@ -1212,32 +1198,6 @@
       "userspace/ksud/third_party/xz/COPYING.0BSD"
     ],
     "versionFrom": "userspace/ksud/third_party/xz"
-  },
-  {
-    "id": "libbzip2",
-    "name": "libbzip2",
-    "license": "bzip2-1.0.6",
-    "source": "https://github.com/Rouyashiki/bzip2/tree/{revision}",
-    "texts": [
-      "libbzip2.txt"
-    ],
-    "evidence": "userspace/ksud/third_party/bzip2/Makefile and LICENSE; userspace/ksud/cmake/ArchiveLibraries.cmake builds libbzip2. The submodule revision is recorded in the generated open_source/inputs.json. The SPDX bzip2-1.0.6 identifier covers these 1.0.8 terms; it is a license identifier, not the library version.",
-    "sourceTexts": [
-      "userspace/ksud/third_party/bzip2/LICENSE"
-    ],
-    "versionFrom": "userspace/ksud/third_party/bzip2"
-  },
-  {
-    "id": "siphash",
-    "name": "SipHash (libzip)",
-    "license": "CC0-1.0",
-    "source": "https://github.com/Rouyashiki/libzip/blob/{revision}/lib/siphash.c",
-    "texts": [
-      "CC0-1.0.txt",
-      "siphash-NOTICE.txt"
-    ],
-    "evidence": "libzip/lib/CMakeLists.txt compiles siphash.c; zip_hash.c calls siphash. Both siphash.c and siphash.h carry the CC0 dedication, separate from libzip's BSD-3-Clause license.",
-    "versionFrom": "userspace/ksud/third_party/libzip"
   },
   {
     "id": "public-suffix-list",

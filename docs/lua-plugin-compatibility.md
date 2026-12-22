@@ -66,7 +66,7 @@ daemon 锁按插件 ID、回调名分别编码，避免 `a.b/tick` 与 `a/b.tick
 
 ## 验证入口
 
-Linux 宿主需要 CMake、C/C++ 编译器、Python 3 和 zlib 开发包；Lua、libzip 等复用仓库内构建方式。
+Linux 宿主需要 CMake、C/C++ 编译器、Python 3 和 zlib 开发包；Lua、liblzma 等复用仓库内构建方式。
 
 ```sh
 cmake -S userspace/ksud/tests/plugin -B build/plugin-compat

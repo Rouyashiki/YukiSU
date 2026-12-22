@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import zlib
 from pathlib import Path
 
 
@@ -45,7 +44,7 @@ class EmbedAssetsTest(unittest.TestCase):
                     self.assertFalse(generated.exists())
                     binary.unlink()
 
-    def test_assets_without_lkms_remain_zlib_only(self) -> None:
+    def test_assets_without_lkms_use_solid_payload_pack(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             assets = root / "assets"
@@ -62,15 +61,18 @@ class EmbedAssetsTest(unittest.TestCase):
             )
             source = generated.read_text(encoding="utf-8")
             self.assertNotIn("asset_lkm_pack_xz", source)
-            self.assertEqual(
-                payload,
-                zlib.decompress(extract_array(source, "asset_payload_bin")),
-            )
+            packed = extract_array(source, "asset_payload_pack_xz")
+            self.assertEqual(1, packed[7])
+            self.assertEqual(payload, lzma.decompress(packed))
             self.assertEqual(
                 hashlib.sha256(payload).digest(),
                 extract_array(source, "asset_payload_bin_sha256"),
             )
-            self.assertIn("AssetCodec::Zlib, 0, 0, asset_payload_bin_sha256", source)
+            self.assertIn(
+                f'{{"payload.bin", asset_payload_pack_xz, sizeof(asset_payload_pack_xz), '
+                f"{len(payload)}, 0, {len(payload)}, asset_payload_bin_sha256}},",
+                source,
+            )
             self.assertLess(
                 source.index("if (existing_asset_matches(dest_path, *entry))"),
                 source.index("unlink(dest_path.c_str());"),
@@ -113,8 +115,17 @@ class EmbedAssetsTest(unittest.TestCase):
                 len(packed),
                 len(lzma.compress(first, preset=6)) + len(lzma.compress(second, preset=6)),
             )
-            self.assertIn("AssetCodec::SolidXz, 0,", source)
-            self.assertIn(f"AssetCodec::SolidXz, {len(first)},", source)
+            total_lkm = len(first) + len(second)
+            self.assertIn(
+                f'{{"android14-6.1_kernelsu.ko", asset_lkm_pack_xz, sizeof(asset_lkm_pack_xz), '
+                f"{len(first)}, 0, {total_lkm}, asset_android14_6_1_kernelsu_ko_sha256}},",
+                source,
+            )
+            self.assertIn(
+                f'{{"android16-6.12_kernelsu.ko", asset_lkm_pack_xz, sizeof(asset_lkm_pack_xz), '
+                f"{len(second)}, {len(first)}, {total_lkm}, asset_android16_6_12_kernelsu_ko_sha256}},",
+                source,
+            )
             self.assertEqual(
                 hashlib.sha256(first).digest(),
                 extract_array(source, "asset_android14_6_1_kernelsu_ko_sha256"),
@@ -124,10 +135,17 @@ class EmbedAssetsTest(unittest.TestCase):
                 extract_array(source, "asset_android16_6_12_kernelsu_ko_sha256"),
             )
 
-            script = extract_array(source, "asset_installer_sh")
-            self.assertEqual(b"#!/bin/sh\necho ok\n", zlib.decompress(script))
+            expected_script = b"#!/bin/sh\necho ok\n"
+            payload_packed = extract_array(source, "asset_payload_pack_xz")
+            self.assertEqual(1, payload_packed[7])
+            self.assertEqual(expected_script, lzma.decompress(payload_packed))
+            self.assertIn(
+                f'{{"installer.sh", asset_payload_pack_xz, sizeof(asset_payload_pack_xz), '
+                f"{len(expected_script)}, 0, {len(expected_script)}, asset_installer_sh_sha256}},",
+                source,
+            )
             self.assertEqual(
-                hashlib.sha256(b"#!/bin/sh\necho ok\n").digest(),
+                hashlib.sha256(expected_script).digest(),
                 extract_array(source, "asset_installer_sh_sha256"),
             )
 
@@ -135,6 +153,63 @@ class EmbedAssetsTest(unittest.TestCase):
             corrupted[len(corrupted) // 2] ^= 0x80
             with self.assertRaises(lzma.LZMAError):
                 lzma.decompress(corrupted)
+
+    def test_payload_pack_groups_by_isa_and_is_deterministic(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            assets = root / "assets"
+            assets.mkdir()
+            inputs = {
+                "libzygisk32.so": b"ELF32-zygisk",
+                "zygiskd64": b"ELF64-daemon",
+                "ksuinit": b"ELF64-init",
+                "libzygisk64.so": b"ELF64-zygisk",
+                "zygiskd32": b"ELF32-daemon",
+                "installer.sh": b"#!/bin/sh\r\necho install\r\n",
+            }
+            for name, data in inputs.items():
+                (assets / name).write_bytes(data)
+
+            generated = root / "assets_data.cpp"
+            subprocess.run(
+                [sys.executable, str(SCRIPT), str(assets), str(generated)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            first_output = generated.read_bytes()
+            source = generated.read_text(encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(SCRIPT), str(assets), str(generated)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(first_output, generated.read_bytes())
+
+            normalized_script = b"#!/bin/sh\necho install\n"
+            ordered = [
+                ("ksuinit", inputs["ksuinit"]),
+                ("libzygisk64.so", inputs["libzygisk64.so"]),
+                ("zygiskd64", inputs["zygiskd64"]),
+                ("libzygisk32.so", inputs["libzygisk32.so"]),
+                ("zygiskd32", inputs["zygiskd32"]),
+                ("installer.sh", normalized_script),
+            ]
+            expected_raw = b"".join(data for _, data in ordered)
+            packed = extract_array(source, "asset_payload_pack_xz")
+            self.assertEqual(1, packed[7])
+            self.assertEqual(expected_raw, lzma.decompress(packed))
+
+            offset = 0
+            for name, data in ordered:
+                ident = name.replace(".", "_").replace("-", "_")
+                self.assertIn(
+                    f'{{"{name}", asset_payload_pack_xz, sizeof(asset_payload_pack_xz), '
+                    f"{len(data)}, {offset}, {len(expected_raw)}, asset_{ident}_sha256}},",
+                    source,
+                )
+                offset += len(data)
 
 
 if __name__ == "__main__":

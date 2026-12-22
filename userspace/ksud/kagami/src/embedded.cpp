@@ -1,7 +1,7 @@
 #include "kagami/embedded.hpp"
 #include <unistd.h>
+#include <cstdio>
 #include <filesystem>
-#include <iostream>
 #include "core/command.hpp"
 #include "core/daemon.hpp"
 #include "core/ksucalls.hpp"
@@ -38,12 +38,12 @@ int embedded_mount() try {
         return 1;
     }
     if (!std::filesystem::exists(runtime_config_file()) && !write_default_config(error)) {
-        std::cerr << "Kagami: " << error << '\n';
+        (void)std::fprintf(stderr, "Kagami: %s\n", error.c_str());
         return 1;
     }
     Config config;
     if (!read_config_file(config, error)) {
-        std::cerr << "Kagami: " << error << '\n';
+        (void)std::fprintf(stderr, "Kagami: %s\n", error.c_str());
         return 1;
     }
     if (!config.builtin_mount_enabled) {
@@ -54,7 +54,7 @@ int embedded_mount() try {
                    "starting built-in mount plan; no external LKM lookup");
     return run_via_daemon({"module", "mount-all"});
 } catch (const std::exception& error) {
-    std::cerr << "Kagami mount: " << error.what() << '\n';
+    (void)std::fprintf(stderr, "Kagami mount: %s\n", error.what());
     return 1;
 }
 

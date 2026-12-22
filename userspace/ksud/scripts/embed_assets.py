@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Generate compressed C++ arrays for ksud's embedded assets."""
+"""Generate solid-XZ compressed C++ arrays for ksud's embedded assets."""
 
 import hashlib
 import lzma
 import sys
-import zlib
 from pathlib import Path
 
 
 LKM_SUFFIX = "_kernelsu.ko"
-LKM_XZ_PRESET = 6
+SOLID_XZ_PRESET = 6
 
 
 def to_c_identifier(name: str) -> str:
@@ -61,35 +60,57 @@ def main() -> None:
     if any(path.name in {"busybox", "libbusybox.so"} for path in files):
         raise ValueError("BusyBox must be packaged by the Manager, not embedded in ksud")
 
-    ordinary_assets = []
+    def payload_pack_order(path: Path) -> tuple[int, str]:
+        name = path.name
+        if "64" in name or name == "ksuinit":
+            return (0, name)
+        if "32" in name:
+            return (1, name)
+        return (2, name)
+
+    payload_assets = []
+    payload_raw = bytearray()
     lkm_assets = []
     lkm_raw = bytearray()
-    for filepath in files:
+    for filepath in [p for p in files if p.name.endswith(LKM_SUFFIX)]:
         data = normalize_asset_data(filepath, filepath.read_bytes())
         identifier = to_c_identifier(filepath.name)
-        if filepath.name.endswith(LKM_SUFFIX):
-            offset = len(lkm_raw)
-            lkm_raw.extend(data)
-            lkm_assets.append(
-                {
-                    "name": filepath.name,
-                    "identifier": identifier,
-                    "offset": offset,
-                    "size": len(data),
-                    "sha256": hashlib.sha256(data).digest(),
-                }
-            )
-        else:
-            compressed = zlib.compress(data, level=9)
-            ordinary_assets.append(
-                {
-                    "name": filepath.name,
-                    "identifier": identifier,
-                    "data": compressed,
-                    "size": len(data),
-                    "sha256": hashlib.sha256(data).digest(),
-                }
-            )
+        offset = len(lkm_raw)
+        lkm_raw.extend(data)
+        lkm_assets.append(
+            {
+                "name": filepath.name,
+                "identifier": identifier,
+                "offset": offset,
+                "size": len(data),
+                "sha256": hashlib.sha256(data).digest(),
+            }
+        )
+    for filepath in sorted(
+        (p for p in files if not p.name.endswith(LKM_SUFFIX)), key=payload_pack_order
+    ):
+        data = normalize_asset_data(filepath, filepath.read_bytes())
+        identifier = to_c_identifier(filepath.name)
+        offset = len(payload_raw)
+        payload_raw.extend(data)
+        payload_assets.append(
+            {
+                "name": filepath.name,
+                "identifier": identifier,
+                "offset": offset,
+                "size": len(data),
+                "sha256": hashlib.sha256(data).digest(),
+            }
+        )
+
+    payload_pack = b""
+    if payload_assets:
+        payload_pack = lzma.compress(
+            bytes(payload_raw),
+            format=lzma.FORMAT_XZ,
+            check=lzma.CHECK_CRC32,
+            preset=SOLID_XZ_PRESET,
+        )
 
     lkm_pack = b""
     if lkm_assets:
@@ -97,7 +118,7 @@ def main() -> None:
             bytes(lkm_raw),
             format=lzma.FORMAT_XZ,
             check=lzma.CHECK_CRC32,
-            preset=LKM_XZ_PRESET,
+            preset=SOLID_XZ_PRESET,
         )
 
     output = [
@@ -115,25 +136,27 @@ def main() -> None:
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
-#include <map>
 #include <mbedtls/sha256.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
-#include <zlib.h>
 
 namespace ksud {
 '''
     ]
 
-    ordinary_by_name = {asset["name"]: asset for asset in ordinary_assets}
+    payload_by_name = {asset["name"]: asset for asset in payload_assets}
     lkm_by_name = {asset["name"]: asset for asset in lkm_assets}
-    for asset in ordinary_assets:
-        array_name = f'asset_{asset["identifier"]}'
-        output.append(f'// Asset: {asset["name"]}')
-        output.append(byte_array(array_name, asset["data"]))
-        output.append(byte_array(f"{array_name}_sha256", asset["sha256"]))
+
+    if payload_assets:
+        output.append("// Solid userspace payload pack; offsets refer to the uncompressed stream.")
+        output.append(byte_array("asset_payload_pack_xz", payload_pack))
         output.append("")
+        for asset in payload_assets:
+            output.append(
+                byte_array(f'asset_{asset["identifier"]}_sha256', asset["sha256"])
+            )
+            output.append("")
 
     if lkm_assets:
         output.append("// Solid LKM pack; offsets refer to the uncompressed stream.")
@@ -146,17 +169,11 @@ namespace ksud {
             output.append("")
 
     output.append(
-        r'''enum class AssetCodec {
-    Zlib,
-    SolidXz,
-};
-
-struct AssetEntry {
+        r'''struct AssetEntry {
     const char* name;
     const unsigned char* data;
     size_t size;
     size_t original_size;
-    AssetCodec codec;
     uint64_t offset;
     uint64_t pack_original_size;
     const unsigned char* sha256;
@@ -170,22 +187,23 @@ struct AssetEntry {
     for filepath in files:
         filename = filepath.name
         escaped = cpp_string(filename)
-        if filename in ordinary_by_name:
-            asset = ordinary_by_name[filename]
+        if filename in payload_by_name:
+            asset = payload_by_name[filename]
             identifier = asset["identifier"]
             output.append(
-                f'    {{"{escaped}", asset_{identifier}, sizeof(asset_{identifier}), '
-                f'{asset["size"]}, AssetCodec::Zlib, 0, 0, asset_{identifier}_sha256}},'
+                f'    {{"{escaped}", asset_payload_pack_xz, sizeof(asset_payload_pack_xz), '
+                f'{asset["size"]}, {asset["offset"]}, '
+                f'{len(payload_raw)}, asset_{identifier}_sha256}},'
             )
         else:
             asset = lkm_by_name[filename]
             identifier = asset["identifier"]
             output.append(
                 f'    {{"{escaped}", asset_lkm_pack_xz, sizeof(asset_lkm_pack_xz), '
-                f'{asset["size"]}, AssetCodec::SolidXz, {asset["offset"]}, '
+                f'{asset["size"]}, {asset["offset"]}, '
                 f'{len(lkm_raw)}, asset_{identifier}_sha256}},'
             )
-    output.append("    {nullptr, nullptr, 0, 0, AssetCodec::Zlib, 0, 0, nullptr}")
+    output.append("    {nullptr, nullptr, 0, 0, 0, 0, nullptr}")
     output.append("}};\n")
 
     output.append(
@@ -220,15 +238,8 @@ std::optional<std::vector<uint8_t>> get_asset_data(const std::string& name) {
         if (name != entry.name) continue;
 
         std::vector<uint8_t> data(entry.original_size == 0 ? 1 : entry.original_size);
-        bool ok;
-        if (entry.codec == AssetCodec::SolidXz) {
-            ok = yukisu_unpack_xz_range_to_buffer(entry.data, entry.size, entry.offset,
-                entry.original_size, entry.pack_original_size, data.data()) == 0;
-        } else {
-            uLongf size = data.size();
-            ok = uncompress(data.data(), &size, entry.data, entry.size) == Z_OK &&
-                 size == entry.original_size;
-        }
+        bool ok = yukisu_unpack_xz_range_to_buffer(entry.data, entry.size, entry.offset,
+            entry.original_size, entry.pack_original_size, data.data()) == 0;
         data.resize(entry.original_size);
         if (ok && entry.sha256 != nullptr) {
             std::array<unsigned char, 32> digest{};
@@ -334,7 +345,7 @@ bool copy_asset_to_file(const std::string& name, const std::string& dest_path) {
 
     unlink(dest_path.c_str());
     // Stream every asset directly to disk. Solid XZ extraction discards all
-    // non-target LKM ranges before they reach this descriptor.
+    // non-target ranges before they reach this descriptor.
     const int fd = open(dest_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
         LOGE("Failed to open file for writing: %s (errno=%d: %s)", dest_path.c_str(), errno,
@@ -342,44 +353,10 @@ bool copy_asset_to_file(const std::string& name, const std::string& dest_path) {
         return false;
     }
 
-    bool ok = false;
-    int decompress_status = 0;
-    if (entry->codec == AssetCodec::SolidXz) {
-        decompress_status = yukisu_unpack_xz_range_to_fd(
-            entry->data, entry->size, entry->offset, entry->original_size,
-            entry->pack_original_size, fd);
-        ok = decompress_status == 0;
-    } else {
-        z_stream stream{};
-        stream.next_in = const_cast<Bytef*>(entry->data);
-        stream.avail_in = static_cast<uInt>(entry->size);
-        decompress_status = inflateInit(&stream);
-        ok = decompress_status == Z_OK;
-        std::array<uint8_t, 65536> buffer{};
-        while (ok && decompress_status != Z_STREAM_END) {
-            stream.next_out = buffer.data();
-            stream.avail_out = static_cast<uInt>(buffer.size());
-            decompress_status = inflate(&stream, Z_NO_FLUSH);
-            if (decompress_status != Z_OK && decompress_status != Z_STREAM_END) {
-                ok = false;
-                break;
-            }
-            const size_t produced = buffer.size() - stream.avail_out;
-            size_t written = 0;
-            while (written < produced) {
-                const ssize_t count = write(fd, buffer.data() + written, produced - written);
-                if (count > 0) {
-                    written += static_cast<size_t>(count);
-                    continue;
-                }
-                if (count < 0 && errno == EINTR) continue;
-                ok = false;
-                break;
-            }
-        }
-        ok = ok && decompress_status == Z_STREAM_END && stream.total_out == entry->original_size;
-        if (inflateEnd(&stream) != Z_OK) ok = false;
-    }
+    const int decompress_status = yukisu_unpack_xz_range_to_fd(
+        entry->data, entry->size, entry->offset, entry->original_size,
+        entry->pack_original_size, fd);
+    bool ok = decompress_status == 0;
 
     if (close(fd) != 0) ok = false;
     if (ok && entry->sha256 != nullptr)
@@ -475,15 +452,20 @@ int ensure_binaries(bool ignore_if_exist) {
     output_file.write_text("\n".join(output), encoding="utf-8", newline="\n")
 
     print(f"Generated {output_file} with {len(files)} assets")
-    for asset in ordinary_assets:
+    if payload_assets:
         print(
-            f'  - {asset["name"]}: {len(asset["data"])} bytes '
-            f'(original: {asset["size"]}, zlib)'
+            f"  - solid payload pack: {len(payload_pack)} bytes "
+            f"(original: {len(payload_raw)}, files: {len(payload_assets)}, xz-{SOLID_XZ_PRESET})"
         )
+        for asset in payload_assets:
+            print(
+                f'      {asset["name"]}: offset={asset["offset"]}, '
+                f'size={asset["size"]}'
+            )
     if lkm_assets:
         print(
             f"  - solid LKM pack: {len(lkm_pack)} bytes "
-            f"(original: {len(lkm_raw)}, files: {len(lkm_assets)}, xz-{LKM_XZ_PRESET})"
+            f"(original: {len(lkm_raw)}, files: {len(lkm_assets)}, xz-{SOLID_XZ_PRESET})"
         )
         for asset in lkm_assets:
             print(

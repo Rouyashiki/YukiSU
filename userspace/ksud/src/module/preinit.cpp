@@ -13,10 +13,10 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <set>
 
 namespace ksud::preinit {
@@ -106,27 +106,43 @@ std::string hex_digest(const std::array<unsigned char, 32>& digest) {
 }
 
 bool file_digest(const fs::path& path, uint64_t size, std::string& result) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
         return false;
     mbedtls_sha256_context context;
     mbedtls_sha256_init(&context);
     bool ok = mbedtls_sha256_starts(&context, 0) == 0;
     std::array<unsigned char, 65536> buffer{};
     uint64_t remaining = size;
-    while (ok && remaining) {
-        const auto count =
-            static_cast<std::streamsize>(std::min<uint64_t>(remaining, buffer.size()));
-        input.read(reinterpret_cast<char*>(buffer.data()), count);
-        ok = input.gcount() == count &&
-             mbedtls_sha256_update(&context, buffer.data(), static_cast<size_t>(count)) == 0;
-        remaining -= static_cast<uint64_t>(count);
+    while (ok && remaining > 0) {
+        const auto chunk = static_cast<size_t>(std::min<uint64_t>(remaining, buffer.size()));
+        const ssize_t count = read(fd, buffer.data(), chunk);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0) {
+            ok = false;
+            break;
+        }
+        const auto got = static_cast<size_t>(count);
+        ok = mbedtls_sha256_update(&context, buffer.data(), got) == 0;
+        remaining -= got;
     }
-    ok = ok && input.peek() == std::char_traits<char>::eof() && !input.bad();
+    if (ok) {
+        for (;;) {
+            unsigned char extra = 0;
+            const ssize_t tail = read(fd, &extra, 1);
+            if (tail < 0 && errno == EINTR)
+                continue;
+            ok = tail == 0;
+            break;
+        }
+    }
     std::array<unsigned char, 32> digest{};
     if (ok)
         ok = mbedtls_sha256_finish(&context, digest.data()) == 0;
     mbedtls_sha256_free(&context);
+    if (close(fd) != 0)
+        ok = false;
     if (ok)
         result = hex_digest(digest);
     return ok;

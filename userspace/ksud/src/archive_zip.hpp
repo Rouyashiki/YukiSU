@@ -7,8 +7,6 @@
 #include <string>
 #include <string_view>
 
-struct zip;
-
 namespace ksud {
 
 struct ZipLimits {
@@ -47,9 +45,11 @@ public:
                               std::string_view excluded = {});
 
 private:
+    struct Archive;
+
     bool read_entry(uint64_t index, uint64_t limit, std::string* text, int fd,
                     bool symlink = false);
-    zip* archive_ = nullptr;
+    Archive* archive_ = nullptr;
     std::string error_;
 };
 
