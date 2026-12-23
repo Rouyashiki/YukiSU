@@ -754,11 +754,17 @@ void recover_native_plt() {
 }
 
 int api_inline_hook(void *target, void *addr, void **original) {
-  yukiconnector::stealth::Operation operation;
-  if (!operation || target == nullptr || addr == nullptr ||
+  if (target == nullptr || addr == nullptr ||
       (original != nullptr &&
        reinterpret_cast<uintptr_t>(original) % alignof(void *) != 0)) {
     LOGE("inline hook: invalid args target=%p handler=%p", target, addr);
+    return kFailed;
+  }
+  yukiconnector::stealth::Operation operation;
+  if (!operation) {
+    LOGE("inline hook: install failed target=%p handler=%p "
+         "reason=operation_rejected",
+         target, addr);
     return kFailed;
   }
   yukizygisk::linker::PrivateImagePtr pin;
@@ -1726,6 +1732,146 @@ extern "C" uint8_t yz_discard_text_cow(uintptr_t addr, const void *patched,
   return yukizygisk::discard_text_cow_page(addr, patched, saved, len);
 #endif
 }
+
+#if YUKICONNECTOR_HAS_IHOOK
+namespace {
+bool quiesce_send_all(int fd, const void *buf, size_t len,
+                      const HyosDeadline &deadline) noexcept {
+  const auto *p = static_cast<const uint8_t *>(buf);
+  while (len > 0) {
+    const ssize_t n = send(fd, p, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n > 0) {
+      p += static_cast<size_t>(n);
+      len -= static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+        wait_socket_event_until(fd, POLLOUT, deadline))
+      continue;
+    return false;
+  }
+  return true;
+}
+
+bool quiesce_recv_all(int fd, void *buf, size_t len,
+                      const HyosDeadline &deadline) noexcept {
+  auto *p = static_cast<uint8_t *>(buf);
+  while (len > 0) {
+    const ssize_t n = recv(fd, p, len, MSG_DONTWAIT);
+    if (n > 0) {
+      p += static_cast<size_t>(n);
+      len -= static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+        wait_socket_event_until(fd, POLLIN, deadline))
+      continue;
+    return false;
+  }
+  return true;
+}
+} // namespace
+
+extern "C" int yz_pause_blocked_peers(const int32_t *tids, size_t count,
+                                      yukiihook_c_paused_peer_frame *out_frames,
+                                      uint64_t *out_session) {
+  if (out_session != nullptr)
+    *out_session = 0;
+  if (tids == nullptr || out_frames == nullptr || out_session == nullptr ||
+      count == 0 || count > zygiskd::kQuiescePeersMax)
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  const int saved_errno = errno;
+  const HyosDeadline deadline = make_hyos_deadline(1000);
+  int hold_fd = -1;
+  if (yukizygisk::hyos::in_specialized_child()) {
+    uint8_t frame[sizeof(uint8_t) + sizeof(uint32_t) +
+                  (size_t{zygiskd::kQuiescePeersMax} * sizeof(int32_t))];
+    const uint32_t req_count = static_cast<uint32_t>(count);
+    frame[0] = static_cast<uint8_t>(ZdRequest::QuiescePeers);
+    memcpy(frame + 1, &req_count, sizeof(req_count));
+    memcpy(frame + 1 + sizeof(req_count), tids, count * sizeof(int32_t));
+    const size_t frame_len = 1 + sizeof(req_count) + (count * sizeof(int32_t));
+    if (!yukizygisk::hyos::try_lock_child_control_session()) {
+      errno = saved_errno;
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    const int session = yukizygisk::hyos::child_control_session();
+    if (session < 0) {
+      yukizygisk::hyos::unlock_child_control_session();
+      errno = saved_errno;
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    bool msg_received = false;
+    const bool sent = send_packet_until(session, frame, frame_len, deadline);
+    hold_fd = sent ? recv_fd_until(session, deadline, &msg_received) : -1;
+    if (!sent || !msg_received)
+      yukizygisk::hyos::invalidate_child_control_session();
+    yukizygisk::hyos::unlock_child_control_session();
+    if (hold_fd < 0) {
+      errno = saved_errno;
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+  } else {
+    hold_fd = connect_zygiskd();
+    if (hold_fd < 0) {
+      errno = saved_errno;
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    const uint8_t op = static_cast<uint8_t>(ZdRequest::QuiescePeers);
+    const uint32_t req_count = static_cast<uint32_t>(count);
+    if (!quiesce_send_all(hold_fd, &op, 1, deadline) ||
+        !quiesce_send_all(hold_fd, &req_count, sizeof(req_count), deadline) ||
+        !quiesce_send_all(hold_fd, tids, count * sizeof(int32_t), deadline)) {
+      close(hold_fd);
+      errno = saved_errno;
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+  }
+  uint8_t ok = 0;
+  if (!quiesce_recv_all(hold_fd, &ok, 1, deadline) || ok == 0) {
+    close(hold_fd);
+    errno = saved_errno;
+    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    zygiskd::QuiescedPeerFrame wf{};
+    if (!quiesce_recv_all(hold_fd, &wf, sizeof(wf), deadline)) {
+      close(hold_fd);
+      errno = saved_errno;
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    out_frames[i].tid = wf.tid;
+    out_frames[i].flags = (wf.flags & zygiskd::kQuiescedPeerFlagExited) != 0U
+                              ? YUKIIHOOK_C_PAUSED_PEER_FLAG_EXITED
+                              : YUKIIHOOK_C_PAUSED_PEER_FLAG_NONE;
+    out_frames[i].pc = static_cast<uintptr_t>(wf.pc);
+    out_frames[i].sp = static_cast<uintptr_t>(wf.sp);
+    out_frames[i].lr = static_cast<uintptr_t>(wf.lr);
+    out_frames[i].arch_flags = wf.arch_flags;
+  }
+  *out_session = static_cast<uint64_t>(hold_fd) + 1ULL;
+  errno = saved_errno;
+  return YUKIIHOOK_C_SUCCESS;
+}
+
+extern "C" void yz_resume_blocked_peers(uint64_t session) {
+  if (session == 0ULL)
+    return;
+  const int saved_errno = errno;
+  const int hold_fd = static_cast<int>(session - 1ULL);
+  const HyosDeadline deadline = make_hyos_deadline(1000);
+  const uint8_t cmd = 1;
+  uint8_t ack = 0;
+  if (quiesce_send_all(hold_fd, &cmd, 1, deadline))
+    (void)quiesce_recv_all(hold_fd, &ack, 1, deadline);
+  close(hold_fd);
+  errno = saved_errno;
+}
+#endif
 
 extern "C" [[gnu::visibility("default")]] void
 zygisk_set_load_config(const yz_config *config) {

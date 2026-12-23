@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace zygiskd {
@@ -35,7 +37,121 @@ enum class Request : uint8_t {
   AcquireModuleBatch = 38,
   FinishModuleBatch = 39,
   QueryChildDecision = 40,
+  QuiescePeers = 41,
 };
+
+inline constexpr uint32_t kQuiescePeersMax = 256;
+inline constexpr uint32_t kQuiescedPeerFlagExited = 1u << 0;
+inline constexpr size_t kQuiesceWorkersMax = 16;
+
+class QuiesceWorkerGate;
+
+class QuiesceWorkerLease {
+public:
+  constexpr QuiesceWorkerLease() noexcept = default;
+  QuiesceWorkerLease(const QuiesceWorkerLease &) = delete;
+  QuiesceWorkerLease &operator=(const QuiesceWorkerLease &) = delete;
+  QuiesceWorkerLease(QuiesceWorkerLease &&other) noexcept
+      : gate_(other.gate_), peer_pid_(other.peer_pid_) {
+    other.gate_ = nullptr;
+    other.peer_pid_ = 0;
+  }
+  QuiesceWorkerLease &operator=(QuiesceWorkerLease &&other) noexcept {
+    if (this != &other) {
+      reset();
+      gate_ = other.gate_;
+      peer_pid_ = other.peer_pid_;
+      other.gate_ = nullptr;
+      other.peer_pid_ = 0;
+    }
+    return *this;
+  }
+  ~QuiesceWorkerLease() noexcept { reset(); }
+
+  explicit operator bool() const noexcept {
+    return gate_ != nullptr && peer_pid_ > 0;
+  }
+  void reset() noexcept;
+
+private:
+  friend class QuiesceWorkerGate;
+  QuiesceWorkerLease(QuiesceWorkerGate *gate, int32_t peer_pid) noexcept
+      : gate_(gate), peer_pid_(peer_pid) {}
+
+  QuiesceWorkerGate *gate_ = nullptr;
+  int32_t peer_pid_ = 0;
+};
+
+class QuiesceWorkerGate {
+public:
+  constexpr QuiesceWorkerGate() noexcept = default;
+  QuiesceWorkerGate(const QuiesceWorkerGate &) = delete;
+  QuiesceWorkerGate &operator=(const QuiesceWorkerGate &) = delete;
+
+  QuiesceWorkerLease try_acquire(int32_t peer_pid) noexcept {
+    if (peer_pid <= 0)
+      return {};
+    lock();
+    size_t free_slot = kQuiesceWorkersMax;
+    for (size_t i = 0; i < kQuiesceWorkersMax; ++i) {
+      if (active_pids_[i] == peer_pid) {
+        unlock();
+        return {};
+      }
+      if (active_pids_[i] == 0 && free_slot == kQuiesceWorkersMax)
+        free_slot = i;
+    }
+    if (free_slot == kQuiesceWorkersMax) {
+      unlock();
+      return {};
+    }
+    active_pids_[free_slot] = peer_pid;
+    unlock();
+    return QuiesceWorkerLease(this, peer_pid);
+  }
+
+private:
+  friend class QuiesceWorkerLease;
+
+  void release(int32_t peer_pid) noexcept {
+    if (peer_pid <= 0)
+      return;
+    lock();
+    for (size_t i = 0; i < kQuiesceWorkersMax; ++i) {
+      if (active_pids_[i] == peer_pid) {
+        active_pids_[i] = 0;
+        break;
+      }
+    }
+    unlock();
+  }
+
+  void lock() noexcept {
+    while (lock_.test_and_set(std::memory_order_acquire)) {
+    }
+  }
+  void unlock() noexcept { lock_.clear(std::memory_order_release); }
+
+  std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+  int32_t active_pids_[kQuiesceWorkersMax]{};
+};
+
+inline void QuiesceWorkerLease::reset() noexcept {
+  if (gate_ != nullptr && peer_pid_ > 0)
+    gate_->release(peer_pid_);
+  gate_ = nullptr;
+  peer_pid_ = 0;
+}
+
+struct QuiescedPeerFrame {
+  int32_t tid;
+  uint32_t flags;
+  uint64_t pc;
+  uint64_t sp;
+  uint64_t lr;
+  uint64_t arch_flags;
+};
+static_assert(sizeof(QuiescedPeerFrame) == 40);
 
 struct InstallCleanMountNsRequest {
   uint32_t generation;

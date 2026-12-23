@@ -63,6 +63,45 @@ static long call4(long number, long a, long b, long c, long d) {
   return r0;
 }
 
+static long call6(long number, long a, long b, long c, long d, long e, long f) {
+#if defined(__aarch64__)
+  register long r0 __asm__("x0") = a, r1 __asm__("x1") = b;
+  register long r2 __asm__("x2") = c, r3 __asm__("x3") = d;
+  register long r4 __asm__("x4") = e, r5 __asm__("x5") = f;
+  register long nr __asm__("x8") = number;
+  __asm__ volatile("svc #0"
+                   : "+r"(r0)
+                   : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(nr)
+                   : "memory", "cc");
+#else
+  register long r0 __asm__("r0") = a, r1 __asm__("r1") = b;
+  register long r2 __asm__("r2") = c, r3 __asm__("r3") = d;
+  register long r4 __asm__("r4") = e, r5 __asm__("r5") = f;
+  register long nr __asm__("r7") = number;
+  __asm__ volatile("svc #0"
+                   : "+r"(r0)
+                   : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(nr)
+                   : "memory", "cc");
+#endif
+  return r0;
+}
+
+static void *alloc_pages(size_t bytes) {
+#if defined(__aarch64__)
+  long ret = call6(__NR_mmap, 0, (long)bytes, 1 | 2, 0x02 | 0x20, -1, 0);
+#else
+  long ret = call6(__NR_mmap2, 0, (long)bytes, 1 | 2, 0x02 | 0x20, -1, 0);
+#endif
+  if ((uintptr_t)ret >= (uintptr_t)-4095)
+    return 0;
+  return (void *)(uintptr_t)ret;
+}
+
+static void free_pages(void *ptr, size_t bytes) {
+  if (ptr && bytes)
+    (void)call4(__NR_munmap, (long)(uintptr_t)ptr, (long)bytes, 0, 0);
+}
+
 static void zero(void *p, size_t n) {
   volatile unsigned char *s = p;
   while (n--)
@@ -90,9 +129,45 @@ struct mapping {
   unsigned permissions;
 };
 struct maps {
-  struct mapping items[512];
+  struct mapping *items;
   unsigned count;
+  unsigned capacity;
+  size_t mapped_bytes;
 };
+
+static void free_maps(struct maps *maps) {
+  if (maps->items && maps->mapped_bytes)
+    free_pages(maps->items, maps->mapped_bytes);
+  maps->items = 0;
+  maps->count = 0;
+  maps->capacity = 0;
+  maps->mapped_bytes = 0;
+}
+
+static int grow_maps(struct maps *maps) {
+  const unsigned max_entries = 65536U;
+  if (maps->capacity >= max_entries)
+    return 0;
+  size_t next_bytes = maps->mapped_bytes ? maps->mapped_bytes * 2U : 16384U;
+  if (next_bytes <= maps->mapped_bytes)
+    return 0;
+  unsigned next_cap = (unsigned)(next_bytes / sizeof(struct mapping));
+  if (next_cap > max_entries) {
+    next_cap = max_entries;
+    next_bytes = ((size_t)max_entries * sizeof(struct mapping) + 16383U) &
+                 ~(size_t)16383U;
+  }
+  struct mapping *next_items = alloc_pages(next_bytes);
+  if (!next_items)
+    return 0;
+  if (maps->items && maps->mapped_bytes)
+    free_pages(maps->items, maps->mapped_bytes);
+  maps->items = next_items;
+  maps->count = 0;
+  maps->capacity = next_cap;
+  maps->mapped_bytes = next_bytes;
+  return 1;
+}
 
 static int hex(const char **cursor, uintptr_t *value) {
   const char *p = *cursor;
@@ -115,55 +190,81 @@ static int hex(const char **cursor, uintptr_t *value) {
 }
 
 static int read_maps(struct maps *maps) {
-  char buffer[4096];
-  size_t used = 0;
-  maps->count = 0;
-  long fd = call4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps",
-                  O_RDONLY | O_CLOEXEC, 0);
-  if (fd < 0)
+  if (!maps->capacity && !grow_maps(maps))
     return 0;
-  int valid = 1;
   for (;;) {
-    long n =
-        call4(__NR_read, fd, (long)(buffer + used), sizeof(buffer) - used, 0);
-    if (n == -4)
-      continue;
-    if (n <= 0) {
-      valid = n == 0 && used == 0;
-      break;
-    }
-    used += (size_t)n;
-    size_t first = 0;
-    for (size_t i = 0; i < used; ++i) {
-      /* The raw read syscall fills n bytes; the analyzer cannot model svc. */
-      // NOLINTNEXTLINE(clang-analyzer-core.UndefinedBinaryOperatorResult)
-      if (buffer[i] != '\n')
+    char buffer[4096];
+    size_t used = 0;
+    uintptr_t prev_high = 0;
+    int have_prev = 0;
+    maps->count = 0;
+    long fd = call4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps",
+                    O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0)
+      return 0;
+    int valid = 1;
+    int need_grow = 0;
+    for (;;) {
+      long n =
+          call4(__NR_read, fd, (long)(buffer + used), sizeof(buffer) - used, 0);
+      if (n == -4)
         continue;
-      buffer[i] = 0;
-      const char *p = buffer + first;
-      struct mapping m;
-      if (!hex(&p, &m.low) || *p++ != '-' || !hex(&p, &m.high) ||
-          m.low >= m.high || *p++ != ' ' || i - (size_t)(p - buffer) < 4 ||
-          maps->count == 512 ||
-          (maps->count && maps->items[maps->count - 1].high > m.low)) {
-        valid = 0;
-        goto done;
+      if (n <= 0) {
+        valid = n == 0 && used == 0;
+        break;
       }
-      m.permissions = (p[0] == 'r' ? PF_R : 0) | (p[1] == 'w' ? PF_W : 0) |
-                      (p[2] == 'x' ? PF_X : 0);
-      maps->items[maps->count++] = m;
-      first = i + 1;
+      used += (size_t)n;
+      size_t first = 0;
+      for (size_t i = 0; i < used; ++i) {
+        /* The raw read syscall fills n bytes; the analyzer cannot model svc. */
+        // NOLINTNEXTLINE(clang-analyzer-core.UndefinedBinaryOperatorResult)
+        if (buffer[i] != '\n')
+          continue;
+        buffer[i] = 0;
+        const char *p = buffer + first;
+        struct mapping m;
+        if (!hex(&p, &m.low) || *p++ != '-' || !hex(&p, &m.high) ||
+            m.low >= m.high || *p++ != ' ' || i - (size_t)(p - buffer) < 4 ||
+            (have_prev && prev_high > m.low)) {
+          valid = 0;
+          goto done;
+        }
+        prev_high = m.high;
+        have_prev = 1;
+        m.permissions = (p[0] == 'r' ? PF_R : 0) | (p[1] == 'w' ? PF_W : 0) |
+                        (p[2] == 'x' ? PF_X : 0);
+        first = i + 1;
+        if (!m.permissions)
+          continue;
+        if (maps->count && maps->items[maps->count - 1].high == m.low &&
+            maps->items[maps->count - 1].permissions == m.permissions) {
+          maps->items[maps->count - 1].high = m.high;
+          continue;
+        }
+        if (maps->count == maps->capacity) {
+          need_grow = 1;
+          goto done;
+        }
+        maps->items[maps->count++] = m;
+      }
+      for (size_t i = first; i < used; ++i)
+        buffer[i - first] = buffer[i];
+      used -= first;
+      if (used == sizeof(buffer)) {
+        valid = 0;
+        break;
+      }
     }
-    for (size_t i = first; i < used; ++i)
-      buffer[i - first] = buffer[i];
-    used -= first;
-    if (used == sizeof(buffer)) {
-      valid = 0;
-      break;
+  done:
+    if (call4(__NR_close, fd, 0, 0, 0) != 0)
+      return 0;
+    if (need_grow) {
+      if (!grow_maps(maps))
+        return 0;
+      continue;
     }
+    return valid && maps->count;
   }
-done:
-  return call4(__NR_close, fd, 0, 0, 0) == 0 && valid && maps->count;
 }
 
 static int mapped(const struct maps *maps, uintptr_t address, size_t size,
@@ -551,6 +652,7 @@ yz_native_resolve(struct yz_native_stub *stub) {
   struct object linker;
   if (!read_maps(&search.maps) ||
       !object(&search.maps, stub->linker, &linker)) {
+    free_maps(&search.maps);
     failure(stub, 2, "native bootstrap: invalid linker ELF/maps\n");
     return;
   }
@@ -565,6 +667,7 @@ yz_native_resolve(struct yz_native_stub *stub) {
   search.error = (void *)symbol(&search.maps, &linker, "__loader_dlerror");
   if (!search.open || !search.lookup || !search.address || !search.close ||
       !search.iterate || !search.error) {
+    free_maps(&search.maps);
     failure(stub, 3, "native bootstrap: unsupported Bionic entry ABI\n");
     return;
   }
@@ -572,6 +675,7 @@ yz_native_resolve(struct yz_native_stub *stub) {
    * completes. Another thread cannot insert a same-SONAME loader between the
    * complete inner census and the FORCE_LOAD operation. */
   search.iterate(load_locked, &search);
+  free_maps(&search.maps);
 }
 
 static int load_locked(struct dl_phdr_info *unused, size_t size, void *opaque) {

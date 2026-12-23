@@ -316,14 +316,31 @@ ModuleInventory scan_modules(bool skip_native) {
     return inventory;
 }
 
+std::string_view process_basename_view(std::string_view path) {
+    const size_t pos = path.find_last_of('/');
+    return pos == std::string_view::npos ? path : path.substr(pos + 1);
+}
+
+bool native_record_matches_module(const yz_runtime_record& record, uint8_t target_type,
+                                  std::string_view target) {
+    if (record.target_type == target_type && bounded_string(record.target) == target)
+        return true;
+    const std::string proc = bounded_string(record.process);
+    if (proc.empty())
+        return false;
+    if (target_type == YZ_NATIVE_TARGET_PATH)
+        return proc == target;
+    if (target_type == YZ_NATIVE_TARGET_NAME)
+        return process_basename_view(proc) == target;
+    return false;
+}
+
 const yz_runtime_record* find_native_report(const RuntimeSnapshot& snapshot,
                                             const yz_runtime_record& base,
                                             const std::string& module_id) {
     for (const yz_runtime_record& record : snapshot.records) {
         if (record.kind == YZ_RUNTIME_KIND_NATIVE && record.pid == base.pid &&
             record.generation == base.generation && record.abi == base.abi &&
-            record.target_type == base.target_type &&
-            bounded_string(record.target) == bounded_string(base.target) &&
             bounded_string(record.module_id) == module_id) {
             return &record;
         }
@@ -334,59 +351,46 @@ const yz_runtime_record* find_native_report(const RuntimeSnapshot& snapshot,
 std::vector<NativeInjection> build_native_injections(const RuntimeSnapshot& snapshot,
                                                      const ModuleInventory& inventory) {
     std::vector<NativeInjection> injections;
-    using Scope = std::tuple<uint8_t, std::string, uint8_t>;
-    struct Instances {
+    for (const NativeDefinition& definition : inventory.native_modules) {
+        const NativeModule& module = definition.module;
         std::vector<const yz_runtime_record*> active;
         const yz_runtime_record* latest_exited = nullptr;
-    };
-    std::map<Scope, Instances> scopes;
-
-    for (const yz_runtime_record& base : snapshot.records) {
-        if (base.kind != YZ_RUNTIME_KIND_NATIVE || base.module_id[0] != '\0')
-            continue;
-        Instances& instances = scopes[{base.target_type, bounded_string(base.target), base.abi}];
-        if (base.state != YZ_RUNTIME_STATE_EXITED) {
-            instances.active.push_back(&base);
-        } else if (instances.latest_exited == nullptr ||
-                   base.generation > instances.latest_exited->generation) {
-            instances.latest_exited = &base;
-        }
-    }
-
-    for (auto& [scope, instances] : scopes) {
-        if (instances.active.empty() && instances.latest_exited != nullptr)
-            instances.active.push_back(instances.latest_exited);
-        const auto& [target_type, target, abi] = scope;
-        for (const NativeDefinition& definition : inventory.native_modules) {
-            const NativeModule& module = definition.module;
-            if (definition.abi != abi || module.target_type != target_type ||
-                module.target != target) {
+        for (const yz_runtime_record& base : snapshot.records) {
+            if (base.kind != YZ_RUNTIME_KIND_NATIVE || base.module_id[0] != '\0' ||
+                base.abi != definition.abi ||
+                !native_record_matches_module(base, module.target_type, module.target)) {
                 continue;
             }
-            for (const yz_runtime_record* base : instances.active) {
-                const yz_runtime_record* report =
-                    find_native_report(snapshot, *base, module.module_id);
-                const char* state = "unknown";
-                if (report != nullptr) {
-                    state = injection_state_name(snapshot, *report);
-                } else {
-                    const char* base_state = injection_state_name(snapshot, *base);
-                    if (strcmp(base_state, "failed") == 0 || strcmp(base_state, "crashed") == 0)
-                        state = base_state;
-                }
-                injections.push_back(NativeInjection{
-                    base->pid,
-                    base->generation,
-                    bounded_string(base->process),
-                    module.module_id,
-                    target_type,
-                    target,
-                    abi,
-                    module.has_companion,
-                    state,
-                    process_state_name(base->state),
-                });
+            if (base.state != YZ_RUNTIME_STATE_EXITED) {
+                active.push_back(&base);
+            } else if (latest_exited == nullptr || base.generation > latest_exited->generation) {
+                latest_exited = &base;
             }
+        }
+        if (active.empty() && latest_exited != nullptr)
+            active.push_back(latest_exited);
+        for (const yz_runtime_record* base : active) {
+            const yz_runtime_record* report = find_native_report(snapshot, *base, module.module_id);
+            const char* state = "unknown";
+            if (report != nullptr) {
+                state = injection_state_name(snapshot, *report);
+            } else {
+                const char* base_state = injection_state_name(snapshot, *base);
+                if (strcmp(base_state, "failed") == 0 || strcmp(base_state, "crashed") == 0)
+                    state = base_state;
+            }
+            injections.push_back(NativeInjection{
+                base->pid,
+                base->generation,
+                bounded_string(base->process),
+                module.module_id,
+                module.target_type,
+                module.target,
+                definition.abi,
+                module.has_companion,
+                state,
+                process_state_name(base->state),
+            });
         }
     }
     std::sort(

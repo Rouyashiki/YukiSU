@@ -179,6 +179,72 @@ void check(const char *path, Fault fault) {
          !data.loader && !data.bootstrap && !data.libc_reference);
   assert(probe() == 41);
 }
+size_t count_anon_rw_lines() {
+  const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  assert(fd >= 0);
+  char buf[4096];
+  size_t used = 0;
+  size_t count = 0;
+  for (;;) {
+    const ssize_t n = read(fd, buf + used, sizeof(buf) - used);
+    if (n <= 0)
+      break;
+    used += static_cast<size_t>(n);
+    size_t start = 0;
+    for (size_t i = 0; i < used; ++i) {
+      if (buf[i] != '\n')
+        continue;
+      const char *line = buf + start;
+      const size_t len = i - start;
+      const char *sp = static_cast<const char *>(memchr(line, ' ', len));
+      if (sp != nullptr && static_cast<size_t>(sp - line) + 5 <= len &&
+          memcmp(sp + 1, "rw-p", 4) == 0 &&
+          memmem(line, len, " 00:00 0", 8) != nullptr) {
+        ++count;
+      }
+      start = i + 1;
+    }
+    memmove(buf, buf + start, used - start);
+    used -= start;
+  }
+  close(fd);
+  return count;
+}
+
+void check_many_vmas() {
+  const size_t page = getpagesize();
+  constexpr size_t kReadableEntries = 1500;
+  const Mapping span(kReadableEntries * 2 * page, PROT_NONE);
+  auto *base = static_cast<unsigned char *>(span.address);
+  for (size_t i = 0; i < kReadableEntries; ++i)
+    assert(mprotect(base + (i * 2 * page), page,
+                    (i % 2 == 0) ? PROT_READ : (PROT_READ | PROT_WRITE)) == 0);
+
+  const size_t length = (sizeof(RESOLVER) + page - 1) & ~(page - 1);
+  const Mapping code(length, PROT_READ | PROT_WRITE);
+  memcpy(code.address, RESOLVER, sizeof(RESOLVER));
+  assert(mprotect(code.address, length, PROT_READ | PROT_EXEC) == 0);
+  __builtin___clear_cache(static_cast<char *>(code.address),
+                          static_cast<char *>(code.address) + length);
+  const Fd empty(open("/dev/null", O_RDONLY | O_CLOEXEC));
+  yz_native_stub data{};
+  data.magic = YZ_NATIVE_STUB_MAGIC;
+  data.version = YZ_NATIVE_STUB_VERSION;
+  data.linker = getauxval(AT_BASE);
+  data.process = getpid();
+  data.generation = 1;
+  data.loader_fd = empty.value;
+  data.core_fd = data.report_fd = -1;
+  const size_t rw_before = count_anon_rw_lines();
+  reinterpret_cast<void (*)(yz_native_stub *)>(code.address)(&data);
+  const size_t rw_after = count_anon_rw_lines();
+  fprintf(stderr,
+          "many-VMA census: status=%d stage=%u rw_before=%zu rw_after=%zu\n",
+          data.status, data.stage, rw_before, rw_after);
+  assert(data.status == 6 && data.stage == 0 && !data.loader &&
+         !data.bootstrap && !data.libc_reference);
+  assert(rw_after == rw_before);
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -186,6 +252,7 @@ int main(int argc, char **argv) {
   for (auto fault : {Fault::None, Fault::Unmapped, Fault::Overflow,
                      Fault::Unaligned, Fault::Count, Fault::Unreadable})
     check(argv[1], fault);
-  puts("PASS generated native resolver accepts relocated PHDRs and rejects "
-       "invalid ranges");
+  check_many_vmas();
+  puts("PASS generated native resolver accepts relocated PHDRs and >1024 VMAs "
+       "and rejects invalid ranges");
 }

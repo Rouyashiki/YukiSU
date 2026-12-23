@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <link.h>
+#include <poll.h>
 #include <regex.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -39,6 +40,8 @@
 #include <algorithm>
 #include <atomic>
 #include <bitset>
+#include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1964,6 +1967,133 @@ extern "C" uint8_t yz_discard_text_cow(uintptr_t addr, const void *patched,
   return yukizygisk::discard_text_cow_page(addr, patched, saved, len);
 #endif
 }
+
+#if YUKICONNECTOR_HAS_IHOOK
+namespace {
+using QuiesceClock = std::chrono::steady_clock;
+using QuiesceDeadline = QuiesceClock::time_point;
+
+bool quiesce_wait_event(int fd, short event,
+                        const QuiesceDeadline &deadline) noexcept {
+  for (;;) {
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - QuiesceClock::now());
+    if (remaining.count() <= 0)
+      return false;
+    pollfd pfd{fd, event, 0};
+    const int ready = poll(
+        &pfd, 1, static_cast<int>(std::max<int64_t>(1, remaining.count())));
+    if (ready < 0 && errno == EINTR)
+      continue;
+    return ready == 1 && (pfd.revents & event) != 0;
+  }
+}
+
+bool quiesce_send_all(int fd, const void *buf, size_t len,
+                      const QuiesceDeadline &deadline) noexcept {
+  const auto *p = static_cast<const uint8_t *>(buf);
+  while (len > 0) {
+    const ssize_t n = send(fd, p, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n > 0) {
+      p += static_cast<size_t>(n);
+      len -= static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+        quiesce_wait_event(fd, POLLOUT, deadline))
+      continue;
+    return false;
+  }
+  return true;
+}
+
+bool quiesce_recv_all(int fd, void *buf, size_t len,
+                      const QuiesceDeadline &deadline) noexcept {
+  auto *p = static_cast<uint8_t *>(buf);
+  while (len > 0) {
+    const ssize_t n = recv(fd, p, len, MSG_DONTWAIT);
+    if (n > 0) {
+      p += static_cast<size_t>(n);
+      len -= static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+        quiesce_wait_event(fd, POLLIN, deadline))
+      continue;
+    return false;
+  }
+  return true;
+}
+} // namespace
+
+extern "C" int yz_pause_blocked_peers(const int32_t *tids, size_t count,
+                                      yukiihook_c_paused_peer_frame *out_frames,
+                                      uint64_t *out_session) {
+  if (out_session != nullptr)
+    *out_session = 0;
+  if (tids == nullptr || out_frames == nullptr || out_session == nullptr ||
+      count == 0 || count > zygiskd::kQuiescePeersMax)
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  const int saved_errno = errno;
+  const QuiesceDeadline deadline =
+      QuiesceClock::now() + std::chrono::milliseconds(1000);
+  const int hold_fd = connect_zygiskd();
+  if (hold_fd < 0) {
+    errno = saved_errno;
+    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  }
+  const uint8_t op = static_cast<uint8_t>(ZdRequest::QuiescePeers);
+  const uint32_t req_count = static_cast<uint32_t>(count);
+  uint8_t ok = 0;
+  if (!quiesce_send_all(hold_fd, &op, 1, deadline) ||
+      !quiesce_send_all(hold_fd, &req_count, sizeof(req_count), deadline) ||
+      !quiesce_send_all(hold_fd, tids, count * sizeof(int32_t), deadline) ||
+      !quiesce_recv_all(hold_fd, &ok, 1, deadline) || ok == 0) {
+    close(hold_fd);
+    errno = saved_errno;
+    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    zygiskd::QuiescedPeerFrame wf{};
+    if (!quiesce_recv_all(hold_fd, &wf, sizeof(wf), deadline)) {
+      close(hold_fd);
+      errno = saved_errno;
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    out_frames[i].tid = wf.tid;
+    out_frames[i].flags = (wf.flags & zygiskd::kQuiescedPeerFlagExited) != 0U
+                              ? YUKIIHOOK_C_PAUSED_PEER_FLAG_EXITED
+                              : YUKIIHOOK_C_PAUSED_PEER_FLAG_NONE;
+    out_frames[i].pc = static_cast<uintptr_t>(wf.pc);
+    out_frames[i].sp = static_cast<uintptr_t>(wf.sp);
+    out_frames[i].lr = static_cast<uintptr_t>(wf.lr);
+    out_frames[i].arch_flags = wf.arch_flags;
+  }
+  *out_session = static_cast<uint64_t>(hold_fd) + 1ULL;
+  errno = saved_errno;
+  return YUKIIHOOK_C_SUCCESS;
+}
+
+extern "C" void yz_resume_blocked_peers(uint64_t session) {
+  if (session == 0ULL)
+    return;
+  const int saved_errno = errno;
+  const int hold_fd = static_cast<int>(session - 1ULL);
+  const QuiesceDeadline deadline =
+      QuiesceClock::now() + std::chrono::milliseconds(1000);
+  const uint8_t cmd = 1;
+  uint8_t ack = 0;
+  if (quiesce_send_all(hold_fd, &cmd, 1, deadline))
+    (void)quiesce_recv_all(hold_fd, &ack, 1, deadline);
+  close(hold_fd);
+  errno = saved_errno;
+}
+#endif
 
 extern "C" {
 extern void (*__init_array_start[])(void) __attribute__((visibility("hidden")));

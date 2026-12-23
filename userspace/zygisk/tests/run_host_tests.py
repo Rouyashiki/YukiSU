@@ -756,6 +756,93 @@ int main() {
 
     add_task('text_cow_discard_test', task_text_cow_discard)
 
+    qgate_src = build / 'quiesce_worker_gate_test.cpp'
+    qgate_src.write_text(r'''
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <thread>
+#include <vector>
+
+#include "userspace/zygisk/daemon/zygiskd.hpp"
+
+int main() {
+    zygiskd::QuiesceWorkerGate gate;
+    assert(!gate.try_acquire(0));
+    assert(!gate.try_acquire(-1));
+
+    {
+        auto l1 = gate.try_acquire(1001);
+        assert(static_cast<bool>(l1));
+        assert(!gate.try_acquire(1001));
+        auto l2 = std::move(l1);
+        assert(!static_cast<bool>(l1));
+        assert(static_cast<bool>(l2));
+        assert(!gate.try_acquire(1001));
+        l2.reset();
+        assert(!static_cast<bool>(l2));
+        auto l3 = gate.try_acquire(1001);
+        assert(static_cast<bool>(l3));
+    }
+    assert(static_cast<bool>(gate.try_acquire(1001)));
+
+    {
+        std::vector<zygiskd::QuiesceWorkerLease> held;
+        held.reserve(zygiskd::kQuiesceWorkersMax);
+        for (size_t i = 0; i < zygiskd::kQuiesceWorkersMax; ++i) {
+            auto lease = gate.try_acquire(static_cast<int32_t>(2001 + i));
+            assert(static_cast<bool>(lease));
+            held.push_back(std::move(lease));
+        }
+        assert(!gate.try_acquire(2017));
+        held[0].reset();
+        auto extra = gate.try_acquire(2017);
+        assert(static_cast<bool>(extra));
+        assert(!gate.try_acquire(2018));
+    }
+
+    constexpr size_t kPidRange = 32;
+    std::array<std::atomic<int>, kPidRange> in_flight_pid{};
+    std::atomic<size_t> total_in_flight{0};
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < 8; ++t) {
+        threads.emplace_back([&, t]() {
+            for (size_t iter = 0; iter < 2000; ++iter) {
+                const size_t idx = (iter * 7 + t * 5) % kPidRange;
+                const int32_t pid = static_cast<int32_t>(3001 + idx);
+                auto lease = gate.try_acquire(pid);
+                if (!lease) continue;
+                const int prev_pid = in_flight_pid[idx].fetch_add(1, std::memory_order_acq_rel);
+                assert(prev_pid == 0);
+                const size_t prev_total = total_in_flight.fetch_add(1, std::memory_order_acq_rel);
+                assert(prev_total < zygiskd::kQuiesceWorkersMax);
+                total_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                in_flight_pid[idx].fetch_sub(1, std::memory_order_acq_rel);
+                lease.reset();
+            }
+        });
+    }
+    for (auto &th : threads) th.join();
+
+    std::vector<zygiskd::QuiesceWorkerLease> final_held;
+    for (size_t i = 0; i < zygiskd::kQuiesceWorkersMax; ++i) {
+        auto lease = gate.try_acquire(static_cast<int32_t>(4001 + i));
+        assert(static_cast<bool>(lease));
+        final_held.push_back(std::move(lease));
+    }
+    puts("PASS: quiesce_worker_gate");
+    return 0;
+}
+''')
+
+    def task_quiesce_worker_gate():
+        qgate_bin = build / 'quiesce_worker_gate_test'
+        out = run(compiler, *flags, '-pthread', str(qgate_src), '-o', str(qgate_bin))
+        return out + run(str(qgate_bin))
+
+    add_task('quiesce_worker_gate', task_quiesce_worker_gate)
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
         submitted = [(name, pool.submit(fn)) for name, fn in tasks]
         for name, fut in submitted:

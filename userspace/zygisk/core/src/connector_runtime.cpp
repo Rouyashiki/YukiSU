@@ -22,6 +22,10 @@ extern "C" uint8_t yz_patch_text_checked(uintptr_t addr, const void *expected,
                                          unsigned int len);
 extern "C" uint8_t yz_discard_text_cow(uintptr_t addr, const void *patched,
                                        const void *saved, unsigned int len);
+extern "C" int yz_pause_blocked_peers(const int32_t *tids, size_t count,
+                                      yukiihook_c_paused_peer_frame *out_frames,
+                                      uint64_t *out_session);
+extern "C" void yz_resume_blocked_peers(uint64_t session);
 #endif
 
 namespace yukizygisk::connector {
@@ -81,6 +85,18 @@ uint8_t discard_cow_adapter(uintptr_t addr, const void *patched,
              ? result
              : static_cast<uint8_t>(YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE);
 }
+
+int pause_blocked_peers_adapter(const int32_t *tids, size_t count,
+                                yukiihook_c_paused_peer_frame *out_frames,
+                                uint64_t *out_session,
+                                void * /*user_data*/) noexcept {
+  return yz_pause_blocked_peers(tids, count, out_frames, out_session);
+}
+
+void resume_blocked_peers_adapter(uint64_t session,
+                                  void * /*user_data*/) noexcept {
+  yz_resume_blocked_peers(session);
+}
 #endif
 
 #if YUKICONNECTOR_HAS_LINKER
@@ -135,6 +151,8 @@ ensure_runtime(yukiconnector_c_error_info *error = nullptr) noexcept {
   backend.user_data = nullptr;
   backend.capabilities = YUKIIHOOK_C_BACKEND_CAP_NONE;
   backend.reserved = 0;
+  backend.pause_blocked_peers = pause_blocked_peers_adapter;
+  backend.resume_blocked_peers = resume_blocked_peers_adapter;
   cfg.patch_backend = &backend;
 #endif
 
