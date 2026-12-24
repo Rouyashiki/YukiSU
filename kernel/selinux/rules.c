@@ -14,6 +14,7 @@
 #include "linux/lsm_audit.h" // IWYU pragma: keep
 #include "objsec.h"
 #include "selinux.h"
+#include "feature/selinux_hide.h"
 #include "feature/yukizygisk/fixed_policy.h"
 #include <linux/magic.h>
 #include "flask.h"
@@ -56,10 +57,11 @@ struct selinux_policy *ksu_detach_backup_sepolicy(void)
 	return backup;
 }
 
-static void reset_avc_cache(u32 seqno);
+static void reset_avc_cache(u32 seqno, bool notify_userspace);
 
-static void publish_policy(struct selinux_policy *pol,
-			   struct selinux_policy *old_pol, bool types_changed)
+static void publish_policy_common(struct selinux_policy *pol,
+				  struct selinux_policy *old_pol,
+				  bool types_changed, bool notify_userspace)
 {
 	lockdep_assert_held(&selinux_state.policy_mutex);
 	pol->latest_granting = old_pol->latest_granting + 1;
@@ -70,7 +72,19 @@ static void publish_policy(struct selinux_policy *pol,
 	ksu_sid_cache_on_policy_publish(old_pol, pol, types_changed);
 	synchronize_rcu();
 	ksu_destroy_sepolicy(old_pol);
-	reset_avc_cache(pol->latest_granting);
+	reset_avc_cache(pol->latest_granting, notify_userspace);
+}
+
+static void publish_policy(struct selinux_policy *pol,
+			   struct selinux_policy *old_pol, bool types_changed)
+{
+	publish_policy_common(pol, old_pol, types_changed, true);
+}
+
+static void publish_temp_policy(struct selinux_policy *pol,
+				struct selinux_policy *old_pol)
+{
+	publish_policy_common(pol, old_pol, false, false);
 }
 
 static void backup_original_sepolicy(struct selinux_policy *pol,
@@ -226,6 +240,47 @@ static u32 ksu_direct_allowed_av(struct policydb *db, u32 src_type,
 	key.specified = AVTAB_ALLOWED;
 	node = avtab_search_node(&db->te_avtab, &key);
 	return node ? node->datum.u.data : 0;
+}
+
+static u32 ksu_uncond_allowed_av_raw(struct policydb *db, u32 src_type,
+				     u32 tgt_type, u16 target_class,
+				     u32 exclude_concrete_av)
+{
+	struct avtab_key key = {
+	    .target_class = target_class,
+	    .specified = AVTAB_ALLOWED,
+	};
+	struct ebitmap *sattr, *tattr;
+	struct ebitmap_node *snode, *tnode;
+	struct avtab_node *node;
+	unsigned int i, j;
+	u32 allowed;
+
+	if (!db || !src_type || src_type > db->p_types.nprim || !tgt_type ||
+	    tgt_type > db->p_types.nprim || !target_class)
+		return 0;
+
+	allowed = ksu_direct_allowed_av(db, src_type, tgt_type, target_class) &
+		  ~exclude_concrete_av;
+	if (!db->type_attr_map_array)
+		return allowed;
+
+	sattr = &db->type_attr_map_array[src_type - 1];
+	tattr = &db->type_attr_map_array[tgt_type - 1];
+	ebitmap_for_each_positive_bit(sattr, snode, i)
+	{
+		ebitmap_for_each_positive_bit(tattr, tnode, j)
+		{
+			if (i + 1 == src_type && j + 1 == tgt_type)
+				continue;
+			key.source_type = i + 1;
+			key.target_type = j + 1;
+			node = avtab_search_node(&db->te_avtab, &key);
+			if (node)
+				allowed |= node->datum.u.data;
+		}
+	}
+	return allowed;
 }
 
 #define KSU_TEMP_AV_RULE_MAX 64
@@ -395,12 +450,72 @@ static void ksu_temp_av_release_locked(const struct ksu_temp_av_key *key,
 		memset(rule, 0, sizeof(*rule));
 }
 
+static u32 ksu_owned_temp_av_locked(u32 src_type, u32 tgt_type,
+				    u16 target_class)
+{
+	struct ksu_temp_av_key key = {
+	    .src_type = src_type,
+	    .tgt_type = tgt_type,
+	    .tclass = target_class,
+	};
+	u32 owned = ksu_temp_av_mask_locked(&key);
+
+	if (src_type == tgt_type) {
+		struct ksu_process_policy_lease *lease =
+		    ksu_find_process_policy_lease(src_type, target_class);
+
+		if (lease)
+			owned |= lease->added_av;
+	}
+	return owned;
+}
+
+static u32 ksu_permanent_allowed_av(struct policydb *db, u32 src_type,
+				    u32 tgt_type, u16 target_class)
+{
+	u32 allowed = ksu_uncond_allowed_av_raw(
+	    db, src_type, tgt_type, target_class,
+	    ksu_owned_temp_av_locked(src_type, tgt_type, target_class));
+	unsigned int depth;
+
+	if (!allowed || !db->type_val_to_struct)
+		return allowed;
+
+	for (depth = 0; depth < 8 && allowed; depth++) {
+		struct type_datum *src = db->type_val_to_struct[src_type - 1];
+		struct type_datum *tgt = db->type_val_to_struct[tgt_type - 1];
+
+		if (!src)
+			return 0;
+		if (!src->bounds)
+			return allowed;
+		if (src->bounds > db->p_types.nprim)
+			return 0;
+		src_type = src->bounds;
+		if (tgt && tgt->bounds) {
+			if (tgt->bounds > db->p_types.nprim)
+				return 0;
+			tgt_type = tgt->bounds;
+		}
+		allowed &= ksu_uncond_allowed_av_raw(
+		    db, src_type, tgt_type, target_class,
+		    ksu_owned_temp_av_locked(src_type, tgt_type, target_class));
+	}
+	if (allowed) {
+		struct type_datum *src = db->type_val_to_struct[src_type - 1];
+
+		if (src && src->bounds)
+			return 0;
+	}
+	return allowed;
+}
+
 static int ksu_temp_av_plan_allow_locked(struct policydb *db,
 					 const struct ksu_temp_av_key *key,
 					 u32 required_av, u32 *held_av,
 					 u32 *commit_av)
 {
-	u32 direct_av;
+	u32 perm_av;
 	u32 owned_av;
 	u32 held;
 	int ret;
@@ -411,10 +526,10 @@ static int ksu_temp_av_plan_allow_locked(struct policydb *db,
 		*commit_av = 0;
 	if (!required_av)
 		return 0;
-	direct_av = ksu_direct_allowed_av(db, key->src_type, key->tgt_type,
-					  key->tclass);
 	owned_av = ksu_temp_av_mask_locked(key);
-	held = required_av & (~direct_av | owned_av);
+	perm_av = ksu_permanent_allowed_av(db, key->src_type, key->tgt_type,
+					   key->tclass);
+	held = required_av & ~perm_av;
 	ret = ksu_temp_av_validate_add_locked(key, held, 1);
 	if (ret)
 		return ret;
@@ -724,7 +839,7 @@ static int ksu_file_load_policy_allow_sid(struct file *file, u32 ssid,
 		goto out_unlock;
 	}
 
-	publish_policy(pol, old_pol, false);
+	publish_temp_policy(pol, old_pol);
 
 add_leases:
 	ksu_temp_av_add_locked(&file_key, add_av, 1);
@@ -855,8 +970,8 @@ ksu_file_load_policy_allow_execmem_sid(u32 ssid,
 		goto out_unlock;
 	}
 
-	direct_av = ksu_direct_allowed_av(db, scontext->type, scontext->type,
-					  cls->value);
+	direct_av = ksu_permanent_allowed_av(db, scontext->type, scontext->type,
+					     cls->value);
 	add_av = required_av & ~direct_av;
 	if (!add_av) {
 		ksu_policy_decision("process", "skip",
@@ -899,7 +1014,7 @@ ksu_file_load_policy_allow_execmem_sid(u32 ssid,
 
 	pr_info("file_load_policy: allow src=%s process added=0x%x\n", src_name,
 		add_av);
-	publish_policy(pol, old_pol, false);
+	publish_temp_policy(pol, old_pol);
 
 out_unlock:
 	kfree(new_lease);
@@ -1096,7 +1211,7 @@ int ksu_file_load_policy_restore(const struct ksu_file_load_policy *state)
 		file_clear_av, dir_clear_av, tmpfs_clear_av,
 		release_process ? state->process_added_av : 0,
 		state->process_lease_refs);
-	publish_policy(pol, old_pol, false);
+	publish_temp_policy(pol, old_pol);
 	ksu_temp_av_release_locked(&file_key, state->added_av,
 				   state->file_lease_refs);
 	ksu_temp_av_release_locked(&tmpfs_key, state->tmpfs_added_av,
@@ -2040,15 +2155,20 @@ extern int avc_ss_reset(u32 seqno);
 #else
 extern int avc_ss_reset(struct selinux_avc *avc, u32 seqno);
 #endif
-static void reset_avc_cache(u32 seqno)
+static void reset_avc_cache(u32 seqno, bool notify_userspace)
 {
+	ksu_selinux_hide_on_avc_reset();
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
 	avc_ss_reset(seqno);
+	if (!notify_userspace)
+		return;
 	selnl_notify_policyload(seqno);
 	selinux_status_update_policyload(seqno);
 #else
 	struct selinux_avc *avc = selinux_state.avc;
 	avc_ss_reset(avc, seqno);
+	if (!notify_userspace)
+		return;
 	selnl_notify_policyload(seqno);
 	selinux_status_update_policyload(&selinux_state, seqno);
 #endif
