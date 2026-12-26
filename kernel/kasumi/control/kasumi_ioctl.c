@@ -1265,11 +1265,10 @@ static int kasumi_apply_path_rule_owned(unsigned int cmd, char *src,
 						    KASUMI_BATCH_HIDE);
 		}
 		if (!kasumi_rule_directory_has_injects(src, generation)) {
-			hlist_for_each_entry(
-			    inject_entry,
-			    &kasumi_inject_dirs[hash_min(hash,
-							 KASUMI_HASH_BITS)],
-			    node)
+			hlist_for_each_entry(inject_entry,
+					     &kasumi_inject_dirs[hash_min(
+						 hash, KASUMI_HASH_BITS)],
+					     node)
 			{
 				if (kasumi_rule_visible(&inject_entry->life,
 							generation) &&
@@ -1296,9 +1295,9 @@ static int kasumi_apply_path_rule_owned(unsigned int cmd, char *src,
 				if (strcmp(merge->src, src) &&
 				    !kasumi_rule_directory_has_injects(
 					merge->src, generation)) {
-					u32 mhash = full_name_hash(
-					    NULL, merge->src,
-					    strlen(merge->src));
+					u32 mhash =
+					    full_name_hash(NULL, merge->src,
+							   strlen(merge->src));
 
 					hlist_for_each_entry(
 					    inject_entry,
