@@ -19,15 +19,12 @@
 #include <linux/init.h>
 #include <linux/jump_label.h>
 #include <linux/ktime.h>
-#include <linux/magic.h>
 #include <linux/math64.h>
 #include <linux/memory.h>
 #include <linux/mm.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
-#include <linux/namei.h>
-#include <linux/path.h>
 #include <linux/percpu.h>
 #include <linux/printk.h>
 #include <linux/seq_file.h>
@@ -1168,27 +1165,6 @@ static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
 	return ret;
 }
 
-static struct file_operations *resolve_selinuxfs_fops(const char *symbol,
-						      const char *path)
-{
-	struct file_operations *ops;
-	struct path fpath;
-
-	ops = (struct file_operations *)find_kernel_symbol_exact(symbol);
-	if (ops)
-		return ops;
-
-	if (!kern_path(path, LOOKUP_FOLLOW, &fpath)) {
-		struct inode *inode = d_inode(fpath.dentry);
-
-		if (inode && inode->i_sb &&
-		    inode->i_sb->s_magic == SELINUX_MAGIC)
-			ops = (struct file_operations *)inode->i_fop;
-		path_put(&fpath);
-	}
-	return ops;
-}
-
 static void hook_selinux_status_open(void);
 static void ksu_selinux_hide_unhook(void);
 static int ksu_selinux_hide_enable()
@@ -1262,9 +1238,9 @@ static int ksu_selinux_hide_enable()
 	}
 
 	if (!sel_read_sidtab_hash_stats_slot) {
-		struct file_operations *stats_ops = resolve_selinuxfs_fops(
-		    "sel_sidtab_hash_stats_ops",
-		    "/sys/fs/selinux/ss/sidtab_hash_stats");
+		struct file_operations *stats_ops =
+		    (struct file_operations *)find_kernel_symbol_exact(
+			"sel_sidtab_hash_stats_ops");
 
 		if (stats_ops && stats_ops->read)
 			sel_read_sidtab_hash_stats_slot = &stats_ops->read;
@@ -1309,8 +1285,8 @@ static int ksu_selinux_hide_enable()
 	}
 	if (READ_ONCE(avc_cache_stats_ptr) && !sel_read_avc_cache_stats_slot) {
 		struct file_operations *avc_stats_ops =
-		    resolve_selinuxfs_fops("sel_avc_cache_stats_ops",
-					   "/sys/fs/selinux/avc/cache_stats");
+		    (struct file_operations *)find_kernel_symbol_exact(
+			"sel_avc_cache_stats_ops");
 
 		if (avc_stats_ops && avc_stats_ops->read)
 			sel_read_avc_cache_stats_slot = &avc_stats_ops->read;
@@ -1337,8 +1313,9 @@ static int ksu_selinux_hide_enable()
 	}
 
 	if (!sel_read_avc_hash_stats_slot) {
-		struct file_operations *avc_hash_ops = resolve_selinuxfs_fops(
-		    "sel_avc_hash_stats_ops", "/sys/fs/selinux/avc/hash_stats");
+		struct file_operations *avc_hash_ops =
+		    (struct file_operations *)find_kernel_symbol_exact(
+			"sel_avc_hash_stats_ops");
 
 		if (avc_hash_ops && avc_hash_ops->read)
 			sel_read_avc_hash_stats_slot = &avc_hash_ops->read;
@@ -1365,8 +1342,9 @@ static int ksu_selinux_hide_enable()
 	}
 
 	if (!sel_write_load_slot) {
-		struct file_operations *load_ops = resolve_selinuxfs_fops(
-		    "sel_load_ops", "/sys/fs/selinux/load");
+		struct file_operations *load_ops =
+		    (struct file_operations *)find_kernel_symbol_exact(
+			"sel_load_ops");
 
 		if (load_ops && load_ops->write)
 			sel_write_load_slot = &load_ops->write;
