@@ -44,6 +44,12 @@ open class WebViewInterface(
 
     private val modDir get() = "/data/adb/modules/$moduleId"
 
+    private fun evaluateJavascript(script: String) {
+        webView.post {
+            webView.evaluateJavascript(script, null)
+        }
+    }
+
     @JavascriptInterface
     fun exec(cmd: String): String {
         return withNewRootShell(true) {
@@ -97,9 +103,7 @@ open class WebViewInterface(
                     stdout
                 )
             }, ${JSONObject.quote(stderr)}); } catch(e) { console.error(e); } })();"
-        webView.post {
-            webView.evaluateJavascript(jsCode, null)
-        }
+        evaluateJavascript(jsCode)
     }
 
     @JavascriptInterface
@@ -129,9 +133,7 @@ open class WebViewInterface(
                         data
                     )
                 }); } catch(e) { console.error('emitData', e); } })();"
-            webView.post {
-                webView.evaluateJavascript(jsCode, null)
-            }
+            evaluateJavascript(jsCode)
         }
 
         val stdout = object : CallbackList<String>(UiThreadHandler::runAndWait) {
@@ -152,12 +154,6 @@ open class WebViewInterface(
         }
 
         completableFuture.thenAccept { result ->
-            val emitExitCode =
-                $$"(function() { try { $${callbackFunc}.emit('exit', $${result.code}); } catch(e) { console.error(`emitExit error: ${e}`); } })();"
-            webView.post {
-                webView.evaluateJavascript(emitExitCode, null)
-            }
-
             if (result.code != 0) {
                 val emitErrCode =
                     "(function() { try { var err = new Error(); err.exitCode = ${result.code}; err.message = ${
@@ -167,10 +163,13 @@ open class WebViewInterface(
                             )
                         )
                     };${callbackFunc}.emit('error', err); } catch(e) { console.error('emitErr', e); } })();"
-                webView.post {
-                    webView.evaluateJavascript(emitErrCode, null)
-                }
+                evaluateJavascript(emitErrCode)
             }
+
+            // The WebUI library removes the callback on exit.
+            val emitExitCode =
+                $$"(function() { try { $${callbackFunc}.emit('exit', $${result.code}); } catch(e) { console.error(`emitExit error: ${e}`); } })();"
+            evaluateJavascript(emitExitCode)
         }.whenComplete { _, _ ->
             try {
                 shell.close()
