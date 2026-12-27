@@ -109,6 +109,13 @@ class WebUIXActivity : WXActivity() {
             if (!ready) failInitialization(getString(R.string.operation_failed))
 
             content.wx.addJavascriptInterface(WebUIXBridge(this, content.wx, id.id), "ksu")
+            val domain = options.domain
+            val scheme = domain.scheme
+            val host = domain.host
+            if (!scheme.isNullOrBlank() && !host.isNullOrBlank()) {
+                val origin = if (domain.port >= 0) "$scheme://$host:${domain.port}" else "$scheme://$host"
+                installRetainBridgeWrappers(content.wx, origin)
+            }
             val fileChooser = FileChooserInterface(this, content.wx)
             content.wx.addJavascriptInterface(fileChooser, fileChooser.name)
             setTaskDescriptionLabel("${getString(R.string.app_name)} - $name")

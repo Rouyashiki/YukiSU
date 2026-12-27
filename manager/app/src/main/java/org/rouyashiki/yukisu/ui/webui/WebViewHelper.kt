@@ -14,6 +14,8 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import org.rouyashiki.yukisu.BuildConfig
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.util.createRootShell
@@ -25,6 +27,30 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
+
+private const val WEB_DOMAIN = "mui.kernelsu.org"
+
+// Workaround: https://chromium-review.googlesource.com/c/chromium/src/+/9053421
+private const val RETAIN_BRIDGE_WRAPPERS = """
+    (() => {
+        const ksu = window.ksu;
+        if (!ksu) return;
+        const io = ksu.io();
+        Object.defineProperty(window, Symbol(), {
+            value: [io, ksu.pm(), io?.FileInputStream(), io?.FileOutputStream(), io?.RandomAccessFile()]
+        });
+    })();
+"""
+
+internal fun installRetainBridgeWrappers(webView: WebView, origin: String) {
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        WebViewCompat.addDocumentStartJavaScript(
+            webView,
+            RETAIN_BRIDGE_WRAPPERS,
+            setOf(origin),
+        )
+    }
+}
 
 // WebView blocks its UI thread during synchronous Java bridge calls.
 internal fun webUIApps(): List<SuperUserViewModel.AppInfo> = SuperUserViewModel.getAppsForWebUI()
@@ -91,7 +117,7 @@ internal suspend fun prepareWebView(activity: Activity, moduleId: String, state:
                 }
 
                 val assetLoader = WebViewAssetLoader.Builder()
-                    .setDomain("mui.kernelsu.org")
+                    .setDomain(WEB_DOMAIN)
                     .addPathHandler(
                         "/",
                         SuFilePathHandler(
@@ -156,6 +182,7 @@ internal suspend fun prepareWebView(activity: Activity, moduleId: String, state:
                 state.downloadInterface = downloadInterface
                 webView.addJavascriptInterface(webViewInterface, "ksu")
                 webView.addJavascriptInterface(downloadInterface, "ksu_download")
+                installRetainBridgeWrappers(webView, "https://$WEB_DOMAIN")
                 webView.setDownloadListener { url, _, _, _, _ -> downloadInterface.openExternal(url) }
                 state.uiEvent = WebUIEvent.WebViewReady
             }
