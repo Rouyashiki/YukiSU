@@ -704,6 +704,8 @@ int soft_reboot() {
         LOGI("Soft reboot phase: %s", name);
         switch (stage) {
         case SoftRebootStage::Scripts:
+            LOGI("Syncing filesystems");
+            sync();
             return run_stage("emulated-soft-reboot",
                              ScriptWait::until(std::chrono::steady_clock::now() +
                                                EMULATED_SOFT_REBOOT_TIMEOUT),
