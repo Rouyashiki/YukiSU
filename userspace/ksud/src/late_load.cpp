@@ -158,6 +158,7 @@ int run(const std::string& package_name, bool post_magica, bool allow_shell,
             return 1;
         }
 
+        init_module_dirs();
         clean_hot_install_trash();
 
         if (handle_updated_modules() != 0) {

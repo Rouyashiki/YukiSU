@@ -30,6 +30,7 @@ int install_result = 0;
 int mount_result = 0;
 int cleanup = 0;
 int loads = 0;
+int module_dir_inits = 0;
 std::vector<std::string> stages;
 std::vector<std::vector<std::string>> commands;
 }  // namespace
@@ -89,6 +90,9 @@ bool is_safe_mode() {
 void clear_all_temp_configs() {}
 int install(const std::optional<std::string>&, const std::optional<std::string>&) {
     return install_result;
+}
+void init_module_dirs() {
+    ++module_dir_inits;
 }
 void clean_hot_install_trash() {}
 int handle_updated_modules() {
@@ -174,24 +178,25 @@ int main() {
     assert(run() == 1 && cleanup == 1 && loads == 0);
     daemon_result = ProcessDaemonizeResult::Daemon;
     for (int i = 0; i < 2; ++i) {
-        assert(run() == 0 && loads == 1 && cleanup == i + 2);
+        assert(run() == 0 && loads == 1 && cleanup == i + 2 && module_dir_inits == i + 1);
         assert((stages == std::vector<std::string>{"late-load.d", "system.prop", "mount",
                                                    "post-mount.d", "service", "boot-completed"}));
         assert(commands.size() == 2 && commands[0][1] == "force-stop" &&
                commands[1][3] == "org.rouyashiki.yukisu/org.rouyashiki.yukisu.ui.MainActivity");
     }
-    assert(run(false, "com.example.manager") == 0 && cleanup == 3);
+    assert(run(false, "com.example.manager") == 0 && cleanup == 3 && module_dir_inits == 3);
     assert((commands[0] == std::vector<std::string>{"am", "force-stop", "com.example.manager"}));
     assert((commands[1] ==
             std::vector<std::string>{"am", "start", "-n",
                                      "com.example.manager/org.rouyashiki.yukisu.ui.MainActivity"}));
     mount_result = 1;
-    assert(run(false) == 0 && cleanup == 3);
+    assert(run(false) == 0 && cleanup == 3 && module_dir_inits == 4);
     assert((stages == std::vector<std::string>{"late-load.d", "system.prop", "mount",
                                                "post-mount.d", "service", "boot-completed"}));
     mount_result = 0;
     install_result = 1;
-    assert(run() == 1 && cleanup == 4 && stages.empty() && commands.empty());
+    assert(run() == 1 && cleanup == 4 && module_dir_inits == 4 && stages.empty() &&
+           commands.empty());
     stdio_ok = false;
     assert(run() == 1 && cleanup == 5 && stages.empty());
     driver_ready = false;

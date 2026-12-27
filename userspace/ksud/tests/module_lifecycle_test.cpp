@@ -645,6 +645,40 @@ void check_zygisk_impl_detection() {
     yz_feature_on = false;
 }
 
+void check_module_dir_permissions() {
+    using namespace ksud;
+    fs::remove_all("/data");
+
+    const mode_t old_mask = ::umask(0077);
+    init_module_dirs();
+    ::umask(old_mask);
+
+    auto mode_of = [](const char* path) {
+        struct stat st{};
+        assert(lstat(path, &st) == 0);
+        return st.st_mode & 07777;
+    };
+    const std::string mod_dir = std::string(MODULE_DIR).substr(0, std::strlen(MODULE_DIR) - 1);
+    const std::string upd_dir =
+        std::string(MODULE_UPDATE_DIR).substr(0, std::strlen(MODULE_UPDATE_DIR) - 1);
+    assert(mode_of(mod_dir.c_str()) == 0755);
+    assert(mode_of(upd_dir.c_str()) == 0755);
+
+    assert(chmod(mod_dir.c_str(), 0700) == 0);
+    assert(chmod(upd_dir.c_str(), 02777) == 0);
+    init_module_dirs();
+    assert(mode_of(mod_dir.c_str()) == 0755);
+    assert(mode_of(upd_dir.c_str()) == 0755);
+
+    fs::remove_all(upd_dir);
+    const fs::path target = "/data/adb/symlink_target";
+    fs::create_directories(target);
+    assert(chmod(target.c_str(), 0700) == 0);
+    fs::create_directory_symlink(target, upd_dir);
+    assert(!ensure_module_dir(MODULE_UPDATE_DIR));
+    assert(mode_of(target.c_str()) == 0700);
+}
+
 int main() {
     // Privileged filesystem cases are confined to a disposable child chroot.
     if (geteuid() != 0)
@@ -664,6 +698,7 @@ int main() {
         check_module_list_errors();
         check_module_list_configs();
         check_zygisk_impl_detection();
+        check_module_dir_permissions();
         _exit(0);
     }
     int status = 0;

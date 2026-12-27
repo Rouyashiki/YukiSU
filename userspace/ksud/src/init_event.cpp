@@ -387,7 +387,7 @@ int on_post_data_fs(std::string* error) {
     const auto wait = ScriptWait::until(std::chrono::steady_clock::now() + BOOT_STAGE_TIMEOUT);
     // Ensure directories exist
     ensure_dir_exists(WORKING_DIR);
-    ensure_dir_exists(MODULE_DIR);
+    init_module_dirs();
     ensure_dir_exists(LOG_DIR);
     ensure_dir_exists(PROFILE_DIR);
 

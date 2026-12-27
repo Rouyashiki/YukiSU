@@ -510,9 +510,49 @@ std::string build_install_wrapper_script(bool installing_metamodule, bool& custo
     return script;
 }
 
+std::string_view strip_trailing_slashes(std::string_view dir) {
+    while (dir.size() > 1 && dir.back() == '/') {
+        dir.remove_suffix(1);
+    }
+    return dir;
+}
+
+bool ensure_module_dir(std::string_view raw_dir) {
+    constexpr mode_t kMode = 0755;
+
+    // A trailing slash would follow a directory symlink even with O_NOFOLLOW.
+    const std::string dir(strip_trailing_slashes(raw_dir));
+    if (!ensure_dir_exists(dir)) {
+        LOGW("Failed to create %s", dir.c_str());
+        return false;
+    }
+
+    const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        LOGW("Failed to open %s: %s", dir.c_str(), strerror(errno));
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        const int err = errno;
+        close(fd);
+        LOGW("Failed to stat %s: %s", dir.c_str(), strerror(err));
+        return false;
+    }
+    if ((st.st_mode & 07777) != kMode && fchmod(fd, kMode) != 0) {
+        const int err = errno;
+        close(fd);
+        LOGW("Failed to chmod %s: %s", dir.c_str(), strerror(err));
+        return false;
+    }
+    close(fd);
+    return true;
+}
+
 bool prepare_metamodule_install(const std::string& zip_path, const std::string& module_id) {
     ZipReader archive(zip_path);
-    if (!archive.valid() || !ensure_dir_exists(MODULE_UPDATE_DIR) || !setsyscon(MODULE_UPDATE_DIR))
+    if (!archive.valid() || !ensure_module_dir(MODULE_UPDATE_DIR) ||
+        !setsyscon(strip_trailing_slashes(MODULE_UPDATE_DIR)))
         return false;
     const auto stage = std::filesystem::path(MODULE_UPDATE_DIR) / module_id;
     std::error_code error;
@@ -824,6 +864,12 @@ int regenerate_preinit_rc() {
     return rc_result != 0 ? rc_result : sync_result;
 }
 
+void init_module_dirs() {
+    for (const char* dir : {MODULE_DIR, MODULE_UPDATE_DIR}) {
+        (void)ensure_module_dir(dir);
+    }
+}
+
 int module_install(const std::string& zip_path) {
     // Ensure stdout is unbuffered for real-time output
     if (setvbuf(stdout, nullptr, _IONBF, 0) != 0) {
@@ -929,6 +975,15 @@ int module_install(const std::string& zip_path) {
         }
     }
 
+    if (!ensure_module_dir(MODULE_DIR) || !ensure_module_dir(MODULE_UPDATE_DIR)) {
+        printf("! Failed to prepare module directories\n");
+        return 1;
+    }
+    if (!setsyscon(strip_trailing_slashes(MODULE_UPDATE_DIR))) {
+        printf("! Failed to set SELinux context for module update directory\n");
+        return 1;
+    }
+
     // Use the embedded installer script (same as the official Rust ksud flow)
     if (!exec_install_script(zip_path, installing_metamodule, mod_id)) {
         printf("! Module installation failed\n");
@@ -947,7 +1002,7 @@ int module_install(const std::string& zip_path) {
 
     const std::string final_module = std::string(MODULE_DIR) + mod_id;
     (void)unlink((final_module + "/" + HOT_INSTALL_MARKER).c_str());
-    if (!ensure_dir_exists(std::string(MODULE_DIR)) || !ensure_dir_exists(final_module)) {
+    if (!ensure_module_dir(MODULE_DIR) || !ensure_dir_exists(final_module)) {
         printf("! Failed to create module directory\n");
         return 1;
     }

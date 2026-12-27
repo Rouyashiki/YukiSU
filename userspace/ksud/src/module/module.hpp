@@ -31,6 +31,7 @@ int module_run_action(const std::string& id);
 int module_list();
 
 // Internal functions
+void init_module_dirs();
 int uninstall_all_modules();
 int prune_modules();
 int disable_all_modules();
