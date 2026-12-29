@@ -289,9 +289,13 @@ struct ForkHookContext {
 
 #if YUKICONNECTOR_HAS_LINKER || defined(YUKIZYGISK_HAS_CORE_BINDINGS)
 int fork_hook_prepare(void *) noexcept {
-  return yukilinker_c_core_prepare_fork() ? 1 : 0;
+  if (!yukilinker_c_core_prepare_fork())
+    return 0;
+  yukizygisk::linker::prepare_fork_local();
+  return 1;
 }
 void fork_hook_after_parent(void *) noexcept {
+  yukizygisk::linker::after_fork_parent_local();
   yukilinker_c_core_after_fork_parent();
 }
 void fork_hook_after_child(void *) noexcept {

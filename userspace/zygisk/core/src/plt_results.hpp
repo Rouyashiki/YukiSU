@@ -1,10 +1,19 @@
 #pragma once
 
+#include <cstdint>
 #include <string_view>
 #include <utility>
 #include <yukiplt.hpp>
 
 namespace yukizygisk {
+
+inline uintptr_t untag_plt_address(const void *address) noexcept {
+  auto value = reinterpret_cast<uintptr_t>(address);
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+  value &= UINT64_C(0x00ffffffffffffff);
+#endif
+  return value;
+}
 
 inline yukiplt::Error
 plt_storage_error(yukiplt::detail::SmallVecStatus status) noexcept {

@@ -81,6 +81,7 @@ struct LibraryState {
   yukilinker_c_handle handle{};
   yukilinker_c_context *context = nullptr;
   yukilinker_c_image_id image{};
+  uintptr_t system_anchor = 0;
   char origin[PATH_MAX]{};
   int directory = -1;
   int lazy_module_id = -1;
@@ -103,6 +104,7 @@ LibraryState *libraries = nullptr;
 pthread_mutex_t directory_mutex = PTHREAD_MUTEX_INITIALIZER;
 LeaseState *pending_leases = nullptr;
 pthread_mutex_t lease_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t image_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 bool runtime_stopped = false;
 yukilinker_c_bionic_lookup host_lookup = nullptr;
 yukilinker_c_bionic_lookup_version host_lookup_version = nullptr;
@@ -399,7 +401,11 @@ on_linker_image_event(void *,
 const yukilinker_c_image_observer_services host_observer{
     sizeof(host_observer), YUKILINKER_C_IMAGE_OBSERVER_VERSION, nullptr,
     on_linker_image_event};
-CheckedVector<yukiplt::detail::CheckedWeak<PrivateImage>> image_cache;
+struct CachedPrivateImage {
+  yukilinker_c_image_id id{};
+  yukiplt::detail::CheckedWeak<PrivateImage> weak;
+};
+CheckedVector<CachedPrivateImage> image_cache;
 
 void log_error(const char *operation, const char *name,
                const yukilinker_c_error &error) {
@@ -572,15 +578,27 @@ constexpr auto kMemoryError = yukiplt::ErrorCode::kOutOfMemory;
 
 yukiplt::Result<PrivateImagePtr>
 pin_image(const yukilinker_c_image_record &record) {
-  for (auto *it = image_cache.begin(); it != image_cache.end();) {
-    if (auto cached = it->lock()) {
-      if (cached->id.generation == record.id.generation &&
-          cached->id.namespace_id == record.id.namespace_id)
-        return cached;
+  {
+    PrivateImagePtr cached;
+    pthread_mutex_lock(&image_cache_mutex);
+    for (auto *it = image_cache.begin(); it != image_cache.end();) {
+      if (it->weak.expired()) {
+        it = image_cache.erase(it);
+        continue;
+      }
+      if (it->id.generation == record.id.generation &&
+          it->id.namespace_id == record.id.namespace_id) {
+        cached = it->weak.lock();
+        if (cached)
+          break;
+        it = image_cache.erase(it);
+        continue;
+      }
       ++it;
-    } else {
-      it = image_cache.erase(it);
     }
+    pthread_mutex_unlock(&image_cache_mutex);
+    if (cached)
+      return cached;
   }
   auto image = yukiplt::detail::try_make_shared<PrivateImage>();
   if (!image)
@@ -623,7 +641,30 @@ pin_image(const yukilinker_c_image_record &record) {
   if (!named)
     return named.error();
   image->named = std::move(named.value());
-  if (!image_cache.try_emplace_back(image))
+  PrivateImagePtr existing;
+  bool stored = false;
+  pthread_mutex_lock(&image_cache_mutex);
+  for (auto *it = image_cache.begin(); it != image_cache.end();) {
+    if (it->weak.expired()) {
+      it = image_cache.erase(it);
+      continue;
+    }
+    if (it->id.generation == record.id.generation &&
+        it->id.namespace_id == record.id.namespace_id) {
+      existing = it->weak.lock();
+      if (existing)
+        break;
+      it = image_cache.erase(it);
+      continue;
+    }
+    ++it;
+  }
+  if (!existing)
+    stored = image_cache.try_emplace_back(CachedPrivateImage{record.id, image});
+  pthread_mutex_unlock(&image_cache_mutex);
+  if (existing)
+    return existing;
+  if (!stored)
     return yukiplt::Error::Make(kMemoryError);
   return image;
 }
@@ -765,8 +806,9 @@ bool shutdown() noexcept {
     if (!yukilinker_c_runtime_destroy(owner))
       return false;
     owner = nullptr;
-    CheckedVector<yukiplt::detail::CheckedWeak<PrivateImage>>().swap(
-        image_cache);
+    pthread_mutex_lock(&image_cache_mutex);
+    CheckedVector<CachedPrivateImage>().swap(image_cache);
+    pthread_mutex_unlock(&image_cache_mutex);
   } else if (!connector::shutdown()) {
     return false;
   }
@@ -782,9 +824,21 @@ bool shutdown() noexcept {
   host_caller = nullptr;
   return true;
 }
+void prepare_fork_local() noexcept {
+  pthread_mutex_lock(&directory_mutex);
+  pthread_mutex_lock(&lease_mutex);
+  pthread_mutex_lock(&image_cache_mutex);
+}
+void after_fork_parent_local() noexcept {
+  pthread_mutex_unlock(&image_cache_mutex);
+  pthread_mutex_unlock(&lease_mutex);
+  pthread_mutex_unlock(&directory_mutex);
+}
 void after_fork_child_local() noexcept {
   // Core serializes Library mutations with fork; a provider only reads the fd.
   directory_mutex = PTHREAD_MUTEX_INITIALIZER;
+  lease_mutex = PTHREAD_MUTEX_INITIALIZER;
+  image_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
   error_mutex = PTHREAD_MUTEX_INITIALIZER;
   for (auto &slot : error_slots)
     slot = {};
@@ -973,6 +1027,10 @@ bool Library::open(int fd, const char *name, int directory, bool use_private,
                       error.detail.cleanup_incomplete;
     return false;
   }
+  const auto anchor =
+      yukilinker_c_lookup(owner, state.handle, "zygisk_module_entry", nullptr);
+  if (anchor.found)
+    state.system_anchor = untag_address(anchor.address);
   ZLOGI("linker open: %s backend=SYSTEM mode=direct fd=%s", name,
         sys_fd == fd ? "borrowed" : "local_memfd");
   return true;
@@ -1120,6 +1178,40 @@ bool Library::is_premapped() const noexcept {
   return state_ && state_->handle.generation && !state_->closing &&
          state_->premapped;
 }
+bool Library::owns_image(const PrivateImage *pin,
+                         const yukiplt::ImageView &view) const noexcept {
+  if (!state_ || (!state_->handle.generation && !state_->context))
+    return false;
+  if (state_->private_backend) {
+    if (pin == nullptr)
+      return false;
+    if (state_->image.generation != 0 &&
+        pin->id.generation == state_->image.generation &&
+        pin->id.namespace_id == state_->image.namespace_id)
+      return true;
+    if (!state_->context || !ready())
+      return false;
+    struct MatchCtx {
+      uint64_t target_gen;
+      bool found;
+    } ctx{pin->id.generation, false};
+    const int rc = yukilinker_c_iterate_images(
+        owner, state_->context, nullptr,
+        [](const yukilinker_c_image_info *info, void *user) -> int {
+          auto &m = *static_cast<MatchCtx *>(user);
+          if (info != nullptr && info->generation == m.target_gen) {
+            m.found = true;
+            return 1;
+          }
+          return 0;
+        },
+        &ctx);
+    return rc < 0 || ctx.found;
+  }
+  return pin == nullptr && state_->system_anchor != 0 &&
+         image_contains_vma_address(view, state_->system_anchor,
+                                    runtime_page_size(), false);
+}
 const char *Library::origin() const noexcept {
   return state_ ? state_->origin : "";
 }
@@ -1189,27 +1281,30 @@ yukiplt::Result<PrivateImages> private_images() {
   }
   return images;
 }
-yukiplt::Result<PrivateImagePtr> private_image(const void *address) {
-  const auto value = reinterpret_cast<uintptr_t>(address);
+yukiplt::Result<PrivateImagePtr> private_image(const void *address,
+                                               bool allow_page_aligned) {
+  const uintptr_t value = untag_address(address);
+  if (value == 0)
+    return PrivateImagePtr{};
   auto snapshot = private_images();
   if (!snapshot)
     return snapshot.error();
+  const size_t page_size = runtime_page_size();
   for (auto &image : snapshot.value()) {
-    const auto *phdrs = image->named.image.phdr_table;
-    const size_t phnum = image->named.image.phdr_count;
-    if (!phdrs)
-      continue;
-    for (size_t i = 0; i < phnum; ++i) {
-      const auto &header = phdrs[i];
-      if (header.p_type != PT_LOAD ||
-          header.p_vaddr > UINTPTR_MAX - image->named.image.load_bias)
-        continue;
-      const uintptr_t begin = image->named.image.load_bias + header.p_vaddr;
-      if (value >= begin && value - begin < header.p_memsz)
-        return image;
-    }
+    if (image_contains_vma_address(image->named.image, value, page_size, false))
+      return image;
   }
-  return PrivateImagePtr{};
+  if (!allow_page_aligned)
+    return PrivateImagePtr{};
+  PrivateImagePtr match;
+  for (auto &image : snapshot.value()) {
+    if (!image_contains_vma_address(image->named.image, value, page_size, true))
+      continue;
+    if (match)
+      return yukiplt::Error::Make(yukiplt::ErrorCode::kAmbiguousImage);
+    match = image;
+  }
+  return match;
 }
 yukiplt::Result<PrivateImagePtr> private_image(dev_t device, uint64_t inode,
                                                bool *ambiguous) {
@@ -1225,7 +1320,7 @@ yukiplt::Result<PrivateImagePtr> private_image(dev_t device, uint64_t inode,
     if (status == YUKILINKER_C_NO_MEMORY)
       return yukiplt::Error::Make(kMemoryError);
     if (status != YUKILINKER_C_OK ||
-        record.device != static_cast<uint64_t>(device) || record.inode != inode)
+        !device_matches_abi(record.device, device) || record.inode != inode)
       continue;
     if (match) {
       if (ambiguous)
@@ -1317,5 +1412,20 @@ yukiplt::HookResult hook_batch(yukiplt::MapsCache &cache,
   return yukiplt::hook_function_imports_cached(cache, image.image,
                                                selected.data(), selected.size(),
                                                reports, diagnostic);
+}
+
+yukiplt::HookResult
+hook_symbol(yukiplt::MapsCache &cache, const yukiplt::NamedImage &image,
+            const char *symbol, void *replacement, void **out_original,
+            yukiplt::OperationDiagnostic *diagnostic, size_t *out_slot_count,
+            const yukiplt::SymbolHookOptions &options) {
+  if (!image.image.instance_token) {
+    return yukiplt::hook_symbol_named_cached(cache, image, symbol, replacement,
+                                             out_original, options, nullptr, 0,
+                                             out_slot_count, diagnostic);
+  }
+  return yukiplt::hook_symbol_cached(cache, image.image, symbol, replacement,
+                                     out_original, options, nullptr, 0,
+                                     out_slot_count, diagnostic);
 }
 } // namespace yukizygisk::linker

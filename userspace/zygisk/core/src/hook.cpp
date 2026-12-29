@@ -28,6 +28,7 @@
 #include "art_method.hpp"
 #include "connector_runtime.hpp"
 #include "hook.hpp"
+#include "linker_runtime.hpp"
 #include "log.hpp"
 #include "userspace/zygisk/endpoint.hpp"
 
@@ -2474,12 +2475,20 @@ bool zygisk_specialize_fully_inline_hooked() {
 }
 
 bool zygisk_original_output_allowed(void **output) {
-  return output == nullptr ||
-         (output != g_strdup.output_address() &&
-          output != reinterpret_cast<void **>(&g_fork_target_fn) &&
-          output != reinterpret_cast<void **>(&g_fork_trampoline_fn) &&
-          output != reinterpret_cast<void **>(&g_art_target_fn) &&
-          output != reinterpret_cast<void **>(&g_art_trampoline_fn));
+  if (output == nullptr)
+    return true;
+  const uintptr_t addr = yukizygisk::untag_plt_address(output);
+  if (addr == 0 ||
+      addr == yukizygisk::untag_plt_address(g_strdup.output_address()) ||
+      addr == yukizygisk::untag_plt_address(&g_fork_target_fn) ||
+      addr == yukizygisk::untag_plt_address(&g_fork_trampoline_fn) ||
+      addr == yukizygisk::untag_plt_address(&g_art_target_fn) ||
+      addr == yukizygisk::untag_plt_address(&g_art_trampoline_fn))
+    return false;
+  if (g_strdup_handle.valid() &&
+      yukizygisk::linker::handle_owns_slot_address(g_strdup_handle, addr))
+    return false;
+  return true;
 }
 
 bool zygisk_restore_module_hooks(JNIEnv *env, int owner) {

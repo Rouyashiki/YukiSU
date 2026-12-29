@@ -384,22 +384,17 @@ bool install_registered_hooks() {
 }
 
 bool original_output_allowed(void **output) {
-  if (output == g_original_fork.output_address() ||
-      output == g_original_setcontext.output_address())
-    return false;
-  if (!g_hook_handle.valid() || output == nullptr)
+  if (output == nullptr)
     return true;
-  yukiplt::SlotReport slots[2];
-  size_t count = 0;
-  if (!yukiplt::query_cached(yukiconnector::stealth::maps_cache(),
-                             g_hook_handle, slots, 2, &count)
-           .ok() ||
-      count != 2)
+  const uintptr_t addr = yukizygisk::untag_plt_address(output);
+  if (addr == 0 ||
+      addr == yukizygisk::untag_plt_address(g_original_fork.output_address()) ||
+      addr ==
+          yukizygisk::untag_plt_address(g_original_setcontext.output_address()))
     return false;
-  for (const auto &slot : slots)
-    if (slot.address == reinterpret_cast<uintptr_t>(output))
-      return false;
-  return true;
+  if (!g_hook_handle.valid())
+    return true;
+  return !yukizygisk::linker::handle_owns_slot_address(g_hook_handle, addr);
 }
 
 int child_control_session() { return g_child_control_session; }

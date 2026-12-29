@@ -24,9 +24,9 @@ static inline void *zn_plt_load_original(void *const *original) {
 }
 
 struct ZygiskNextAPI {
-  // Unique non-null JUMP_SLOT, one owner. A competing replacement is rejected.
-  // Repeating the same image/symbol/handler verifies the live owned slot.
-  // Failure may retain recovery state; keep code and original storage alive.
+  // Hook all eligible PLT/GOT pointer slots of `symbol` in `base_addr`,
+  // publishing the prior target to `*original` and installing `hook_handler`.
+  // Pass a saved `*original` target as `hook_handler` to unhook or roll back.
   int (*pltHook)(void *base_addr, const char *symbol, void *hook_handler,
                  void **original);
   int (*inlineHook)(void *target, void *addr, void **original);

@@ -1,6 +1,7 @@
 #include "userspace/zygisk/core/src/checked_storage.hpp"
 #include "userspace/zygisk/core/src/plt_results.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdio>
@@ -75,17 +76,17 @@ void *operator new(std::size_t size) {
 void operator delete(void *p, std::size_t) noexcept { ::operator delete(p); }
 
 namespace {
+bool zygisk_original_output_allowed(void **) noexcept { return true; }
+
 #include "request_storage_types.inc"
 
-using Groups = yukizygisk::CheckedVector<std::unique_ptr<ModulePltGroup>>;
+using StagedBindings =
+    yukizygisk::CheckedVector<std::unique_ptr<ZygiskPltBinding>>;
 using Requests = yukizygisk::CheckedVector<ModulePltRequest>;
-struct Module {
-  Groups plt_groups;
-};
 
-bool prepare(Module *module, Requests &pending, Groups &result) noexcept {
+bool prepare(Requests &pending, StagedBindings &result) noexcept {
 #include "request_storage_prepare.inc"
-  result.swap(groups);
+  result.swap(staged);
   return true;
 }
 
@@ -94,17 +95,22 @@ constexpr std::string_view kSymbol =
     "synthetic-record-with-owned-text-that-does-not-fit-inline";
 constexpr std::string_view kPrevious = "previously-stored-synthetic-record";
 
+struct GlobalGuard {
+  ~GlobalGuard() { StagedBindings().swap(g_zygisk_plt); }
+};
+
 struct Fixture {
-  Module module;
-  std::array<void *, kLimit + 1> outputs{};
+  GlobalGuard guard;
+  std::array<void *, kLimit + 2> outputs{};
   std::array<char, 4096> path{};
 
   Fixture() {
-    auto prior = yukizygisk::try_make_unique<ModulePltGroup>();
+    StagedBindings().swap(g_zygisk_plt);
+    auto prior = yukizygisk::try_make_unique<ZygiskPltBinding>();
     auto image = yukizygisk::copy_plt_image({}, kPrevious);
     check(prior && image);
     prior->image = std::move(image.value());
-    check(module.plt_groups.try_push_back(std::move(prior)));
+    check(g_zygisk_plt.try_push_back(std::move(prior)));
     for (auto &out : outputs)
       out = &out;
     path.fill('a');
@@ -115,37 +121,27 @@ struct Fixture {
     return {path.data(), path.size()};
   }
 
-  void verify(const Groups &groups, std::size_t count, bool split) {
-    check(groups.size() == (split ? 2u : 1u));
-    for (std::size_t g = 0; g < groups.size(); ++g) {
-      const auto &group = *groups[g];
-      const auto rows = g == 1 ? 1 : count - split;
-      check(group.image.path == name(g == 1));
-      check(!group.pin && !group.handle.valid());
-      check(group.requests.size() == rows && group.native.size() == rows);
-      check(group.slots.size() == rows);
-      for (std::size_t j = 0; j < rows; ++j) {
-        // In a split batch, only the second input uses the other path.
-        const auto i = g == 1 ? 1 : j + (split && j != 0);
-        const auto &request = group.requests[j];
-        const auto &row = group.native[j];
-        check(request.image.path == group.image.path);
-        check(request.image.path.data() != group.image.path.data());
-        check(request.symbol.view() == kSymbol);
-        check(row.symbol == request.symbol.c_str());
-        check(row.out_original == &outputs[i] && !row.replacement);
-        check(group.slots[j].status == yukiplt::SlotStatus::kUntouched);
-      }
+  void verify(const StagedBindings &staged, std::size_t count, bool split) {
+    check(staged.size() == count);
+    for (std::size_t i = 0; i < count; ++i) {
+      const bool second = split && i == 1;
+      const std::size_t expected_batch =
+          second ? 1 : (split ? count - 1 : count);
+      const auto &binding = *staged[i];
+      check(binding.image.path == name(second));
+      check(!binding.pin && !binding.handle.valid());
+      check(binding.symbol.view() == kSymbol);
+      check(binding.chain.empty() &&
+            binding.chain.capacity() >= expected_batch);
     }
   }
 
   std::size_t run(std::size_t count, bool split, std::size_t fail_at) {
     const auto live = allocations.live;
-    const auto *prior = module.plt_groups[0].get();
-    const auto *storage = module.plt_groups.data();
-    const auto capacity = module.plt_groups.capacity();
+    const auto *prior = g_zygisk_plt[0].get();
+    const auto *storage = g_zygisk_plt.data();
+    const auto capacity = g_zygisk_plt.capacity();
     {
-      // The preparation fragment consumes pending rows, so rebuild on retry.
       Requests pending;
       check(pending.try_reserve(count));
       for (std::size_t i = 0; i < count; ++i) {
@@ -157,29 +153,28 @@ struct Fixture {
         row.original = &outputs[i];
       }
 
-      Groups result;
+      StagedBindings result;
       allocations.calls = allocations.owners = 0;
       allocations.fail_at = fail_at;
       allocations.measuring = true;
-      const bool ok = prepare(&module, pending, result);
+      const bool ok = prepare(pending, result);
       allocations.measuring = false;
       pending.clear();
 
-      check(ok == (!fail_at && (count <= kLimit || split)));
+      check(ok == !fail_at);
       if (fail_at)
         check(allocations.calls == fail_at);
-      check(module.plt_groups.size() == 1 &&
-            module.plt_groups[0].get() == prior);
-      check(prior->image.path == kPrevious && prior->requests.empty());
+      check(g_zygisk_plt.size() == 1 && g_zygisk_plt[0].get() == prior);
+      check(prior->image.path == kPrevious && prior->chain.empty());
       for (auto &out : outputs)
         check(out == &out);
       if (ok) {
         check(allocations.owners && allocations.owners < allocations.calls);
-        check(module.plt_groups.capacity() >= 1 + result.size());
+        check(g_zygisk_plt.capacity() >= 1 + result.size());
         verify(result, count, split);
       } else {
-        check(result.empty() && module.plt_groups.data() == storage);
-        check(module.plt_groups.capacity() == capacity);
+        check(result.empty() && g_zygisk_plt.data() == storage);
+        check(g_zygisk_plt.capacity() == capacity);
       }
     }
     check(allocations.live == live);
@@ -200,16 +195,30 @@ void test_allocations(std::size_t count, bool split) {
     check(allocations.live == baseline);
   }
 }
+
+void test_baseline_alias_rejected() {
+  const auto baseline = allocations.live;
+  {
+    Fixture fixture;
+    Requests pending;
+    check(pending.try_reserve(1));
+    auto &row = pending.emplace_reserved();
+    auto copy = yukizygisk::copy_plt_image({}, fixture.name(false));
+    check(copy.has_value());
+    row.image = std::move(copy.value());
+    check(row.symbol.try_assign(kSymbol));
+    row.original = &g_zygisk_plt[0]->baseline_original;
+    StagedBindings result;
+    check(!prepare(pending, result) && result.empty());
+  }
+  check(allocations.live == baseline);
+}
 } // namespace
 
 int main() {
   const auto baseline = allocations.live;
-  test_allocations(kLimit, false);
+  test_allocations(4, false);
   test_allocations(kLimit + 1, true);
-  {
-    Fixture fixture;
-    fixture.run(kLimit + 1, false, 0);
-    fixture.run(kLimit, false, 0);
-  }
+  test_baseline_alias_rejected();
   check(allocations.live == baseline);
 }

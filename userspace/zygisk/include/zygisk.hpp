@@ -171,10 +171,9 @@ struct Api {
                             JNINativeMethod *methods, int numMethods);
 
   // Register a PLT hook: for the ELF identified by (dev, inode), replace
-  // `symbol` with `newFunc`; if `oldFunc` != nullptr, save the original.
-  // The YukiPLT host requires a unique, non-null JUMP_SLOT and one owner.
-  // Keep original storage alive and read it with loadPltOriginal; do not reuse
-  // it.
+  // `symbol` with `newFunc`; if `oldFunc` != nullptr, save the prior target.
+  // Keep original storage alive while `newFunc` may run and read it with
+  // loadPltOriginal.
   void pltHookRegister(dev_t dev, ino_t inode, const char *symbol,
                        void *newFunc, void **oldFunc);
 

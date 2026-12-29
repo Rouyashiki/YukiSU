@@ -55,6 +55,8 @@ using zygisk::Option;
 using zygisk::internal::api_table;
 using zygisk::internal::module_abi;
 
+extern uintptr_t g_loader_base;
+
 namespace {
 
 #define LOGE(...) ZLOGE(__VA_ARGS__)
@@ -77,19 +79,106 @@ struct ModulePltRequest {
   yukizygisk::CheckedString symbol;
   void *replacement = nullptr;
   void **original = nullptr;
+  yukizygisk::CheckedString match_path;
 };
-struct ModulePltGroup {
+struct ModulePltExclusion {
+  yukizygisk::CheckedString path_regex;
+  yukizygisk::CheckedString symbol;
+};
+struct ZygiskPltBinding {
+  static constexpr size_t kMaxNodeOriginalSlots = 4;
+  struct ChainNode {
+    int module_id = -1;
+    void *handler = nullptr;
+    void *previous = nullptr;
+    uintptr_t original_slots[kMaxNodeOriginalSlots]{};
+    void *slot_values[kMaxNodeOriginalSlots]{};
+    uint64_t slot_gens[kMaxNodeOriginalSlots]{};
+    uint8_t original_slot_count = 0;
+
+    [[nodiscard]] bool has_original_slot(uintptr_t slot) const noexcept {
+      if (slot == 0)
+        return false;
+      for (uint8_t i = 0; i < original_slot_count; ++i) {
+        if (original_slots[i] == slot)
+          return true;
+      }
+      return false;
+    }
+
+    [[nodiscard]] bool find_original_slot(uintptr_t slot, void *&out_value,
+                                          uint64_t &out_gen) const noexcept {
+      if (slot == 0)
+        return false;
+      for (uint8_t i = 0; i < original_slot_count; ++i) {
+        if (original_slots[i] == slot) {
+          out_value = slot_values[i];
+          out_gen = slot_gens[i];
+          return true;
+        }
+      }
+      return false;
+    }
+
+    bool record_original_slot(uintptr_t slot, void *published_value,
+                              uint64_t commit_gen) noexcept {
+      if (slot == 0)
+        return true;
+      for (uint8_t i = 0; i < original_slot_count; ++i) {
+        if (original_slots[i] == slot)
+          return true;
+      }
+      if (original_slot_count >= kMaxNodeOriginalSlots)
+        return false;
+      const uint8_t idx = original_slot_count++;
+      original_slots[idx] = slot;
+      slot_values[idx] = published_value;
+      slot_gens[idx] = commit_gen;
+      return true;
+    }
+
+    void sync_slot_value(uintptr_t slot, void *published_value,
+                         uint64_t commit_gen) noexcept {
+      if (slot == 0)
+        return;
+      for (uint8_t i = 0; i < original_slot_count; ++i) {
+        if (original_slots[i] == slot && slot_gens[i] == commit_gen) {
+          slot_values[i] = published_value;
+          return;
+        }
+      }
+    }
+  };
+  static ChainNode make_chain_node(int module_id, void *handler, void *previous,
+                                   uintptr_t orig_slot,
+                                   void *published_value = nullptr,
+                                   uint64_t commit_gen = 0) noexcept {
+    ChainNode node{module_id, handler, previous};
+    (void)node.record_original_slot(
+        orig_slot, published_value != nullptr ? published_value : previous,
+        commit_gen);
+    return node;
+  }
   yukiplt::NamedImage image;
   yukizygisk::linker::PrivateImagePtr pin;
-  yukizygisk::CheckedVector<ModulePltRequest> requests;
-  yukizygisk::CheckedVector<yukiplt::HookRequest> native;
-  yukizygisk::CheckedVector<yukiplt::SlotReport> slots;
+  yukizygisk::CheckedString symbol;
+  void *baseline_original = nullptr;
+  yukizygisk::CheckedVector<ChainNode> chain;
   yukiplt::HookHandle handle;
   yukiplt::OperationDiagnostic install;
   yukiplt::OperationDiagnostic restore;
+  uint64_t system_dlpi_adds = 0;
+  uint64_t system_dlpi_subs = 0;
+  uint64_t system_phdr_digest = 0;
+  int owner_id = -1;
   int recovery = 0;
+  uint8_t baseline_rank = 0;
   bool published = false;
+  bool has_system_dlpi_counters = false;
+  bool has_system_phdr_digest = false;
 };
+
+yukizygisk::CheckedVector<std::unique_ptr<ZygiskPltBinding>> g_zygisk_plt;
 
 struct Module {
   module_abi *abi = nullptr;
@@ -98,7 +187,8 @@ struct Module {
   yukizygisk::linker::Library library;
   yukiconnector::unwind_bridge::Binding system_unwind{};
   yukizygisk::CheckedVector<ModulePltRequest> plt_pending;
-  yukizygisk::CheckedVector<std::unique_ptr<ModulePltGroup>> plt_groups;
+  yukizygisk::CheckedVector<ModulePltExclusion> plt_exclusions;
+  bool plt_retained = false;
   bool plt_registration_failed = false;
   bool callback_failed = false;
   uint32_t option = 0; // zygisk::Option bits set via setOption
@@ -153,59 +243,253 @@ Module *plt_module() {
              : nullptr;
 }
 
-yukiplt::Result<yukiplt::NamedImage> module_plt_image(
-    dev_t dev, uint64_t inode, yukizygisk::linker::PrivateImagePtr &pin,
-    const yukizygisk::MapList *snapshot = nullptr,
-    const yukizygisk::linker::PrivateImages *private_snapshot = nullptr) {
-  bool ambiguous = false;
-  if (private_snapshot) {
-    for (const auto &image : *private_snapshot) {
-      if (image->device != static_cast<uint64_t>(dev) || image->inode != inode)
-        continue;
-      if (pin) {
-        ambiguous = true;
-        break;
-      }
-      pin = image;
-    }
-  } else {
-    auto result = yukizygisk::linker::private_image(dev, inode, &ambiguous);
-    if (!result)
-      return result.error();
-    pin = std::move(result.value());
+bool has_writable_dynamic_phdrs(const yukiplt::ImageView &view) noexcept {
+  if (view.phdr_table == nullptr || view.phdr_count == 0 ||
+      reinterpret_cast<uintptr_t>(view.phdr_table) %
+              alignof(yukiplt::NativeElfPhdr) !=
+          0)
+    return false;
+  bool has_dynamic = false;
+  bool has_writable_load = false;
+  for (size_t i = 0; i < view.phdr_count; ++i) {
+    const auto &ph = view.phdr_table[i];
+    if (ph.p_type == PT_DYNAMIC && ph.p_memsz != 0)
+      has_dynamic = true;
+    else if (ph.p_type == PT_LOAD && ph.p_memsz != 0 &&
+             (ph.p_flags & PF_W) != 0)
+      has_writable_load = true;
   }
-  if (ambiguous)
-    return yukiplt::Error::Make(yukiplt::ErrorCode::kAmbiguousImage);
-  if (pin)
-    return yukizygisk::copy_plt_image(pin->named);
-  yukizygisk::MapList captured;
-  if (snapshot == nullptr) {
-    int map_error = 0;
-    captured = yukizygisk::MapInfo::Scan(&map_error);
-    if (map_error != 0)
-      return yukiplt::Error::Sys(yukiplt::ErrorCode::kVmaUnavailable,
-                                 map_error);
-    snapshot = &captured;
+  return has_dynamic && has_writable_load;
+}
+
+bool is_internal_loader_image(const yukiplt::ImageView &view) noexcept {
+  return ::g_loader_base != 0 &&
+         yukizygisk::linker::image_contains_vma_address(
+             view, ::g_loader_base, yukizygisk::linker::runtime_page_size(),
+             true);
+}
+
+bool is_loaded_zygisk_module_image(const yukizygisk::linker::PrivateImage *pin,
+                                   const yukiplt::ImageView &view) noexcept {
+  for (const auto &m : g_modules) {
+    if (m.library.owns_image(pin, view))
+      return true;
   }
-  std::optional<yukiplt::NamedImage> found;
-  for (const auto &map : *snapshot) {
-    if (map.dev != dev || map.inode != inode)
+  return false;
+}
+
+bool is_replacement_owner_image(const yukiplt::ImageView &view,
+                                const void *new_func) noexcept {
+  const uintptr_t target = yukizygisk::linker::untag_address(new_func);
+  return target != 0 &&
+         yukizygisk::linker::image_contains_vma_address(
+             view, target, yukizygisk::linker::runtime_page_size(), false);
+}
+
+bool is_active_plt_restore_target(const yukiplt::ImageView &view,
+                                  const yukizygisk::CheckedString &symbol,
+                                  const void *new_func) noexcept {
+  if (new_func == nullptr)
+    return false;
+  for (const auto &binding : g_zygisk_plt) {
+    if (!binding || binding->recovery != 0 || !binding->handle.valid() ||
+        binding->chain.empty())
       continue;
-    auto image =
-        yukiplt::find_image_containing(reinterpret_cast<void *>(map.start));
-    if (!image) {
-      if (image.error().code == yukiplt::ErrorCode::kImageNotFound)
-        continue;
-      return image.error();
+    if (binding->image.image.load_bias != view.load_bias ||
+        binding->image.image.phdr_table != view.phdr_table ||
+        binding->image.image.phdr_count != view.phdr_count ||
+        binding->image.image.instance_token != view.instance_token ||
+        binding->symbol != symbol)
+      continue;
+    if (binding->baseline_original == new_func)
+      return true;
+    for (const auto &node : binding->chain) {
+      if (node.handler == new_func)
+        return true;
     }
-    if (found && !same_module_image(*found, image.value()))
-      return yukiplt::Error::Make(yukiplt::ErrorCode::kAmbiguousImage);
-    if (!found)
-      found.emplace(std::move(image.value()));
   }
-  if (!found)
-    return yukiplt::Error::Make(yukiplt::ErrorCode::kImageNotFound);
-  return std::move(*found);
+  return false;
+}
+
+bool match_image_backing_map(const yukiplt::ImageView &view,
+                             const yukizygisk::MapList &maps,
+                             bool filter_identity, dev_t want_dev,
+                             ino_t want_inode, const char **out_path) noexcept {
+  if (out_path != nullptr)
+    *out_path = nullptr;
+  uintptr_t min_vaddr = 0;
+  if (!yukizygisk::linker::min_load_vaddr(view, min_vaddr))
+    return false;
+  for (size_t i = 0; i < view.phdr_count; ++i) {
+    uintptr_t seg_begin = 0;
+    uintptr_t seg_end = 0;
+    if (!yukizygisk::linker::resolve_load_segment(
+            view, min_vaddr, view.phdr_table[i], seg_begin, seg_end))
+      continue;
+    const auto *const it =
+        std::lower_bound(maps.begin(), maps.end(), seg_begin,
+                         [](const yukizygisk::MapInfo &entry, uintptr_t addr) {
+                           return entry.end <= addr;
+                         });
+    for (const auto *cur = it; cur != maps.end() && cur->start < seg_end;
+         ++cur) {
+      if (cur->perms == 0 || cur->inode == 0)
+        continue;
+      if (filter_identity) {
+        if (cur->dev != want_dev ||
+            !yukizygisk::linker::inode_matches_abi(cur->inode, want_inode))
+          continue;
+        if (out_path != nullptr && !cur->path.empty())
+          *out_path = cur->path.c_str();
+        return true;
+      }
+      if (!cur->path.empty()) {
+        if (out_path != nullptr)
+          *out_path = cur->path.c_str();
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const char *find_backing_map_path(const yukiplt::ImageView &view,
+                                  const yukizygisk::MapList &maps) noexcept {
+  const char *path = nullptr;
+  (void)match_image_backing_map(view, maps, false, 0, 0, &path);
+  return path;
+}
+
+bool append_module_plt_images(Module &module, size_t first_request, dev_t dev,
+                              ino_t inode,
+                              const yukizygisk::CheckedString &symbol,
+                              void *new_func, void **old_func) noexcept {
+  const auto private_snapshot = yukizygisk::linker::private_images();
+  if (!private_snapshot)
+    return false;
+  yukizygisk::MapList initial_maps;
+  bool initial_maps_scanned = false;
+  for (const auto &pin : private_snapshot.value()) {
+    if (!yukizygisk::linker::device_matches_abi(pin->device, dev) ||
+        !yukizygisk::linker::inode_matches_abi(pin->inode, inode) ||
+        !has_writable_dynamic_phdrs(pin->named.image) ||
+        is_internal_loader_image(pin->named.image) ||
+        is_loaded_zygisk_module_image(pin.get(), pin->named.image) ||
+        (is_replacement_owner_image(pin->named.image, new_func) &&
+         !is_active_plt_restore_target(pin->named.image, symbol, new_func)))
+      continue;
+    const bool duplicate = std::any_of(
+        module.plt_pending.begin() + static_cast<ptrdiff_t>(first_request),
+        module.plt_pending.end(), [&](const auto &req) {
+          return same_module_image(req.image, pin->named);
+        });
+    if (duplicate)
+      continue;
+    if (!initial_maps_scanned) {
+      int map_error = 0;
+      initial_maps = yukizygisk::MapInfo::Scan(&map_error);
+      initial_maps_scanned = true;
+      if (map_error != 0)
+        return false;
+    }
+    const char *map_path =
+        find_backing_map_path(pin->named.image, initial_maps);
+    yukizygisk::CheckedString alt_path;
+    if (map_path != nullptr &&
+        std::strcmp(map_path, pin->named.path.c_str()) != 0 &&
+        !alt_path.try_assign(map_path)) {
+      return false;
+    }
+    auto copied = yukizygisk::copy_plt_image(pin->named);
+    if (!copied || !module.plt_pending.try_push_back(
+                       {std::move(copied.value()), pin, symbol, new_func,
+                        old_func, std::move(alt_path)})) {
+      return false;
+    }
+  }
+  struct InodeContext {
+    Module *module = nullptr;
+    size_t first_request = 0;
+    dev_t dev = 0;
+    ino_t inode = 0;
+    const yukizygisk::CheckedString *symbol = nullptr;
+    void *new_func = nullptr;
+    void **old_func = nullptr;
+    yukizygisk::MapList maps;
+    bool maps_scanned = false;
+    bool ok = true;
+    bool visited = false;
+  } context{&module,
+            first_request,
+            dev,
+            inode,
+            &symbol,
+            new_func,
+            old_func,
+            std::move(initial_maps),
+            initial_maps_scanned};
+  yukilinker_c_core_system_iterate_phdr(
+      [](dl_phdr_info *info, size_t, void *data) -> int {
+        auto &state = *static_cast<InodeContext *>(data);
+        state.visited = true;
+        if (!state.maps_scanned) {
+          int map_error = 0;
+          state.maps = yukizygisk::MapInfo::Scan(&map_error);
+          state.maps_scanned = true;
+          if (map_error != 0) {
+            state.ok = false;
+            return 1;
+          }
+        }
+        if (info == nullptr || info->dlpi_phdr == nullptr ||
+            info->dlpi_phnum == 0)
+          return 0;
+        const yukiplt::ImageView view{static_cast<uintptr_t>(info->dlpi_addr),
+                                      info->dlpi_phdr, info->dlpi_phnum, 0};
+        if (!has_writable_dynamic_phdrs(view) ||
+            is_internal_loader_image(view) ||
+            is_loaded_zygisk_module_image(nullptr, view) ||
+            (is_replacement_owner_image(view, state.new_func) &&
+             !is_active_plt_restore_target(view, *state.symbol,
+                                           state.new_func)))
+          return 0;
+        const char *map_path = nullptr;
+        if (!match_image_backing_map(view, state.maps, true, state.dev,
+                                     state.inode, &map_path))
+          return 0;
+        const char *dl_path = info->dlpi_name != nullptr ? info->dlpi_name : "";
+        auto copied = yukizygisk::copy_plt_image(view, dl_path);
+        if (!copied) {
+          state.ok = false;
+          return 1;
+        }
+        const bool duplicate =
+            std::any_of(state.module->plt_pending.begin() +
+                            static_cast<ptrdiff_t>(state.first_request),
+                        state.module->plt_pending.end(), [&](const auto &req) {
+                          return same_module_image(req.image, copied.value());
+                        });
+        if (duplicate)
+          return 0;
+        yukizygisk::CheckedString alt_path;
+        if (map_path != nullptr && std::strcmp(map_path, dl_path) != 0 &&
+            !alt_path.try_assign(map_path)) {
+          state.ok = false;
+          return 1;
+        }
+        if (!state.module->plt_pending.try_push_back({std::move(copied.value()),
+                                                      {},
+                                                      *state.symbol,
+                                                      state.new_func,
+                                                      state.old_func,
+                                                      std::move(alt_path)})) {
+          state.ok = false;
+          return 1;
+        }
+        return 0;
+      },
+      &context);
+  return context.visited && context.ok;
 }
 
 void api_plt_hook_register(dev_t dev, ino_t inode, const char *symbol,
@@ -215,24 +499,20 @@ void api_plt_hook_register(dev_t dev, ino_t inode, const char *symbol,
     return;
   yukiconnector::stealth::Operation operation;
   if (!operation || inode == 0 || symbol == nullptr || *symbol == '\0' ||
-      new_func == nullptr ||
+      new_func == nullptr || yukizygisk::untag_plt_address(new_func) == 0 ||
       (old_func != nullptr &&
-       reinterpret_cast<uintptr_t>(old_func) % alignof(void *) != 0)) {
+       (yukizygisk::untag_plt_address(old_func) == 0 ||
+        reinterpret_cast<uintptr_t>(old_func) % alignof(void *) != 0))) {
     module->plt_registration_failed = true;
     return;
   }
-  yukizygisk::linker::PrivateImagePtr pin;
-  auto image = module_plt_image(dev, inode, pin);
-  if (!image) {
-    module->plt_registration_failed = true;
-    LOGE("module %d PLT image: %s errno=%d", module->id,
-         yukiplt::error_name(image.error().code), image.error().sys_errno);
-    return;
-  }
+  const size_t first_request = module->plt_pending.size();
   yukizygisk::CheckedString name;
-  if (!name.try_assign(symbol) || !module->plt_pending.try_push_back(
-                                      {std::move(image.value()), std::move(pin),
-                                       std::move(name), new_func, old_func})) {
+  if (!name.try_assign(symbol) ||
+      !append_module_plt_images(*module, first_request, dev, inode, name,
+                                new_func, old_func)) {
+    while (module->plt_pending.size() > first_request)
+      module->plt_pending.pop_back();
     module->plt_registration_failed = true;
     LOGE("module %d PLT registration failed", module->id);
   }
@@ -244,11 +524,13 @@ void api_plt_hook_register_byname(const char *path_regex, const char *symbol,
   if (module == nullptr)
     return;
   regex_t expression;
-  if (path_regex == nullptr || symbol == nullptr || *symbol == '\0' ||
-      new_func == nullptr ||
+  if (path_regex == nullptr || *path_regex == '\0' || symbol == nullptr ||
+      *symbol == '\0' || new_func == nullptr ||
+      yukizygisk::untag_plt_address(new_func) == 0 ||
       (old_func != nullptr &&
-       reinterpret_cast<uintptr_t>(old_func) % alignof(void *) != 0) ||
-      regcomp(&expression, path_regex, REG_NOSUB) != 0) {
+       (yukizygisk::untag_plt_address(old_func) == 0 ||
+        reinterpret_cast<uintptr_t>(old_func) % alignof(void *) != 0)) ||
+      regcomp(&expression, path_regex, REG_EXTENDED | REG_NOSUB) != 0) {
     module->plt_registration_failed = true;
     return;
   }
@@ -272,76 +554,134 @@ void api_plt_hook_register_byname(const char *path_regex, const char *symbol,
     return;
   }
   const auto &private_images = snapshot.value();
-  auto resolve_maps = [&]() noexcept {
-    struct Resolved {
-      dev_t dev;
-      uint64_t inode;
-    };
-    yukizygisk::CheckedVector<Resolved> resolved;
-    int error = 0;
-    const auto maps = yukizygisk::MapInfo::Scan(&error);
-    if (error != 0)
-      module->plt_registration_failed = true;
-    for (const auto &map : maps) {
-      if (map.offset != 0 || !(map.perms & PROT_READ) || map.inode == 0 ||
-          regexec(&expression, map.path.c_str(), 0, nullptr, 0) != 0)
-        continue;
-      const auto *found = std::find_if(
-          resolved.begin(), resolved.end(), [&](const auto &entry) {
-            return entry.dev == map.dev && entry.inode == map.inode;
-          });
-      if (found == resolved.end()) {
-        yukizygisk::linker::PrivateImagePtr pin;
-        auto image =
-            module_plt_image(map.dev, map.inode, pin, &maps, &private_images);
-        if (!image) {
-          module->plt_registration_failed = true;
-          LOGE("module %d PLT image: %s errno=%d", module->id,
-               yukiplt::error_name(image.error().code),
-               image.error().sys_errno);
-          continue;
-        }
-        if (!resolved.try_push_back({map.dev, map.inode}) ||
-            !module->plt_pending.try_push_back({std::move(image.value()),
-                                                std::move(pin), name, new_func,
-                                                old_func})) {
-          module->plt_registration_failed = true;
-          return;
-        }
-      }
-    }
-  };
-  struct Context {
-    decltype(resolve_maps) *resolve = nullptr;
+  struct BynameContext {
+    Module *module = nullptr;
+    const regex_t *expression = nullptr;
+    const yukizygisk::CheckedString *symbol = nullptr;
+    void *new_func = nullptr;
+    void **old_func = nullptr;
+    size_t first_request = 0;
+    yukizygisk::MapList maps;
+    bool maps_scanned = false;
     bool visited = false;
-  } context{&resolve_maps};
-  // Keep maps sampling and address resolution in one system-loader window.
+  } context{module, &expression, &name, new_func, old_func, first_request};
+  // Enumerate loaded system images and sample maps in one loader window.
   yukilinker_c_core_system_iterate_phdr(
-      [](dl_phdr_info *, size_t, void *data) {
-        auto &state = *static_cast<Context *>(data);
+      [](dl_phdr_info *info, size_t, void *data) -> int {
+        auto &state = *static_cast<BynameContext *>(data);
         state.visited = true;
-        (*state.resolve)();
-        return 1;
+        if (!state.maps_scanned) {
+          int map_error = 0;
+          state.maps = yukizygisk::MapInfo::Scan(&map_error);
+          state.maps_scanned = true;
+          if (map_error != 0) {
+            state.module->plt_registration_failed = true;
+            return 1;
+          }
+        }
+        if (info == nullptr || info->dlpi_phdr == nullptr ||
+            info->dlpi_phnum == 0)
+          return 0;
+        const yukiplt::ImageView view{static_cast<uintptr_t>(info->dlpi_addr),
+                                      info->dlpi_phdr, info->dlpi_phnum, 0};
+        if (!has_writable_dynamic_phdrs(view) ||
+            is_internal_loader_image(view) ||
+            is_loaded_zygisk_module_image(nullptr, view) ||
+            (is_replacement_owner_image(view, state.new_func) &&
+             !is_active_plt_restore_target(view, *state.symbol,
+                                           state.new_func)))
+          return 0;
+        const char *dl_path = info->dlpi_name != nullptr ? info->dlpi_name : "";
+        const char *map_path = find_backing_map_path(view, state.maps);
+        const bool dl_matched =
+            dl_path[0] != '\0' &&
+            regexec(state.expression, dl_path, 0, nullptr, 0) == 0;
+        const bool map_matched =
+            map_path != nullptr && std::strcmp(map_path, dl_path) != 0 &&
+            regexec(state.expression, map_path, 0, nullptr, 0) == 0;
+        if (!dl_matched && !map_matched)
+          return 0;
+        auto copied = yukizygisk::copy_plt_image(view, dl_path);
+        if (!copied) {
+          state.module->plt_registration_failed = true;
+          return 1;
+        }
+        const bool duplicate =
+            std::any_of(state.module->plt_pending.begin() +
+                            static_cast<ptrdiff_t>(state.first_request),
+                        state.module->plt_pending.end(), [&](const auto &req) {
+                          return same_module_image(req.image, copied.value());
+                        });
+        if (duplicate)
+          return 0;
+        yukizygisk::CheckedString alt_path;
+        if (map_path != nullptr && std::strcmp(map_path, dl_path) != 0 &&
+            !alt_path.try_assign(map_path)) {
+          state.module->plt_registration_failed = true;
+          return 1;
+        }
+        if (!state.module->plt_pending.try_push_back({std::move(copied.value()),
+                                                      {},
+                                                      *state.symbol,
+                                                      state.new_func,
+                                                      state.old_func,
+                                                      std::move(alt_path)})) {
+          state.module->plt_registration_failed = true;
+          return 1;
+        }
+        return 0;
       },
       &context);
   if (!context.visited)
     module->plt_registration_failed = true;
+  if (!module->plt_registration_failed && !private_images.empty() &&
+      !context.maps_scanned) {
+    int map_error = 0;
+    context.maps = yukizygisk::MapInfo::Scan(&map_error);
+    context.maps_scanned = true;
+    if (map_error != 0)
+      module->plt_registration_failed = true;
+  }
   for (const auto &pin : private_images) {
+    if (module->plt_registration_failed)
+      break;
+    if (!has_writable_dynamic_phdrs(pin->named.image) ||
+        is_internal_loader_image(pin->named.image) ||
+        is_loaded_zygisk_module_image(pin.get(), pin->named.image) ||
+        (is_replacement_owner_image(pin->named.image, new_func) &&
+         !is_active_plt_restore_target(pin->named.image, name, new_func)))
+      continue;
     const bool already_selected =
         first_request != module->plt_pending.size() &&
-        std::any_of(module->plt_pending.begin() + first_request,
+        std::any_of(module->plt_pending.begin() +
+                        static_cast<ptrdiff_t>(first_request),
                     module->plt_pending.end(), [&](const auto &request) {
                       return same_module_image(request.image, pin->named);
                     });
-    if (!already_selected &&
-        regexec(&expression, pin->named.path.c_str(), 0, nullptr, 0) == 0) {
-      auto image = yukizygisk::copy_plt_image(pin->named);
-      if (!image ||
-          !module->plt_pending.try_push_back(
-              {std::move(image.value()), pin, name, new_func, old_func})) {
-        module->plt_registration_failed = true;
-        break;
-      }
+    if (already_selected)
+      continue;
+    const char *dl_path = pin->named.path.c_str();
+    const char *map_path =
+        find_backing_map_path(pin->named.image, context.maps);
+    const bool dl_matched =
+        dl_path[0] != '\0' && regexec(&expression, dl_path, 0, nullptr, 0) == 0;
+    const bool map_matched = map_path != nullptr &&
+                             std::strcmp(map_path, dl_path) != 0 &&
+                             regexec(&expression, map_path, 0, nullptr, 0) == 0;
+    if (!dl_matched && !map_matched)
+      continue;
+    yukizygisk::CheckedString alt_path;
+    if (map_path != nullptr && std::strcmp(map_path, dl_path) != 0 &&
+        !alt_path.try_assign(map_path)) {
+      module->plt_registration_failed = true;
+      break;
+    }
+    auto image = yukizygisk::copy_plt_image(pin->named);
+    if (!image || !module->plt_pending.try_push_back(
+                      {std::move(image.value()), pin, name, new_func, old_func,
+                       std::move(alt_path)})) {
+      module->plt_registration_failed = true;
+      break;
     }
   }
   regfree(&expression);
@@ -351,105 +691,1358 @@ void api_plt_hook_register_byname(const char *path_regex, const char *symbol,
   }
 }
 
-void api_plt_hook_exclude(const char *, const char *) {}
+void api_plt_hook_exclude(const char *path_regex, const char *symbol) noexcept {
+  Module *module = plt_module();
+  if (module == nullptr)
+    return;
+  if (path_regex == nullptr || *path_regex == '\0') {
+    module->plt_registration_failed = true;
+    return;
+  }
+  regex_t expression;
+  if (regcomp(&expression, path_regex, REG_EXTENDED | REG_NOSUB) != 0) {
+    module->plt_registration_failed = true;
+    return;
+  }
+  regfree(&expression);
+  ModulePltExclusion exclusion;
+  if (!exclusion.path_regex.try_assign(path_regex) ||
+      (symbol != nullptr && *symbol != '\0' &&
+       !exclusion.symbol.try_assign(symbol)) ||
+      !module->plt_exclusions.try_push_back(std::move(exclusion))) {
+    module->plt_registration_failed = true;
+  }
+}
+
+bool zygisk_original_aliases_slot(void **original,
+                                  bool use_captured_maps = false) noexcept {
+  if (original == nullptr)
+    return false;
+  const uintptr_t address = yukizygisk::linker::untag_address(original);
+  for (const auto &candidate : g_zygisk_plt) {
+    if (yukizygisk::linker::handle_owns_slot_address(candidate->handle, address,
+                                                     use_captured_maps))
+      return true;
+  }
+  return false;
+}
+
+bool module_has_active_plt(const Module &module) noexcept {
+  if (module.plt_retained)
+    return true;
+  for (const auto &binding : g_zygisk_plt) {
+    if (binding->owner_id == module.id &&
+        (binding->handle.valid() || binding->published))
+      return true;
+    for (const auto &node : binding->chain)
+      if (node.module_id == module.id)
+        return true;
+  }
+  return false;
+}
+
+std::unique_ptr<ZygiskPltBinding> take_staged_plt_binding(
+    yukizygisk::CheckedVector<std::unique_ptr<ZygiskPltBinding>> &staged,
+    const ModulePltRequest &request) noexcept {
+  for (size_t i = 0; i < staged.size(); ++i) {
+    if (staged[i] && same_module_image(staged[i]->image, request.image) &&
+        staged[i]->symbol == request.symbol) {
+      auto chosen = std::move(staged[i]);
+      if (i + 1 != staged.size())
+        staged[i] = std::move(staged.back());
+      staged.pop_back();
+      return chosen;
+    }
+  }
+  return nullptr;
+}
+
+bool should_keep_plt_recovery(
+    const yukiplt::HookHandle &handle, int prior_recovery,
+    const yukiplt::Error &error,
+    const yukiplt::OperationDiagnostic &diag) noexcept {
+  if (!handle.valid())
+    return false;
+  if (error.code == yukiplt::ErrorCode::kIndeterminate)
+    return true;
+  if (prior_recovery == 0)
+    return false;
+  return error.code != yukiplt::ErrorCode::kSlotModifiedExternally ||
+         diag.residual_page_count != 0 || diag.rollback_failed;
+}
+
+void retire_invalidated_plt_binding(size_t existing_index,
+                                    bool &recovery_triggered) noexcept {
+  auto &existing = *g_zygisk_plt[existing_index];
+  if (existing.handle.valid()) {
+    const int prior_recovery = existing.recovery;
+    const auto retire_error = yukizygisk::linker::unhook_with_captured_maps(
+        existing.handle, &existing.restore);
+    yukiconnector::stealth::set_recovery(
+        existing.recovery,
+        should_keep_plt_recovery(existing.handle, prior_recovery, retire_error,
+                                 existing.restore));
+    recovery_triggered = existing.recovery != 0;
+  }
+  if (!existing.handle.valid() && existing.recovery == 0) {
+    g_zygisk_plt.erase(g_zygisk_plt.begin() +
+                       static_cast<ptrdiff_t>(existing_index));
+  }
+}
+
+void capture_system_plt_identity(const yukiplt::NamedImage &target,
+                                 uint64_t &out_adds, uint64_t &out_subs,
+                                 bool &has_counters, uint64_t &out_digest,
+                                 bool &has_digest) noexcept {
+  struct IdentityCtx {
+    const yukiplt::NamedImage *target = nullptr;
+    uint64_t adds = 0;
+    uint64_t subs = 0;
+    uint64_t digest = 0;
+    bool has_counters = false;
+    bool has_digest = false;
+  } ctx{&target};
+  yukilinker_c_core_system_iterate_phdr(
+      [](dl_phdr_info *info, size_t size, void *raw) -> int {
+        auto &state = *static_cast<IdentityCtx *>(raw);
+        if (!state.has_counters)
+          state.has_counters = yukizygisk::linker::extract_dlpi_counters(
+              info, size, state.adds, state.subs);
+        if (info == nullptr || info->dlpi_phdr == nullptr ||
+            info->dlpi_phnum == 0)
+          return 0;
+        const char *path = info->dlpi_name != nullptr ? info->dlpi_name : "";
+        const auto &img = *state.target;
+        if (img.image.load_bias == static_cast<uintptr_t>(info->dlpi_addr) &&
+            img.image.phdr_table == info->dlpi_phdr &&
+            img.image.phdr_count == info->dlpi_phnum &&
+            std::string_view(img.path.c_str()) == path) {
+          state.digest = yukizygisk::linker::hash_phdr_table(info->dlpi_phdr,
+                                                             info->dlpi_phnum);
+          state.has_digest = true;
+          return 1;
+        }
+        return 0;
+      },
+      &ctx);
+  has_counters = ctx.has_counters;
+  if (ctx.has_counters) {
+    out_adds = ctx.adds;
+    out_subs = ctx.subs;
+  }
+  has_digest = ctx.has_digest;
+  if (ctx.has_digest)
+    out_digest = ctx.digest;
+}
+
+bool is_system_plt_image_live(const yukiplt::NamedImage &target,
+                              bool has_digest, uint64_t digest) noexcept {
+  struct LiveCheckCtx {
+    const yukiplt::NamedImage *target = nullptr;
+    uint64_t digest = 0;
+    bool has_digest = false;
+    bool matched = false;
+    bool visited = false;
+  } ctx{&target, digest, has_digest};
+  yukilinker_c_core_system_iterate_phdr(
+      [](dl_phdr_info *info, size_t, void *raw) -> int {
+        auto &state = *static_cast<LiveCheckCtx *>(raw);
+        state.visited = true;
+        if (info == nullptr || info->dlpi_phdr == nullptr ||
+            info->dlpi_phnum == 0)
+          return 0;
+        const char *path = info->dlpi_name != nullptr ? info->dlpi_name : "";
+        const auto &img = *state.target;
+        if (img.image.load_bias == static_cast<uintptr_t>(info->dlpi_addr) &&
+            img.image.phdr_table == info->dlpi_phdr &&
+            img.image.phdr_count == info->dlpi_phnum &&
+            std::string_view(img.path.c_str()) == path &&
+            (!state.has_digest ||
+             yukizygisk::linker::hash_phdr_table(
+                 info->dlpi_phdr, info->dlpi_phnum) == state.digest)) {
+          state.matched = true;
+          return 1;
+        }
+        return 0;
+      },
+      &ctx);
+  return !ctx.visited || ctx.matched;
+}
+
+void prune_unloaded_system_plt_bindings() noexcept {
+  constexpr uint8_t kPruneUnloaded = 0;
+  constexpr uint8_t kPruneLive = 1;
+  constexpr uint8_t kPruneAbaReloaded = 2;
+  const size_t total = g_zygisk_plt.size();
+  bool has_system = false;
+  for (size_t i = 0; i < total; ++i) {
+    if (g_zygisk_plt[i]->image.image.instance_token == 0) {
+      has_system = true;
+      break;
+    }
+  }
+  if (!has_system)
+    return;
+  uint8_t stack_alive[64]{};
+  yukizygisk::CheckedVector<uint8_t> heap_alive;
+  uint8_t *alive = stack_alive;
+  if (total > 64) {
+    if (!heap_alive.try_resize(total))
+      return;
+    alive = heap_alive.data();
+  }
+  for (size_t i = 0; i < total; ++i) {
+    if (g_zygisk_plt[i]->image.image.instance_token != 0)
+      alive[i] = kPruneLive;
+  }
+  struct LiveScanContext {
+    uint8_t *alive = nullptr;
+    size_t count = 0;
+    uint64_t dlpi_adds = 0;
+    uint64_t dlpi_subs = 0;
+    bool has_dlpi_counters = false;
+    bool visited = false;
+  } ctx{alive, total};
+  yukilinker_c_core_system_iterate_phdr(
+      [](dl_phdr_info *info, size_t info_size, void *data) -> int {
+        auto &state = *static_cast<LiveScanContext *>(data);
+        state.visited = true;
+        if (!state.has_dlpi_counters)
+          state.has_dlpi_counters = yukizygisk::linker::extract_dlpi_counters(
+              info, info_size, state.dlpi_adds, state.dlpi_subs);
+        if (info == nullptr || info->dlpi_phdr == nullptr ||
+            info->dlpi_phnum == 0)
+          return 0;
+        const char *path = info->dlpi_name != nullptr ? info->dlpi_name : "";
+        uint64_t digest = 0;
+        bool digest_computed = false;
+        for (size_t i = 0; i < state.count; ++i) {
+          if (state.alive[i] != kPruneUnloaded)
+            continue;
+          const auto &binding = *g_zygisk_plt[i];
+          const auto &img = binding.image;
+          if (img.image.instance_token == 0 &&
+              img.image.load_bias == static_cast<uintptr_t>(info->dlpi_addr) &&
+              img.image.phdr_table == info->dlpi_phdr &&
+              img.image.phdr_count == info->dlpi_phnum &&
+              std::string_view(img.path.c_str()) == path) {
+            if (binding.has_system_phdr_digest) {
+              if (!digest_computed) {
+                digest = yukizygisk::linker::hash_phdr_table(info->dlpi_phdr,
+                                                             info->dlpi_phnum);
+                digest_computed = true;
+              }
+              if (digest != binding.system_phdr_digest)
+                continue;
+            }
+            state.alive[i] = kPruneLive;
+          }
+        }
+        return 0;
+      },
+      &ctx);
+  if (!ctx.visited)
+    return;
+  for (size_t i = 0; i < total; ++i) {
+    if (alive[i] != kPruneLive)
+      continue;
+    auto &binding = *g_zygisk_plt[i];
+    if (binding.image.image.instance_token != 0 || !binding.handle.valid() ||
+        binding.recovery != 0)
+      continue;
+    const bool have_counters =
+        ctx.has_dlpi_counters && binding.has_system_dlpi_counters;
+    if (have_counters && (binding.system_dlpi_adds == ctx.dlpi_adds ||
+                          binding.system_dlpi_subs == ctx.dlpi_subs))
+      continue;
+    void *const top_handler =
+        binding.chain.empty() ? nullptr : binding.chain.back().handler;
+    if (top_handler != nullptr && yukizygisk::linker::handle_all_slots_equal(
+                                      binding.handle, top_handler)) {
+      if (ctx.has_dlpi_counters) {
+        binding.system_dlpi_adds = ctx.dlpi_adds;
+        binding.system_dlpi_subs = ctx.dlpi_subs;
+        binding.has_system_dlpi_counters = true;
+      }
+    } else if (yukizygisk::linker::handle_slots_aba_reloaded(
+                   binding.handle, binding.image.image, top_handler,
+                   have_counters)) {
+      alive[i] = kPruneAbaReloaded;
+    }
+  }
+  bool pruned = false;
+  for (size_t i = total; i > 0; --i) {
+    const uint8_t state = alive[i - 1];
+    if (state == kPruneLive)
+      continue;
+    auto &binding = *g_zygisk_plt[i - 1];
+    if (binding.handle.valid()) {
+      if (state == kPruneAbaReloaded) {
+        (void)yukiplt::abandon(binding.handle);
+        yukiconnector::stealth::set_recovery(binding.recovery,
+                                             binding.handle.valid());
+      } else {
+        const int prior_recovery = binding.recovery;
+        const auto error = yukiplt::unhook_diagnosed(binding.handle, nullptr, 0,
+                                                     &binding.restore);
+        yukiconnector::stealth::set_recovery(
+            binding.recovery,
+            should_keep_plt_recovery(binding.handle, prior_recovery, error,
+                                     binding.restore));
+      }
+    }
+    if (!binding.handle.valid() && binding.recovery == 0) {
+      g_zygisk_plt.erase(g_zygisk_plt.begin() + static_cast<ptrdiff_t>(i - 1));
+      pruned = true;
+    }
+  }
+  if (pruned)
+    yukiconnector::stealth::invalidate_fork_cache();
+}
+
+struct BoundPltOriginal {
+  uintptr_t slot = 0;
+  void *value = nullptr;
+  uint8_t rank = 0;
+  bool alias_rejected = false;
+  void *fallback_value = nullptr;
+  uint8_t fallback_rank = 0;
+};
+
+constexpr uint8_t kBoundRankLazyStub = 1;
+constexpr uint8_t kBoundRankChained = 2;
+constexpr uint8_t kBoundRankConflictLazy = 3;
+constexpr uint8_t kBoundRankResolvedBaseline = 4;
+
+uint8_t baseline_original_rank(const yukiplt::ImageView &view, void *value,
+                               size_t page_sz) noexcept {
+  const uintptr_t addr = yukizygisk::untag_plt_address(value);
+  const bool in_image =
+      addr != 0 && yukizygisk::linker::image_contains_vma_address(
+                       view, addr, page_sz, false);
+  return (in_image && !yukizygisk::linker::image_is_bind_now(view))
+             ? kBoundRankLazyStub
+             : kBoundRankResolvedBaseline;
+}
+
+uint8_t binding_baseline_rank(const ZygiskPltBinding &binding) noexcept {
+  return binding.baseline_rank != 0 ? binding.baseline_rank
+                                    : kBoundRankResolvedBaseline;
+}
+
+uint8_t compute_fresh_baseline_rank(const ZygiskPltBinding &binding,
+                                    void *value, size_t page_sz) noexcept {
+  const uintptr_t addr = yukizygisk::untag_plt_address(value);
+  if (addr == 0)
+    return kBoundRankResolvedBaseline;
+  if (binding.image.image.instance_token != 0)
+    return baseline_original_rank(binding.image.image, value, page_sz);
+  bool bind_now = false;
+  const bool in_image = yukizygisk::linker::live_system_image_contains_address(
+      binding.image.image, addr, page_sz, false, &bind_now);
+  return (in_image && !bind_now) ? kBoundRankLazyStub
+                                 : kBoundRankResolvedBaseline;
+}
+
+void publish_bound_original(
+    void **out, uintptr_t orig_slot, BoundPltOriginal *bound,
+    yukizygisk::CheckedVector<BoundPltOriginal> &bound_originals,
+    void *candidate_val, uint8_t candidate_rank,
+    void *conflict_fallback_val = nullptr,
+    uint8_t conflict_fallback_rank = 0) noexcept {
+  if (out == nullptr || orig_slot == 0)
+    return;
+  if (bound == nullptr) {
+    __atomic_store_n(out, candidate_val, __ATOMIC_RELEASE);
+    bound_originals.emplace_reserved(BoundPltOriginal{
+        orig_slot, candidate_val, candidate_rank, false, conflict_fallback_val,
+        conflict_fallback_val != nullptr ? conflict_fallback_rank
+                                         : uint8_t{0}});
+    return;
+  }
+  if (conflict_fallback_val != nullptr &&
+      conflict_fallback_rank > bound->fallback_rank) {
+    bound->fallback_value = conflict_fallback_val;
+    bound->fallback_rank = conflict_fallback_rank;
+  }
+  if (candidate_rank > bound->rank) {
+    bound->value = candidate_val;
+    bound->rank = candidate_rank;
+    __atomic_store_n(out, candidate_val, __ATOMIC_RELEASE);
+    return;
+  }
+  if (candidate_rank == kBoundRankChained && bound->rank == kBoundRankChained &&
+      candidate_val != bound->value && bound->fallback_value != nullptr) {
+    bound->value = bound->fallback_value;
+    bound->rank = bound->fallback_rank >= kBoundRankResolvedBaseline
+                      ? kBoundRankResolvedBaseline
+                      : kBoundRankConflictLazy;
+    __atomic_store_n(out, bound->value, __ATOMIC_RELEASE);
+    return;
+  }
+  if (bound->rank == kBoundRankConflictLazy &&
+      bound->fallback_value != nullptr &&
+      bound->fallback_rank >= kBoundRankResolvedBaseline) {
+    bound->value = bound->fallback_value;
+    bound->rank = kBoundRankResolvedBaseline;
+    __atomic_store_n(out, bound->value, __ATOMIC_RELEASE);
+  }
+}
+
+bool apply_zygisk_plt_request(
+    Module &module, ModulePltRequest &request,
+    yukizygisk::CheckedVector<std::unique_ptr<ZygiskPltBinding>> &staged,
+    yukizygisk::CheckedVector<BoundPltOriginal> &bound_originals,
+    uint64_t commit_gen, bool &recovery_triggered) noexcept {
+  if (zygisk_original_aliases_slot(request.original, true))
+    return false;
+  const uintptr_t orig_slot =
+      request.original != nullptr
+          ? yukizygisk::untag_plt_address(request.original)
+          : 0;
+  BoundPltOriginal *bound = nullptr;
+  if (orig_slot != 0) {
+    for (auto &item : bound_originals) {
+      if (item.slot == orig_slot) {
+        bound = &item;
+        break;
+      }
+    }
+  }
+  if (bound != nullptr && bound->alias_rejected)
+    return false;
+
+  size_t existing_index = g_zygisk_plt.size();
+  for (size_t i = 0; i < g_zygisk_plt.size(); ++i) {
+    const auto &candidate = g_zygisk_plt[i];
+    if (request.original != nullptr &&
+        orig_slot ==
+            yukizygisk::untag_plt_address(&candidate->baseline_original))
+      return false;
+    if (same_module_image(candidate->image, request.image) &&
+        candidate->symbol == request.symbol) {
+      if (candidate->recovery || !candidate->handle.valid() ||
+          candidate->chain.empty())
+        return false;
+      existing_index = i;
+    }
+  }
+
+  const auto slot_conflicts_surviving_chain =
+      [&](const ZygiskPltBinding &existing, size_t surviving_count) noexcept {
+        if (orig_slot == 0)
+          return false;
+        for (size_t m = 0; m < surviving_count; ++m) {
+          if (existing.chain[m].has_original_slot(orig_slot))
+            return true;
+        }
+        return false;
+      };
+  const auto slot_conflicts_other_live_binding =
+      [&](size_t self_index, void *write_value) noexcept {
+        if (orig_slot == 0)
+          return false;
+        for (size_t idx = 0; idx < g_zygisk_plt.size(); ++idx) {
+          if (idx == self_index)
+            continue;
+          const auto &other = *g_zygisk_plt[idx];
+          for (const auto &node : other.chain) {
+            void *published_val = nullptr;
+            uint64_t slot_gen = 0;
+            if (!node.find_original_slot(orig_slot, published_val, slot_gen) ||
+                slot_gen == commit_gen)
+              continue;
+            if (other.symbol != request.symbol || published_val != write_value)
+              return true;
+          }
+        }
+        return false;
+      };
+
+  const size_t page_sz = yukizygisk::linker::runtime_page_size();
+  if (existing_index < g_zygisk_plt.size()) {
+    auto &existing = *g_zygisk_plt[existing_index];
+    const bool existing_is_system = existing.image.image.instance_token == 0;
+    const uint8_t base_rank = binding_baseline_rank(existing);
+    if (is_android_runtime_path(existing.image.path))
+      yz_mark_runtime_header_touched();
+    const auto &top = existing.chain.back();
+    if (request.replacement == existing.baseline_original) {
+      void *const prior_top = top.handler;
+      if (slot_conflicts_other_live_binding(existing_index, prior_top))
+        return false;
+      const auto error = yukizygisk::linker::unhook_with_captured_maps(
+          existing.handle, &existing.restore);
+      yukiconnector::stealth::set_recovery(
+          existing.recovery, error.code == yukiplt::ErrorCode::kIndeterminate &&
+                                 existing.handle.valid());
+      recovery_triggered = existing.recovery != 0;
+      const bool ok = error.ok();
+      if (ok) {
+        publish_bound_original(request.original, orig_slot, bound,
+                               bound_originals, prior_top, kBoundRankChained,
+                               existing.baseline_original, base_rank);
+      }
+      if (!ok) {
+        LOGI("module %d PLT unhook: path=%s symbol=%s result=%s errno=%d "
+             "recovery=%d",
+             module.id, existing.image.path.c_str(), request.symbol.c_str(),
+             yukiplt::error_name(error.code), error.sys_errno,
+             existing.recovery);
+      }
+      if (!existing.handle.valid() && existing.recovery == 0) {
+        g_zygisk_plt.erase(g_zygisk_plt.begin() +
+                           static_cast<ptrdiff_t>(existing_index));
+      }
+      if (!ok && existing_is_system &&
+          error.code == yukiplt::ErrorCode::kImageInvalidated) {
+        return true;
+      }
+      return ok;
+    }
+    if (request.replacement == top.handler) {
+      void *idempotent_val = top.previous;
+      uint64_t prior_gen = 0;
+      const bool reused_same_slot =
+          top.find_original_slot(orig_slot, idempotent_val, prior_gen);
+      if (slot_conflicts_surviving_chain(existing, existing.chain.size() - 1) ||
+          slot_conflicts_other_live_binding(existing_index, idempotent_val))
+        return false;
+      if (orig_slot != 0 && !reused_same_slot &&
+          top.original_slot_count >= ZygiskPltBinding::kMaxNodeOriginalSlots)
+        return false;
+      if (!yukizygisk::linker::handle_all_slots_equal(
+              existing.handle, request.replacement, true)) {
+        yukiplt::RecoveryDiagnostic rec{};
+        const bool custom_invalidated =
+            yukiplt::query_recovery(existing.handle, &rec).ok() &&
+            rec.image_invalidated;
+        const bool system_unloaded =
+            existing_is_system &&
+            !is_system_plt_image_live(existing.image,
+                                      existing.has_system_phdr_digest,
+                                      existing.system_phdr_digest);
+        if (custom_invalidated || system_unloaded) {
+          retire_invalidated_plt_binding(existing_index, recovery_triggered);
+          return existing_is_system;
+        }
+        return false;
+      }
+      (void)existing.chain.back().record_original_slot(
+          orig_slot, idempotent_val, commit_gen);
+      const uint8_t pred_rank = (existing.chain.size() > 1 &&
+                                 idempotent_val != existing.baseline_original)
+                                    ? kBoundRankChained
+                                    : base_rank;
+      publish_bound_original(request.original, orig_slot, bound,
+                             bound_originals, idempotent_val, pred_rank,
+                             existing.baseline_original, base_rank);
+      module.plt_retained = true;
+      return true;
+    }
+    for (size_t i = 0; i + 1 < existing.chain.size(); ++i) {
+      if (existing.chain[i].handler != request.replacement)
+        continue;
+      if (slot_conflicts_surviving_chain(existing, i + 1) ||
+          slot_conflicts_other_live_binding(existing_index, top.handler))
+        return false;
+      void *prev_handler = nullptr;
+      yukiplt::SlotReport first_slot{};
+      const auto error = yukizygisk::linker::rebind_with_captured_maps(
+          existing.handle, request.replacement, &prev_handler,
+          &existing.install, &first_slot);
+      if (existing.install.stage >= yukiplt::OperationStage::kCommit &&
+          existing.install.raise_errno == 0) {
+        existing.published = true;
+      }
+      yukiconnector::stealth::set_recovery(
+          existing.recovery, error.code == yukiplt::ErrorCode::kIndeterminate &&
+                                 existing.handle.valid());
+      recovery_triggered = existing.recovery != 0;
+      const bool committed_all =
+          error.ok() || (error.code == yukiplt::ErrorCode::kIndeterminate &&
+                         first_slot.status == yukiplt::SlotStatus::kInstalled);
+      if (committed_all) {
+        void *const popped_top = yukiplt::load_original(&prev_handler);
+        if (bound == nullptr && orig_slot != 0) {
+          __atomic_store_n(request.original, popped_top, __ATOMIC_RELEASE);
+          bound_originals.emplace_reserved(
+              BoundPltOriginal{orig_slot, popped_top, kBoundRankChained, false,
+                               existing.baseline_original, base_rank});
+        } else {
+          publish_bound_original(request.original, orig_slot, bound,
+                                 bound_originals, popped_top, kBoundRankChained,
+                                 existing.baseline_original, base_rank);
+        }
+        while (existing.chain.size() > i + 1)
+          existing.chain.pop_back();
+        existing.owner_id = existing.chain.back().module_id;
+      }
+      if (!error.ok()) {
+        if (error.code == yukiplt::ErrorCode::kImageInvalidated) {
+          retire_invalidated_plt_binding(existing_index, recovery_triggered);
+          return existing_is_system;
+        }
+        return false;
+      }
+      return true;
+    }
+    if (existing.chain.size() == existing.chain.capacity() ||
+        slot_conflicts_surviving_chain(existing, existing.chain.size()) ||
+        slot_conflicts_other_live_binding(existing_index, top.handler))
+      return false;
+    void *prev_handler = nullptr;
+    void **const chain_out = (request.original != nullptr && bound == nullptr)
+                                 ? request.original
+                                 : &prev_handler;
+    yukiplt::SlotReport first_slot{};
+    const auto error = yukizygisk::linker::rebind_with_captured_maps(
+        existing.handle, request.replacement, chain_out, &existing.install,
+        &first_slot);
+    const bool published =
+        existing.install.stage >= yukiplt::OperationStage::kCommit &&
+        existing.install.raise_errno == 0;
+    if (published) {
+      existing.published = true;
+      module.plt_retained = true;
+    }
+    yukiconnector::stealth::set_recovery(
+        existing.recovery, error.code == yukiplt::ErrorCode::kIndeterminate &&
+                               existing.handle.valid());
+    recovery_triggered = existing.recovery != 0;
+    const bool committed_all =
+        error.ok() || (error.code == yukiplt::ErrorCode::kIndeterminate &&
+                       first_slot.status == yukiplt::SlotStatus::kInstalled);
+    if (committed_all) {
+      void *const linked_prev = yukiplt::load_original(chain_out);
+      if (bound == nullptr && orig_slot != 0) {
+        bound_originals.emplace_reserved(
+            BoundPltOriginal{orig_slot, linked_prev, kBoundRankChained, false,
+                             existing.baseline_original, base_rank});
+      } else {
+        publish_bound_original(request.original, orig_slot, bound,
+                               bound_originals, linked_prev, kBoundRankChained,
+                               existing.baseline_original, base_rank);
+      }
+      existing.chain.emplace_reserved(ZygiskPltBinding::make_chain_node(
+          module.id, request.replacement, linked_prev, orig_slot, linked_prev,
+          commit_gen));
+      existing.owner_id = module.id;
+      module.plt_retained = true;
+    }
+    LOGI("module %d PLT chain: path=%s symbol=%s result=%s cause=%s errno=%d "
+         "recovery=%d",
+         module.id, existing.image.path.c_str(), request.symbol.c_str(),
+         yukiplt::error_name(error.code),
+         yukiplt::error_cause_name(existing.install.cause), error.sys_errno,
+         existing.recovery);
+    if (error.code == yukiplt::ErrorCode::kImageInvalidated) {
+      retire_invalidated_plt_binding(existing_index, recovery_triggered);
+      return existing_is_system;
+    }
+    return error.ok();
+  }
+
+  auto binding = take_staged_plt_binding(staged, request);
+  if (!binding || binding->chain.capacity() == 0 ||
+      g_zygisk_plt.size() == g_zygisk_plt.capacity())
+    return false;
+  binding->owner_id = module.id;
+  if (is_android_runtime_path(binding->image.path))
+    yz_mark_runtime_header_touched();
+  if (binding->image.image.instance_token == 0) {
+    capture_system_plt_identity(
+        binding->image, binding->system_dlpi_adds, binding->system_dlpi_subs,
+        binding->has_system_dlpi_counters, binding->system_phdr_digest,
+        binding->has_system_phdr_digest);
+  }
+  bool has_preexisting_orig = false;
+  void *expected_preexisting_orig = nullptr;
+  if (orig_slot != 0) {
+    for (const auto &other : g_zygisk_plt) {
+      for (size_t m = 0; m < other->chain.size(); ++m) {
+        void *published_val = nullptr;
+        uint64_t slot_gen = 0;
+        if (!other->chain[m].find_original_slot(orig_slot, published_val,
+                                                slot_gen) ||
+            slot_gen == commit_gen)
+          continue;
+        if (other->symbol != request.symbol || m != 0)
+          return false;
+        if (has_preexisting_orig && published_val != expected_preexisting_orig)
+          return false;
+        has_preexisting_orig = true;
+        expected_preexisting_orig = published_val;
+      }
+    }
+  }
+  const bool write_direct = request.original != nullptr && bound == nullptr;
+  void **const hook_out =
+      write_direct ? request.original : &binding->baseline_original;
+  yukiplt::SymbolHookOptions hook_opts{};
+  if (has_preexisting_orig) {
+    hook_opts.require_original = true;
+    hook_opts.expected_original = expected_preexisting_orig;
+  }
+  size_t slot_count = 0;
+  auto result = yukizygisk::linker::hook_symbol(
+      yukiconnector::stealth::maps_cache(), binding->image,
+      binding->symbol.c_str(), request.replacement, hook_out, &binding->install,
+      &slot_count, hook_opts);
+  if (!result.ok() && !result.handle.valid() &&
+      yukizygisk::linker::is_retryable_maps_cache_error(result.error,
+                                                        binding->install)) {
+    prune_unloaded_system_plt_bindings();
+    if (binding->image.image.instance_token == 0) {
+      capture_system_plt_identity(
+          binding->image, binding->system_dlpi_adds, binding->system_dlpi_subs,
+          binding->has_system_dlpi_counters, binding->system_phdr_digest,
+          binding->has_system_phdr_digest);
+    }
+    if (yukiconnector::stealth::capture_maps().ok()) {
+      result = yukizygisk::linker::hook_symbol(
+          yukiconnector::stealth::maps_cache(), binding->image,
+          binding->symbol.c_str(), request.replacement, hook_out,
+          &binding->install, &slot_count, hook_opts);
+    }
+  }
+  if (!result.ok() && !result.handle.valid() &&
+      (result.error.code == yukiplt::ErrorCode::kSymbolNotFound ||
+       (result.error.code == yukiplt::ErrorCode::kImageInvalidated &&
+        binding->image.image.instance_token == 0) ||
+       (result.error.code == yukiplt::ErrorCode::kInvalidArgument &&
+        (binding->install.cause == yukiplt::ErrorCause::kOwnImage ||
+         (request.original == nullptr &&
+          binding->install.cause ==
+              yukiplt::ErrorCause::kReplacementIsCurrent))))) {
+    return true;
+  }
+  if (!result.ok() && !result.handle.valid() && orig_slot != 0 &&
+      binding->install.cause == yukiplt::ErrorCause::kOutputAlias) {
+    if (bound != nullptr) {
+      bound->alias_rejected = true;
+    } else {
+      bound_originals.emplace_reserved(
+          BoundPltOriginal{orig_slot, nullptr, 0, true});
+    }
+  }
+  binding->handle = std::move(result.handle);
+  if (!write_direct && binding->handle.valid() && orig_slot != 0 &&
+      yukizygisk::linker::handle_owns_slot_address(binding->handle, orig_slot,
+                                                   true)) {
+    if (bound != nullptr) {
+      bound->alias_rejected = true;
+    } else {
+      bound_originals.emplace_reserved(
+          BoundPltOriginal{orig_slot, nullptr, 0, true});
+    }
+    const auto undo = yukizygisk::linker::unhook_with_captured_maps(
+        binding->handle, &binding->restore);
+    yukiconnector::stealth::set_recovery(
+        binding->recovery,
+        should_keep_plt_recovery(binding->handle, 1, undo, binding->restore));
+    recovery_triggered = binding->recovery != 0;
+    if (binding->handle.valid()) {
+      binding->published =
+          binding->install.stage >= yukiplt::OperationStage::kCommit &&
+          binding->install.raise_errno == 0;
+      if (binding->published) {
+        void *const published_orig =
+            yukiplt::load_original(&binding->baseline_original);
+        binding->baseline_rank =
+            compute_fresh_baseline_rank(*binding, published_orig, page_sz);
+        module.plt_retained = true;
+      }
+      if (result.ok() || binding->published) {
+        binding->chain.emplace_reserved(ZygiskPltBinding::make_chain_node(
+            module.id, request.replacement,
+            yukiplt::load_original(&binding->baseline_original), 0));
+      }
+      g_zygisk_plt.emplace_reserved(std::move(binding));
+    }
+    return false;
+  }
+  binding->published =
+      binding->install.stage >= yukiplt::OperationStage::kCommit &&
+      binding->install.raise_errno == 0;
+  if (binding->published) {
+    void *const published_orig = yukiplt::load_original(hook_out);
+    if (write_direct) {
+      __atomic_store_n(&binding->baseline_original, published_orig,
+                       __ATOMIC_RELEASE);
+    }
+    const uint8_t rank =
+        compute_fresh_baseline_rank(*binding, published_orig, page_sz);
+    binding->baseline_rank = rank;
+    if (bound == nullptr && orig_slot != 0) {
+      bound_originals.emplace_reserved(BoundPltOriginal{
+          orig_slot, published_orig, rank, false, published_orig, rank});
+    } else if (bound != nullptr) {
+      publish_bound_original(request.original, orig_slot, bound,
+                             bound_originals, published_orig, rank,
+                             published_orig, rank);
+    }
+  }
+  if (result.ok() || (binding->handle.valid() && binding->published)) {
+    void *const base_val = yukiplt::load_original(&binding->baseline_original);
+    binding->chain.emplace_reserved(ZygiskPltBinding::make_chain_node(
+        module.id, request.replacement, base_val, orig_slot, base_val,
+        commit_gen));
+  }
+  yukiconnector::stealth::set_recovery(binding->recovery,
+                                       !result.ok() && binding->handle.valid());
+  recovery_triggered = binding->recovery != 0;
+  LOGI("module %d PLT: path=%s symbol=%s slots=%zu result=%s cause=%s "
+       "errno=%d recovery=%d",
+       module.id, binding->image.path.c_str(), binding->symbol.c_str(),
+       slot_count, yukiplt::error_name(result.error.code),
+       yukiplt::error_cause_name(binding->install.cause),
+       result.error.sys_errno, binding->recovery);
+  if (binding->published)
+    module.plt_retained = true;
+  if (binding->handle.valid())
+    g_zygisk_plt.emplace_reserved(std::move(binding));
+  return result.ok();
+}
 
 bool api_plt_hook_commit() noexcept {
   Module *module = plt_module();
   if (module == nullptr)
     return false;
   yukiconnector::stealth::Operation operation;
-  if (!operation)
+  if (!operation) {
+    if (yukiconnector::stealth::recovery_pending()) {
+      module->plt_registration_failed = false;
+      module->plt_pending.clear();
+      module->plt_exclusions.clear();
+    }
     return false;
+  }
   if (module->plt_registration_failed) {
     module->plt_registration_failed = false;
     module->plt_pending.clear();
+    module->plt_exclusions.clear();
     return false;
   }
   auto pending = std::move(module->plt_pending);
+  auto exclusions = std::move(module->plt_exclusions);
   if (pending.empty())
     return true;
-  for (size_t i = 0; i < pending.size(); ++i) {
-    const auto &request = pending[i];
-    if (!zygisk_original_output_allowed(request.original))
+  for (const auto &excl : exclusions) {
+    regex_t expression;
+    if (regcomp(&expression, excl.path_regex.c_str(),
+                REG_EXTENDED | REG_NOSUB) != 0)
       return false;
-    for (size_t j = 0; j < i; ++j)
-      if ((request.original != nullptr &&
-           request.original == pending[j].original) ||
-          (same_module_image(request.image, pending[j].image) &&
-           request.symbol == pending[j].symbol))
-        return false;
-    if (request.original != nullptr)
-      for (const auto &owner : g_modules)
-        for (const auto &group : owner.plt_groups)
-          if (group->published)
-            for (const auto &previous : group->requests)
-              if (request.original == previous.original)
-                return false;
+    size_t write_idx = 0;
+    for (size_t i = 0; i < pending.size(); ++i) {
+      auto &req = pending[i];
+      const bool path_matched =
+          (!req.image.path.empty() &&
+           regexec(&expression, req.image.path.c_str(), 0, nullptr, 0) == 0) ||
+          (!req.match_path.empty() &&
+           regexec(&expression, req.match_path.c_str(), 0, nullptr, 0) == 0);
+      const bool sym_matched = excl.symbol.empty() || req.symbol == excl.symbol;
+      if (path_matched && sym_matched)
+        continue;
+      if (write_idx != i)
+        pending[write_idx] = std::move(req);
+      ++write_idx;
+    }
+    while (pending.size() > write_idx)
+      pending.pop_back();
+    regfree(&expression);
   }
-  yukizygisk::CheckedVector<std::unique_ptr<ModulePltGroup>> groups;
-  for (auto &request : pending) {
-    ModulePltGroup *group = nullptr;
-    for (auto &candidate : groups)
-      if (same_module_image(candidate->image, request.image)) {
-        group = candidate.get();
-        break;
+  if (pending.empty())
+    return true;
+  prune_unloaded_system_plt_bindings();
+  {
+    const size_t n = pending.size();
+    const size_t page_sz = yukizygisk::linker::runtime_page_size();
+    uint8_t stack_in_target[64]{};
+    yukizygisk::CheckedVector<uint8_t> heap_in_target;
+    uint8_t *in_target = stack_in_target;
+    if (n > 64) {
+      if (!heap_in_target.try_resize(n))
+        return false;
+      in_target = heap_in_target.data();
+    }
+    bool any_system_orig = false;
+    bool any_in_target = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (pending[i].original == nullptr)
+        continue;
+      if (pending[i].image.image.instance_token == 0) {
+        any_system_orig = true;
+      } else if (yukizygisk::linker::image_contains_vma_address(
+                     pending[i].image.image,
+                     yukizygisk::untag_plt_address(pending[i].original),
+                     page_sz, false)) {
+        in_target[i] = 1;
+        any_in_target = true;
       }
-    if (group == nullptr) {
-      auto prepared = yukizygisk::try_make_unique<ModulePltGroup>();
-      if (!prepared)
+    }
+    if (any_system_orig) {
+      struct OrigTargetScan {
+        const ModulePltRequest *pending = nullptr;
+        uint8_t *in_target = nullptr;
+        size_t count = 0;
+        size_t page_sz = 4096;
+        bool any_in_target = false;
+      } scan{pending.data(), in_target, n, page_sz, any_in_target};
+      yukilinker_c_core_system_iterate_phdr(
+          [](dl_phdr_info *info, size_t, void *raw) -> int {
+            auto &state = *static_cast<OrigTargetScan *>(raw);
+            if (info == nullptr || info->dlpi_phdr == nullptr ||
+                info->dlpi_phnum == 0)
+              return 0;
+            const char *path =
+                info->dlpi_name != nullptr ? info->dlpi_name : "";
+            const yukiplt::ImageView live{
+                static_cast<uintptr_t>(info->dlpi_addr), info->dlpi_phdr,
+                info->dlpi_phnum, 0};
+            for (size_t i = 0; i < state.count; ++i) {
+              if (state.in_target[i] != 0 ||
+                  state.pending[i].original == nullptr ||
+                  state.pending[i].image.image.instance_token != 0)
+                continue;
+              const auto &img = state.pending[i].image;
+              if (img.image.load_bias == live.load_bias &&
+                  img.image.phdr_table == live.phdr_table &&
+                  img.image.phdr_count == live.phdr_count &&
+                  std::string_view(img.path.c_str()) == path &&
+                  yukizygisk::linker::image_contains_vma_address(
+                      live,
+                      yukizygisk::untag_plt_address(state.pending[i].original),
+                      state.page_sz, false)) {
+                state.in_target[i] = 1;
+                state.any_in_target = true;
+              }
+            }
+            return 0;
+          },
+          &scan);
+      any_in_target = scan.any_in_target;
+    }
+    if (any_in_target && n > 1) {
+      size_t stack_group[64]{};
+      yukizygisk::CheckedVector<size_t> heap_group;
+      size_t *group_of = stack_group;
+      if (n > 64) {
+        if (!heap_group.try_resize(n))
+          return false;
+        group_of = heap_group.data();
+      }
+      size_t group_count = 0;
+      for (size_t i = 0; i < n; ++i) {
+        size_t found = group_count;
+        for (size_t prev = 0; prev < i; ++prev) {
+          if (same_module_image(pending[prev].image, pending[i].image) &&
+              pending[prev].symbol == pending[i].symbol) {
+            found = group_of[prev];
+            break;
+          }
+        }
+        if (found == group_count)
+          ++group_count;
+        group_of[i] = found;
+      }
+      if (group_count > 1) {
+        uint8_t stack_emitted[64]{};
+        yukizygisk::CheckedVector<uint8_t> heap_emitted;
+        uint8_t *emitted = stack_emitted;
+        size_t stack_order[64]{};
+        yukizygisk::CheckedVector<size_t> heap_order;
+        size_t *order = stack_order;
+        if (group_count > 64) {
+          if (!heap_emitted.try_resize(group_count) ||
+              !heap_order.try_resize(group_count))
+            return false;
+          emitted = heap_emitted.data();
+          order = heap_order.data();
+        }
+        const auto group_precedes = [&](size_t a, size_t b) noexcept {
+          if (a == b)
+            return false;
+          for (size_t i = 0; i < n; ++i) {
+            if (group_of[i] != a || in_target[i] == 0 ||
+                pending[i].original == nullptr)
+              continue;
+            const uintptr_t slot_a =
+                yukizygisk::untag_plt_address(pending[i].original);
+            for (size_t j = 0; j < n; ++j) {
+              if (group_of[j] == b && pending[j].original != nullptr &&
+                  yukizygisk::untag_plt_address(pending[j].original) == slot_a)
+                return true;
+            }
+          }
+          return false;
+        };
+        for (size_t step = 0; step < group_count; ++step) {
+          size_t chosen = group_count;
+          for (size_t g = 0; g < group_count; ++g) {
+            if (emitted[g] != 0)
+              continue;
+            bool blocked = false;
+            for (size_t a = 0; a < group_count; ++a) {
+              if (emitted[a] == 0 && group_precedes(a, g)) {
+                blocked = true;
+                break;
+              }
+            }
+            if (!blocked) {
+              chosen = g;
+              break;
+            }
+          }
+          if (chosen == group_count)
+            return false;
+          emitted[chosen] = 1;
+          order[step] = chosen;
+        }
+        yukizygisk::CheckedVector<ModulePltRequest> reordered;
+        if (!reordered.try_reserve(n))
+          return false;
+        for (size_t step = 0; step < group_count; ++step) {
+          const size_t g = order[step];
+          for (size_t i = 0; i < n; ++i) {
+            if (group_of[i] == g)
+              reordered.emplace_reserved(std::move(pending[i]));
+          }
+        }
+        pending.swap(reordered);
+      }
+    }
+  }
+  for (size_t i = 0; i < pending.size(); ++i) {
+    if (pending[i].original == nullptr)
+      continue;
+    const uintptr_t slot_i = yukizygisk::untag_plt_address(pending[i].original);
+    for (size_t j = i + 1; j < pending.size(); ++j) {
+      if (pending[j].original == nullptr ||
+          yukizygisk::untag_plt_address(pending[j].original) != slot_i)
+        continue;
+      if (pending[i].symbol != pending[j].symbol)
         return false;
-      auto image = yukizygisk::copy_plt_image(request.image);
-      if (!image)
-        return false;
-      prepared->image = std::move(image.value());
-      prepared->pin = request.pin;
-      group = prepared.get();
-      if (!groups.try_push_back(std::move(prepared)))
+      if (same_module_image(pending[i].image, pending[j].image) &&
+          pending[i].replacement != pending[j].replacement)
         return false;
     }
-    if (group->requests.size() >= 64 ||
-        !group->requests.try_push_back(std::move(request)))
-      return false;
   }
-  for (auto &group : groups) {
-    if (!group->native.try_reserve(group->requests.size()) ||
-        !group->slots.try_resize(group->requests.size()))
+  for (size_t i = 0; i < pending.size(); ++i) {
+    bool seen = false;
+    for (size_t prev = 0; prev < i; ++prev) {
+      if (same_module_image(pending[prev].image, pending[i].image) &&
+          pending[prev].symbol == pending[i].symbol) {
+        seen = true;
+        break;
+      }
+    }
+    if (seen)
+      continue;
+    const ZygiskPltBinding *existing = nullptr;
+    size_t existing_index = g_zygisk_plt.size();
+    for (size_t idx = 0; idx < g_zygisk_plt.size(); ++idx) {
+      const auto &binding_ptr = g_zygisk_plt[idx];
+      if (same_module_image(binding_ptr->image, pending[i].image) &&
+          binding_ptr->symbol == pending[i].symbol) {
+        if (binding_ptr->recovery || !binding_ptr->handle.valid() ||
+            binding_ptr->chain.empty())
+          return false;
+        existing = binding_ptr.get();
+        existing_index = idx;
+        break;
+      }
+    }
+    const auto other_live_binding_conflicts = [&](uintptr_t slot,
+                                                  void *write_value) noexcept {
+      if (slot == 0)
+        return false;
+      for (size_t idx = 0; idx < g_zygisk_plt.size(); ++idx) {
+        if (idx == existing_index)
+          continue;
+        const auto &other = *g_zygisk_plt[idx];
+        for (const auto &node : other.chain) {
+          void *published_val = nullptr;
+          uint64_t slot_gen = 0;
+          if (!node.find_original_slot(slot, published_val, slot_gen))
+            continue;
+          if (other.symbol != pending[i].symbol || published_val != write_value)
+            return true;
+        }
+      }
       return false;
-    for (const auto &request : group->requests)
-      group->native.emplace_reserved(yukiplt::HookRequest{
-          request.symbol.c_str(), request.replacement, request.original});
+    };
+    const auto other_live_binding_fresh_conflicts =
+        [&](uintptr_t slot) noexcept {
+          if (slot == 0)
+            return false;
+          bool has_expected = false;
+          void *expected_val = nullptr;
+          for (size_t idx = 0; idx < g_zygisk_plt.size(); ++idx) {
+            if (idx == existing_index)
+              continue;
+            const auto &other = *g_zygisk_plt[idx];
+            for (size_t m = 0; m < other.chain.size(); ++m) {
+              void *published_val = nullptr;
+              uint64_t slot_gen = 0;
+              if (!other.chain[m].find_original_slot(slot, published_val,
+                                                     slot_gen))
+                continue;
+              if (other.symbol != pending[i].symbol || m != 0)
+                return true;
+              if (has_expected && published_val != expected_val)
+                return true;
+              has_expected = true;
+              expected_val = published_val;
+            }
+          }
+          return false;
+        };
+    const auto other_live_binding_owns_slot = [&](uintptr_t slot) noexcept {
+      if (slot == 0)
+        return false;
+      for (size_t idx = 0; idx < g_zygisk_plt.size(); ++idx) {
+        if (idx == existing_index)
+          continue;
+        for (const auto &node : g_zygisk_plt[idx]->chain) {
+          if (node.has_original_slot(slot))
+            return true;
+        }
+      }
+      return false;
+    };
+    size_t extra = 0;
+    for (size_t j = i; j < pending.size(); ++j) {
+      if (same_module_image(pending[j].image, pending[i].image) &&
+          pending[j].symbol == pending[i].symbol)
+        ++extra;
+    }
+    struct SimNode {
+      void *handler = nullptr;
+      void *previous = nullptr;
+      uintptr_t original_slots[ZygiskPltBinding::kMaxNodeOriginalSlots]{};
+      void *slot_values[ZygiskPltBinding::kMaxNodeOriginalSlots]{};
+      uint8_t original_slot_count = 0;
+
+      [[nodiscard]] bool has_original_slot(uintptr_t slot) const noexcept {
+        if (slot == 0)
+          return false;
+        for (uint8_t idx = 0; idx < original_slot_count; ++idx) {
+          if (original_slots[idx] == slot)
+            return true;
+        }
+        return false;
+      }
+
+      [[nodiscard]] bool find_original_slot(uintptr_t slot,
+                                            void *&out_value) const noexcept {
+        if (slot == 0)
+          return false;
+        for (uint8_t idx = 0; idx < original_slot_count; ++idx) {
+          if (original_slots[idx] == slot) {
+            out_value = slot_values[idx];
+            return true;
+          }
+        }
+        return false;
+      }
+
+      bool record_original_slot(uintptr_t slot, void *published_val) noexcept {
+        if (slot == 0)
+          return true;
+        for (uint8_t idx = 0; idx < original_slot_count; ++idx) {
+          if (original_slots[idx] == slot)
+            return true;
+        }
+        if (original_slot_count >= ZygiskPltBinding::kMaxNodeOriginalSlots)
+          return false;
+        const uint8_t idx = original_slot_count++;
+        original_slots[idx] = slot;
+        slot_values[idx] = published_val;
+        return true;
+      }
+
+      static SimNode make(void *fn, void *prev, uintptr_t slot) noexcept {
+        SimNode node{fn, prev};
+        (void)node.record_original_slot(slot, prev);
+        return node;
+      }
+    };
+    yukizygisk::CheckedVector<SimNode> sim;
+    const size_t initial_size =
+        existing != nullptr ? existing->chain.size() : 0;
+    if (!sim.try_reserve(initial_size + extra))
+      return false;
+    if (existing != nullptr) {
+      for (const auto &node : existing->chain) {
+        SimNode copied{node.handler, node.previous};
+        for (uint8_t idx = 0; idx < node.original_slot_count; ++idx)
+          (void)copied.record_original_slot(node.original_slots[idx],
+                                            node.slot_values[idx]);
+        sim.emplace_reserved(copied);
+      }
+    }
+    void *const known_baseline =
+        existing != nullptr ? existing->baseline_original : nullptr;
+    for (size_t j = i; j < pending.size(); ++j) {
+      const auto &req = pending[j];
+      if (!same_module_image(req.image, pending[i].image) ||
+          req.symbol != pending[i].symbol)
+        continue;
+      const uintptr_t req_slot =
+          req.original != nullptr ? yukizygisk::untag_plt_address(req.original)
+                                  : 0;
+      if (sim.empty()) {
+        if (other_live_binding_fresh_conflicts(req_slot))
+          return false;
+        sim.emplace_reserved(
+            SimNode::make(req.replacement, known_baseline, req_slot));
+        continue;
+      }
+      if (known_baseline != nullptr && req.replacement == known_baseline) {
+        if (other_live_binding_conflicts(req_slot, sim.back().handler))
+          return false;
+        sim.clear();
+        continue;
+      }
+      if (req.replacement == sim.back().handler) {
+        for (size_t m = 0; m + 1 < sim.size(); ++m) {
+          if (sim[m].has_original_slot(req_slot))
+            return false;
+        }
+        void *idempotent_val = sim.back().previous;
+        const bool reused_slot =
+            sim.back().find_original_slot(req_slot, idempotent_val);
+        if (sim.back().previous == nullptr) {
+          if (!reused_slot && other_live_binding_owns_slot(req_slot))
+            return false;
+        } else if (other_live_binding_conflicts(req_slot, idempotent_val)) {
+          return false;
+        }
+        if (!sim.back().record_original_slot(req_slot, idempotent_val))
+          return false;
+        continue;
+      }
+      bool rolled_back = false;
+      for (size_t k = 0; k + 1 < sim.size(); ++k) {
+        if (sim[k].handler != req.replacement)
+          continue;
+        for (size_t m = 0; m <= k; ++m) {
+          if (sim[m].has_original_slot(req_slot))
+            return false;
+        }
+        if (other_live_binding_conflicts(req_slot, sim.back().handler))
+          return false;
+        while (sim.size() > k + 1)
+          sim.pop_back();
+        rolled_back = true;
+        break;
+      }
+      if (rolled_back)
+        continue;
+      for (const auto &node : sim) {
+        if (node.has_original_slot(req_slot))
+          return false;
+      }
+      if (other_live_binding_conflicts(req_slot, sim.back().handler))
+        return false;
+      sim.emplace_reserved(
+          SimNode::make(req.replacement, sim.back().handler, req_slot));
+    }
   }
-  if (!module->plt_groups.try_reserve_extra(groups.size()))
+  yukizygisk::CheckedVector<BoundPltOriginal> bound_originals;
+  if (!bound_originals.try_reserve(pending.size()))
     return false;
+  struct StagedChain {
+    size_t index = 0;
+    yukizygisk::CheckedVector<ZygiskPltBinding::ChainNode> nodes;
+  };
+  yukizygisk::CheckedVector<StagedChain> chains;
+  yukizygisk::CheckedVector<std::unique_ptr<ZygiskPltBinding>> staged;
+  for (const auto &request : pending) {
+    if (!zygisk_original_output_allowed(request.original))
+      return false;
+    size_t batch_same = 0;
+    for (const auto &other : pending) {
+      if (same_module_image(other.image, request.image) &&
+          other.symbol == request.symbol)
+        ++batch_same;
+    }
+    size_t existing_index = g_zygisk_plt.size();
+    for (size_t j = 0; j < g_zygisk_plt.size(); ++j) {
+      const auto &candidate = g_zygisk_plt[j];
+      if (request.original != nullptr &&
+          yukizygisk::untag_plt_address(request.original) ==
+              yukizygisk::untag_plt_address(&candidate->baseline_original))
+        return false;
+      if (same_module_image(candidate->image, request.image) &&
+          candidate->symbol == request.symbol) {
+        if (candidate->recovery || !candidate->handle.valid() ||
+            candidate->chain.empty())
+          return false;
+        existing_index = j;
+      }
+    }
+    if (existing_index < g_zygisk_plt.size()) {
+      const auto &existing = *g_zygisk_plt[existing_index];
+      const size_t needed = existing.chain.size() + batch_same;
+      const bool already_staged =
+          std::any_of(chains.begin(), chains.end(), [&](const auto &item) {
+            return item.index == existing_index;
+          });
+      if (!already_staged && existing.chain.capacity() < needed) {
+        StagedChain replacement{existing_index, {}};
+        if (!replacement.nodes.try_reserve(needed) ||
+            !chains.try_reserve_extra(1))
+          return false;
+        for (const auto &node : existing.chain)
+          replacement.nodes.emplace_reserved(node);
+        chains.emplace_reserved(std::move(replacement));
+      }
+    }
+    auto binding = yukizygisk::try_make_unique<ZygiskPltBinding>();
+    if (!binding)
+      return false;
+    auto image_copy = yukizygisk::copy_plt_image(request.image);
+    if (!image_copy || !binding->symbol.try_assign(request.symbol.view()) ||
+        !binding->chain.try_reserve(batch_same) || !staged.try_reserve_extra(1))
+      return false;
+    binding->image = std::move(image_copy.value());
+    binding->pin = request.pin;
+    staged.emplace_reserved(std::move(binding));
+  }
+  if (!g_zygisk_plt.try_reserve_extra(staged.size()))
+    return false;
+  for (auto &item : chains)
+    g_zygisk_plt[item.index]->chain.swap(item.nodes);
   const auto captured = yukiconnector::stealth::capture_maps();
   if (!captured.ok()) {
     LOGE("module %d PLT maps: %s errno=%d", module->id,
          yukiplt::error_name(captured.code), captured.sys_errno);
     return false;
   }
-  const size_t first = module->plt_groups.size();
-  for (auto &group : groups)
-    module->plt_groups.emplace_reserved(std::move(group));
+  for (const auto &request : pending) {
+    if (zygisk_original_aliases_slot(request.original, true))
+      return false;
+  }
+  static uint64_t g_plt_commit_gen = 0;
+  const uint64_t commit_gen = ++g_plt_commit_gen;
   bool success = true;
-  for (size_t i = first; i < module->plt_groups.size(); ++i) {
-    auto &group = *module->plt_groups[i];
-    if (is_android_runtime_path(group.image.path))
-      yz_mark_runtime_header_touched();
-    auto result = yukizygisk::linker::hook_batch(
-        yukiconnector::stealth::maps_cache(), group.image, group.native.data(),
-        group.native.size(), group.slots.data(), &group.install);
-    group.handle = std::move(result.handle);
-    group.published = group.install.stage >= yukiplt::OperationStage::kCommit;
-    yukiconnector::stealth::set_recovery(group.recovery,
-                                         !result.ok() && group.handle.valid());
-    success &= result.ok();
-    LOGI("module %d PLT: path=%s result=%s cause=%s errno=%d recovery=%d",
-         module->id, group.image.path.c_str(),
-         yukiplt::error_name(result.error.code),
-         yukiplt::error_cause_name(group.install.cause), result.error.sys_errno,
-         group.recovery);
-    if (group.recovery)
+  for (auto &request : pending) {
+    bool recovery_triggered = false;
+    success &=
+        apply_zygisk_plt_request(*module, request, staged, bound_originals,
+                                 commit_gen, recovery_triggered);
+    if (recovery_triggered)
       break;
+  }
+  for (const auto &bound : bound_originals) {
+    if (bound.slot == 0 || bound.alias_rejected)
+      continue;
+    for (auto &binding_ptr : g_zygisk_plt) {
+      for (auto &node : binding_ptr->chain)
+        node.sync_slot_value(bound.slot, bound.value, commit_gen);
+    }
   }
   return success;
 }
@@ -460,19 +2053,28 @@ void recover_module_plt(Module &module) noexcept {
         yukiconnector::stealth::Access::Recover);
     if (!operation)
       return;
-    for (auto &group : module.plt_groups) {
-      if (!group->recovery)
+    for (size_t i = g_zygisk_plt.size(); i > 0; --i) {
+      auto &binding = g_zygisk_plt[i - 1];
+      if (!binding->recovery)
         continue;
-      if (is_android_runtime_path(group->image.path))
+      if (is_android_runtime_path(binding->image.path))
         yz_mark_runtime_header_touched();
-      const auto error =
-          yukiconnector::stealth::unhook(group->handle, group->slots.data(),
-                                         group->slots.size(), &group->restore);
-      yukiconnector::stealth::set_recovery(group->recovery,
-                                           group->handle.valid());
+      const auto error = yukiconnector::stealth::unhook(
+          binding->handle, nullptr, 0, &binding->restore);
+      const bool still_indeterminate =
+          binding->handle.valid() &&
+          (error.code != yukiplt::ErrorCode::kSlotModifiedExternally ||
+           binding->restore.residual_page_count != 0 ||
+           binding->restore.rollback_failed);
+      yukiconnector::stealth::set_recovery(binding->recovery,
+                                           still_indeterminate);
       LOGI("module %d PLT recovery: %s errno=%d consumed=%d", module.id,
            yukiplt::error_name(error.code), error.sys_errno,
-           group->restore.handle_consumed);
+           binding->restore.handle_consumed);
+      if (!binding->handle.valid() && binding->recovery == 0) {
+        g_zygisk_plt.erase(g_zygisk_plt.begin() +
+                           static_cast<ptrdiff_t>(i - 1));
+      }
     }
   }
   (void)yukiconnector::unwind_bridge::recover();
@@ -484,14 +2086,8 @@ bool module_plt_can_unload(Module &module) {
   if (!operation)
     return false;
   module.plt_pending.clear();
-  const bool unused =
-      std::none_of(module.plt_groups.begin(), module.plt_groups.end(),
-                   [](const auto &group) {
-                     return group->handle.valid() || group->published;
-                   });
-  if (unused)
-    module.plt_groups.clear();
-  return unused;
+  module.plt_exclusions.clear();
+  return !module_has_active_plt(module);
 }
 
 class ModuleCallbackScope {
@@ -1752,6 +3348,7 @@ void unload_requested_modules(JNIEnv *env) {
     return;
   }
   size_t unloaded = 0;
+  bool unloaded_system_module = false;
   for (size_t remaining = g_modules.size(); remaining != 0; --remaining) {
     if (!yukiconnector::stealth::dispatch_allowed())
       return;
@@ -1768,13 +3365,22 @@ void unload_requested_modules(JNIEnv *env) {
       LOGE("module %d unload blocked by active system unwind hooks", m.id);
       continue;
     }
+    const bool was_private = m.library.is_private();
     m.abi = nullptr;
     if (!m.library.close()) {
       LOGI("module %d retirement deferred", m.id);
       continue;
     }
+    if (!was_private)
+      unloaded_system_module = true;
     ++unloaded;
     LOGI("module %d DLCLOSE'd after post-specialize", m.id);
+  }
+  if (unloaded_system_module && yukiconnector::stealth::dispatch_allowed()) {
+    yukiconnector::stealth::Operation recover_op(
+        yukiconnector::stealth::Access::Recover);
+    if (recover_op)
+      prune_unloaded_system_plt_bindings();
   }
   if (unloaded && yukiconnector::stealth::dispatch_allowed()) {
     const auto result = yukilinker::bionic::compact_exit_handlers();
@@ -2474,6 +4080,8 @@ void zygisk_self_destruct(JNIEnv *env, bool /*isolated*/) {
       }
       if (!zygisk_release_hook_storage())
         return;
+      yukizygisk::CheckedVector<std::unique_ptr<ZygiskPltBinding>>().swap(
+          g_zygisk_plt);
       yukizygisk::CheckedVector<Module>().swap(g_modules);
       yukiconnector::unwind_bridge::trim_idle_storage();
       if (!yukizygisk::connector::trim_idle_storage())
@@ -2505,18 +4113,17 @@ bool zygisk_app_core_unload_safe() {
   }
   size_t retained = 0;
   for (const auto &m : g_modules)
-    if (m.library.retained() ||
-        std::any_of(m.plt_groups.begin(), m.plt_groups.end(),
-                    [](const auto &group) {
-                      return group->handle.valid() || group->published;
-                    }))
+    if (m.library.retained() || module_has_active_plt(m))
       retained++;
   for (const auto &slot : g_premap_slots)
     if (slot.library.retained())
       retained++;
-  if (retained != 0)
-    LOGI("core unload deferred: %zu module(s) remain resident", retained);
-  return retained == 0;
+  if (retained != 0 || !g_zygisk_plt.empty()) {
+    LOGI("core unload deferred: %zu module(s) remain resident (plt=%zu)",
+         retained, g_zygisk_plt.size());
+    return false;
+  }
+  return true;
 }
 
 void zygisk_load_modules(JNIEnv *env) { load_modules_impl(env); }
