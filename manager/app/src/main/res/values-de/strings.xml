@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">In Zwischenablage exportieren</string>
     <string name="app_profile_template_export_empty">Kann lokale Vorlage nicht finden!</string>
     <string name="app_profile_template_import_success">Erfolgreich importiert</string>
-    <string name="app_profile_template_sync">Online-Vorlagen synchronisieren</string>
     <string name="app_profile_template_save_failed">Schlug beim Speichern der Vorlage fehl</string>
     <string name="app_profile_template_import_empty">Zwischenablage ist leer!</string>
     <string name="module_changelog_failed">Konnte Veränderungs-Protokoll nicht laden: %s</string>

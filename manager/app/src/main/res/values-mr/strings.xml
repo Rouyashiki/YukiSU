@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">क्लिपबोर्डवर निर्यात करा</string>
     <string name="app_profile_template_export_empty">निर्यात करण्यासाठी स्थानिक टेम्पलेट सापडले नाही!</string>
     <string name="app_profile_template_import_success">यशस्वीरित्या आयात केले</string>
-    <string name="app_profile_template_sync">ऑनलाइन टेम्पलेट सिंक करा</string>
     <string name="app_profile_template_save_failed">टेम्पलेट जतन करण्यात अयशस्वी</string>
     <string name="app_profile_template_import_empty">क्लिपबोर्ड रिकामे आहे!</string>
     <string name="module_changelog_failed">बदल लॉग आणण्यात अयशस्वी: %s</string>

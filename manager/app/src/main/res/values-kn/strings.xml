@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">ಕ್ಲಿಪ್‌ಬೋರ್ಡ್‌ಗೆ ರಫ್ತು ಮಾಡಿ</string>
     <string name="app_profile_template_export_empty">ರಫ್ತು ಮಾಡಲು ಸ್ಥಳೀಯ ಟೆಂಪ್ಲೇಟ್ ಕಂಡುಬಂದಿಲ್ಲ!</string>
     <string name="app_profile_template_import_success">ಯಶಸ್ವಿಯಾಗಿ ಆಮದು ಮಾಡಲಾಗಿದೆ</string>
-    <string name="app_profile_template_sync">ಆನ್‌ಲೈನ್ ಟೆಂಪ್ಲೇಟ್‌ಗಳನ್ನು ಸಿಂಕ್ ಮಾಡಿ</string>
     <string name="app_profile_template_save_failed">ಟೆಂಪ್ಲೇಟ್ ಉಳಿಸಲು ವಿಫಲವಾಗಿದೆ</string>
     <string name="app_profile_template_import_empty">ಕ್ಲಿಪ್‌ಬೋರ್ಡ್ ಖಾಲಿಯಾಗಿದೆ!</string>
     <string name="module_changelog_failed">ಬದಲಾವಣೆ ಲಾಗ್ ಪಡೆಯಲು ವಿಫಲವಾಗಿದೆ: %s</string>

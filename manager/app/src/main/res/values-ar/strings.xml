@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">تصدير إلى الحافظة</string>
     <string name="app_profile_template_export_empty">لا يمكن العثور على القالب المحلي للتصدير!</string>
     <string name="app_profile_template_import_success">تم الاستيراد بنجاح</string>
-    <string name="app_profile_template_sync">مزامنة القوالب عبر الإنترنت</string>
     <string name="app_profile_template_save_failed">فشل في حفظ القالب</string>
     <string name="app_profile_template_import_empty">الحافظة فارغة!</string>
     <string name="module_changelog_failed">فشل في جلب سجل التغيير: %s</string>

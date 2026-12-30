@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Exportálás a vágólapról</string>
     <string name="app_profile_template_export_empty">Nem található helyi sablon az exportáláshoz!</string>
     <string name="app_profile_template_import_success">Sikeresen importálva</string>
-    <string name="app_profile_template_sync">Online sablonok szinkronizálása</string>
     <string name="app_profile_template_save_failed">A sablon mentése sikertelen</string>
     <string name="app_profile_template_import_empty">A vágólap üres!</string>
     <string name="module_changelog_failed">A változásnapló lekérése nem sikerült: %s</string>

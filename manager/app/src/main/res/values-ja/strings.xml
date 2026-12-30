@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">クリップボードからエクスポート</string>
     <string name="app_profile_template_export_empty">エクスポートするローカル テンプレートが見つかりません！</string>
     <string name="app_profile_template_import_success">インポートが成功しました</string>
-    <string name="app_profile_template_sync">オンラインテンプレートの同期</string>
     <string name="app_profile_template_save_failed">テンプレートの保存に失敗しました</string>
     <string name="app_profile_template_import_empty">クリップボードが空です！</string>
     <string name="module_changelog_failed">変更ログの取得に失敗しました: %s</string>

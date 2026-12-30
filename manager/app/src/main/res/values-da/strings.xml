@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Eksportér til udklipsholder</string>
     <string name="app_profile_template_export_empty">Kan ikke finde lokal skabelon at eksportere!</string>
     <string name="app_profile_template_import_success">Importeret</string>
-    <string name="app_profile_template_sync">Synkronisér online skabeloner</string>
     <string name="app_profile_template_save_failed">Kunne ikke gemme skabelon</string>
     <string name="app_profile_template_import_empty">Udklipsholderen er tom!</string>
     <string name="module_changelog_failed">Kunne ikke hente ændringslog: %s</string>

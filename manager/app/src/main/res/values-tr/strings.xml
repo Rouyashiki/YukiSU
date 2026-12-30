@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Pano\'ya dışa aktar</string>
     <string name="app_profile_template_export_empty">Dışa aktarılacak yerel şablon bulunamadı!</string>
     <string name="app_profile_template_import_success">Başarıyla içe aktarıldı</string>
-    <string name="app_profile_template_sync">Çevrimiçi şablonları senkronize et</string>
     <string name="app_profile_template_save_failed">Şablon kaydedilemedi</string>
     <string name="app_profile_template_import_empty">Panodaki veri boş!</string>
     <string name="module_changelog_failed">Değişiklik günlüğü alılamadı: %s</string>

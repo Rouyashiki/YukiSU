@@ -109,7 +109,6 @@
     <string name="app_profile_export_to_clipboard">導出到剪貼板</string>
     <string name="app_profile_template_export_empty">冇可以導出嘅本地模板！</string>
     <string name="app_profile_template_import_success">導入成功</string>
-    <string name="app_profile_template_sync">同步在線規則</string>
     <string name="app_profile_template_save_failed">模版存儲失敗</string>
     <string name="app_profile_template_import_empty">剪貼板為空！</string>
     <string name="module_changelog_failed">獲取更新日誌失敗：%s</string>

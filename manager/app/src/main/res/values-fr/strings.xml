@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Exporter vers le presse-papiers</string>
     <string name="app_profile_template_export_empty">Impossible de trouver un modèle local à exporter !</string>
     <string name="app_profile_template_import_success">Importation réussie</string>
-    <string name="app_profile_template_sync">Synchroniser les modèles en ligne</string>
     <string name="app_profile_template_save_failed">Échec de l\'enregistrement du modèle</string>
     <string name="app_profile_template_import_empty">Le presse-papiers est vide !</string>
     <string name="module_changelog_failed">Échec de récupération du journal des modifications : %s</string>

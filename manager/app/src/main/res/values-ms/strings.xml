@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Eksport ke papan keratan</string>
     <string name="app_profile_template_export_empty">Tiada templat setempat untuk dieksport!</string>
     <string name="app_profile_template_import_success">Berjaya diimport</string>
-    <string name="app_profile_template_sync">Segerakkan templat dalam talian</string>
     <string name="app_profile_template_save_failed">Gagal menyimpan templat</string>
     <string name="app_profile_template_import_empty">Papan keratan kosong!</string>
     <string name="module_changelog_failed">Gagal mendapatkan log perubahan: %s</string>

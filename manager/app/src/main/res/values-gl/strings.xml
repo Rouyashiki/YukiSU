@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Exportar ao portapapeis</string>
     <string name="app_profile_template_export_empty">Non foi posíbel atopar un modelo local para exportar!</string>
     <string name="app_profile_template_import_success">Importado correctamente</string>
-    <string name="app_profile_template_sync">Sincronizar modelos en liña</string>
     <string name="app_profile_template_save_failed">Erro ao gardar o modelo</string>
     <string name="app_profile_template_import_empty">O portapapeis está baleiro!</string>
     <string name="module_changelog_failed">Erro ao obter o rexistro de cambios: %s</string>

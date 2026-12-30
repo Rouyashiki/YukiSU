@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">క్లిప్‌బోర్డ్‌కు ఎగుమతి చేయండి</string>
     <string name="app_profile_template_export_empty">ఎగుమతి చేయడానికి స్థానిక టెంప్లేట్ కనుగొనబడలేదు!</string>
     <string name="app_profile_template_import_success">విజయవంతంగా దిగుమతి చేయబడింది</string>
-    <string name="app_profile_template_sync">ఆన్‌లైన్ టెంప్లేట్‌లను సింక్ చేయండి</string>
     <string name="app_profile_template_save_failed">టెంప్లేట్‌ను సేవ్ చేయడం విఫలమైంది</string>
     <string name="app_profile_template_import_empty">క్లిప్‌బోర్డ్ ఖాళీగా ఉంది!</string>
     <string name="module_changelog_failed">మార్పు లాగ్‌ను పొందడం విఫలమైంది: %s</string>

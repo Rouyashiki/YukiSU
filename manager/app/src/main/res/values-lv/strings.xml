@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Eksportēt starpliktuvē</string>
     <string name="app_profile_template_export_empty">Nevar atrast vietējo eksportējamo veidni!</string>
     <string name="app_profile_template_import_success">Importēts veiksmīgi</string>
-    <string name="app_profile_template_sync">Sinhronizēt tiešsaistes veidnes</string>
     <string name="app_profile_template_save_failed">Neizdevās saglabāt veidni</string>
     <string name="app_profile_template_import_empty">Starpliktuve ir tukša!</string>
     <string name="module_changelog_failed">Izmaiņu žurnāla iegūšana neizdevās: %s</string>

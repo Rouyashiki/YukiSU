@@ -104,7 +104,6 @@
     <string name="app_profile_export_to_clipboard">Exportar al portapapeles</string>
     <string name="app_profile_template_export_empty">¡No se encuentra la plantilla local para exportar!</string>
     <string name="app_profile_template_import_success">Importado con éxito</string>
-    <string name="app_profile_template_sync">Sincronizar plantillas en línea</string>
     <string name="app_profile_template_save_failed">No se ha podido guardar la plantilla</string>
     <string name="app_profile_template_import_empty">¡El portapapeles está vacío!</string>
     <string name="module_changelog_failed">Fallo en la obtención del registro de cambios: %s</string>

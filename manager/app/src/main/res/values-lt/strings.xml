@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Eksportuoti į iškarpinę</string>
     <string name="app_profile_template_export_empty">Nepavyko rasti vietinio šablono eksportavimui!</string>
     <string name="app_profile_template_import_success">Sėkmingai importuota</string>
-    <string name="app_profile_template_sync">Sinchronizuoti internetinius šablonus</string>
     <string name="app_profile_template_save_failed">Nepavyko išsaugoti šablono</string>
     <string name="app_profile_template_import_empty">Iškarpinė tuščia!</string>
     <string name="module_changelog_failed">Nepavyko gauti keitimų žurnalo: %s</string>

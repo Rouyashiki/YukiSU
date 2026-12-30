@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Ekspor ke papan klip</string>
     <string name="app_profile_template_export_empty">Tidak ditemukan templat lokal untuk diekspor!</string>
     <string name="app_profile_template_import_success">Berhasil diimpor</string>
-    <string name="app_profile_template_sync">Sinkronkan templat daring</string>
     <string name="app_profile_template_save_failed">Gagal menyimpan templat</string>
     <string name="app_profile_template_import_empty">Papan klip kosong!</string>
     <string name="module_changelog_failed">Gagal mengambil Changelog: %s</string>

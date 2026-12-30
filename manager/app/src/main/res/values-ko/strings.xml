@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">클립보드로 내보내기</string>
     <string name="app_profile_template_export_empty">내보낼 로컬 템플레이트가 없습니다!</string>
     <string name="app_profile_template_import_success">불러오기 성공</string>
-    <string name="app_profile_template_sync">온라인 템플레이트 동기화</string>
     <string name="app_profile_template_save_failed">템플레이트 저장 실패</string>
     <string name="app_profile_template_import_empty">클립보드가 비었습니다!</string>
     <string name="module_changelog_failed">업데이트 내역 가져오기 실패: %s</string>

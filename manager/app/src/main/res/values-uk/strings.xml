@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Експортувати в буфер обміну</string>
     <string name="app_profile_template_export_empty">Не знайдено локальних шаблонів для експорту!</string>
     <string name="app_profile_template_import_success">Імпортовано успішно</string>
-    <string name="app_profile_template_sync">Синхронізувати онлайн-шаблони</string>
     <string name="app_profile_template_save_failed">Не вдалося зберегти шаблон</string>
     <string name="app_profile_template_import_empty">Буфер обміну порожній!</string>
     <string name="module_changelog_failed">Не вдалося завантажити список змін: %s</string>

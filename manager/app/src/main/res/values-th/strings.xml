@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">ส่งออกไปยังคลิปบอร์ด</string>
     <string name="app_profile_template_export_empty">ไม่พบเทมเพลตในเครื่องที่จะส่งออก!</string>
     <string name="app_profile_template_import_success">นำเข้าเสร็จสิ้น</string>
-    <string name="app_profile_template_sync">ซิงค์เทมเพลตออนไลน์</string>
     <string name="app_profile_template_save_failed">ไม่สามารถบันทึกเทมเพลต</string>
     <string name="app_profile_template_import_empty">คลิปบอร์ดว่างเปล่า!</string>
     <string name="module_changelog_failed">ดึงข้อมูลบันทึกการเปลี่ยนแปลงล้มเหลว: %s</string>

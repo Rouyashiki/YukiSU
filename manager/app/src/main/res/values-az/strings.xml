@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Mübadilə buferinə ixrac et</string>
     <string name="app_profile_template_export_empty">İxrac üçün yerli şablon tapılmadı!</string>
     <string name="app_profile_template_import_success">Uğurla idxal edildi</string>
-    <string name="app_profile_template_sync">Onlayn şablonları sinxronlaşdır</string>
     <string name="app_profile_template_save_failed">Şablon yadda saxlanıla bilmədi</string>
     <string name="app_profile_template_import_empty">Mübadilə buferi boşdur!</string>
     <string name="module_changelog_failed">Dəyişiklik jurnalı alına bilmədi: %s</string>

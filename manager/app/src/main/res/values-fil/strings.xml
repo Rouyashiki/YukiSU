@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">I-export sa clipboard</string>
     <string name="app_profile_template_export_empty">Walang mahanap na local template na ie-export!</string>
     <string name="app_profile_template_import_success">Matagumpay na na-import</string>
-    <string name="app_profile_template_sync">I-sync ang mga online template</string>
     <string name="app_profile_template_save_failed">Nabigong i-save ang template</string>
     <string name="app_profile_template_import_empty">Walang laman ang clipboard!</string>
     <string name="module_changelog_failed">Nabigong kunin ang changelog: %s</string>

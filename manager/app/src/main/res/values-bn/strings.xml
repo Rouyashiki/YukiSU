@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">ক্লিপবোর্ডে রপ্তানি করুন</string>
     <string name="app_profile_template_export_empty">রপ্তানি করার জন্য স্থানীয় টেমপ্লেট খুঁজে পাওয়া যায়নি!</string>
     <string name="app_profile_template_import_success">সফলভাবে আমদানি করা হয়েছে</string>
-    <string name="app_profile_template_sync">অনলাইন টেমপ্লেট সিঙ্ক করুন</string>
     <string name="app_profile_template_save_failed">টেমপ্লেট সংরক্ষণ করতে ব্যর্থ</string>
     <string name="app_profile_template_import_empty">ক্লিপবোর্ড খালি!</string>
     <string name="module_changelog_failed">পরিবর্তন লগ আনতে ব্যর্থ: %s</string>

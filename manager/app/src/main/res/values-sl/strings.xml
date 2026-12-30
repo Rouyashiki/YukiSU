@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Izvoz v odložišče</string>
     <string name="app_profile_template_export_empty">Lokalna predloga za izvoz ni bila najdena!</string>
     <string name="app_profile_template_import_success">Uvoz uspešen</string>
-    <string name="app_profile_template_sync">Sinhroniziraj predloge iz spleta</string>
     <string name="app_profile_template_save_failed">Napaka pri shranjevanju predloge</string>
     <string name="app_profile_template_import_empty">Odložišče je prazno!</string>
     <string name="module_changelog_failed">Napaka pri pridobivanju dnevnika sprememb: %s</string>

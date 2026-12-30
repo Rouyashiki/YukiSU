@@ -14,7 +14,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -89,9 +88,6 @@ fun AppProfileTemplateScreen(
             }
             TopBar(
                 onBack = dropUnlessResumed { navigator.popBackStack() },
-                onSync = {
-                    scope.launch { viewModel.fetchTemplates(true) }
-                },
                 onImport = {
                     scope.launch {
                         val clipboardText = clipboardManager?.primaryClip?.getItemAt(0)?.text?.toString()
@@ -239,7 +235,6 @@ private fun TemplateItem(
 @Composable
 private fun TopBar(
     onBack: () -> Unit,
-    onSync: () -> Unit = {},
     onImport: () -> Unit = {},
     onExport: () -> Unit = {},
     scrollBehavior: TopAppBarScrollBehavior? = null
@@ -258,13 +253,6 @@ private fun TopBar(
         }
     }
     val actions: @Composable RowScope.() -> Unit = {
-        IconButton(onClick = onSync) {
-            YukiIcon(
-                Icons.Filled.Sync,
-                contentDescription = stringResource(id = R.string.app_profile_template_sync)
-            )
-        }
-
         var showDropdown by remember { mutableStateOf(false) }
         Box {
             IconButton(onClick = { showDropdown = true }) {

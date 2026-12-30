@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Export în clipboard</string>
     <string name="app_profile_template_export_empty">Nu există șabloane locale de exportat!</string>
     <string name="app_profile_template_import_success">Importat cu succes</string>
-    <string name="app_profile_template_sync">Sincronizează șabloanele online</string>
     <string name="app_profile_template_save_failed">Nu s-a salvat șablonul</string>
     <string name="app_profile_template_import_empty">Clipboard-ul este gol!</string>
     <string name="module_changelog_failed">Preluarea jurnalului de modificări a eșuat: %s</string>

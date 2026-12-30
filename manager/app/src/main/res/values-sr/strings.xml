@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Извези у међуспремник</string>
     <string name="app_profile_template_export_empty">Није могуће пронаћи локални шаблон за извоз!</string>
     <string name="app_profile_template_import_success">Увезено је успешно</string>
-    <string name="app_profile_template_sync">Синхронизујте онлајн шаблоне</string>
     <string name="app_profile_template_save_failed">Чување шаблона није успело</string>
     <string name="app_profile_template_import_empty">Међуспремник је празан!</string>
     <string name="module_changelog_failed">Преузимање евиденције промена није успело: %s</string>

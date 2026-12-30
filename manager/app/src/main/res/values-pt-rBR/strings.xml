@@ -104,7 +104,6 @@
     <string name="app_profile_export_to_clipboard">Exportar para a área de transferência</string>
     <string name="app_profile_template_export_empty">Não foi possível encontrar o modelo local para exportar!</string>
     <string name="app_profile_template_import_success">Importado com sucesso</string>
-    <string name="app_profile_template_sync">Sincronizar modelos online</string>
     <string name="app_profile_template_save_failed">Falha ao salvar o modelo</string>
     <string name="app_profile_template_import_empty">A área de transferência está vazia!</string>
     <string name="module_changelog_failed">Falha ao buscar o registro de alterações: %s</string>

@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Xuất vào Bộ nhớ tạm</string>
     <string name="app_profile_template_export_empty">Không tìm thấy mẫu cục bộ để xuất!</string>
     <string name="app_profile_template_import_success">Đã nhập thành công</string>
-    <string name="app_profile_template_sync">Đồng bộ hoá các mẫu trực tuyến</string>
     <string name="app_profile_template_save_failed">Lưu mẫu thất bại</string>
     <string name="app_profile_template_import_empty">Bộ nhớ tạm đang trống!</string>
     <string name="module_changelog_failed">Lấy changelog thất bại: %s</string>

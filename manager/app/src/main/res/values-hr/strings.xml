@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Izvezi u međuspremnik</string>
     <string name="app_profile_template_export_empty">Nije moguće pronaći lokalni predložak za izvoz!</string>
     <string name="app_profile_template_import_success">Uspješno uvezeno</string>
-    <string name="app_profile_template_sync">Sinkroniziraj mrežne predloške</string>
     <string name="app_profile_template_save_failed">Spremanje predloška nije uspjelo</string>
     <string name="app_profile_template_import_empty">Međuspremnik je prazan!</string>
     <string name="module_changelog_failed">Dohvaćanje zapisnika promjena nije uspjelo: %s</string>

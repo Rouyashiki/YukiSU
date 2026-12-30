@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">خروج به کلیپ‌بورد</string>
     <string name="app_profile_template_export_empty">قالب محلی برای خروجی گرفتن یافت نشد!</string>
     <string name="app_profile_template_import_success">با موفقیت وارد شد</string>
-    <string name="app_profile_template_sync">همگام‌سازی قالب‌های آنلاین</string>
     <string name="app_profile_template_save_failed">ذخیره قالب انجام نشد</string>
     <string name="app_profile_template_import_empty">کلیپ‌بورد خالی است!</string>
     <string name="module_changelog_failed">دریافت تغییرات انجام نشد: %s</string>

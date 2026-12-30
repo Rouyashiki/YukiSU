@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">Esporta negli appunti</string>
     <string name="app_profile_template_export_empty">Impossibile trovare un modello locale da esportare!</string>
     <string name="app_profile_template_import_success">Importato con successo</string>
-    <string name="app_profile_template_sync">Sincronizza i modelli remoti</string>
     <string name="app_profile_template_save_failed">Impossibile salvare il modello</string>
     <string name="app_profile_template_import_empty">Gli appunti sono vuoti!</string>
     <string name="module_changelog_failed">Impossibile reperire il changelog: %s</string>

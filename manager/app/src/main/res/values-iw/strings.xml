@@ -102,7 +102,6 @@
     <string name="app_profile_export_to_clipboard">ייצא ללוח</string>
     <string name="app_profile_template_export_empty">לא נמצאה תבנית מקומית לייצוא!</string>
     <string name="app_profile_template_import_success">היובא בהצלחה</string>
-    <string name="app_profile_template_sync">סנכרן תבניות מקוונות</string>
     <string name="app_profile_template_save_failed">שמירת התבנית נכשלה</string>
     <string name="app_profile_template_import_empty">הלוח ריק!</string>
     <string name="module_changelog_failed">שליפת יומן השינויים נכשלה: %s</string>
