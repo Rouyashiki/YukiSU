@@ -40,8 +40,6 @@ import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
@@ -83,7 +81,11 @@ import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.AnimatedFab
 import org.rouyashiki.yukisu.ui.component.ConfirmResult
 import org.rouyashiki.yukisu.ui.component.SearchAppBar
+import org.rouyashiki.yukisu.ui.component.YukiDropdownMenu
+import org.rouyashiki.yukisu.ui.component.YukiExposedDropdownMenu
+import org.rouyashiki.yukisu.ui.component.YukiExposedSelectableMenuItem
 import org.rouyashiki.yukisu.ui.component.YukiIcon
+import org.rouyashiki.yukisu.ui.component.YukiMenuIcon
 import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.motion.YukiExpandArrow
 import org.rouyashiki.yukisu.ui.component.YukiPullToRefreshBox
@@ -657,47 +659,52 @@ private fun PluginCard(
                             contentDescription = stringResource(R.string.plugin_more_options),
                         )
                     }
-                    DropdownMenu(
+                    YukiDropdownMenu(
                         expanded = showMenu,
                         onDismissRequest = { showMenu = false },
                     ) {
                         if (plugin.hasAction || plugin.actionUnknown) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.plugin_action)) },
-                                leadingIcon = {
-                                    YukiIcon(Icons.Outlined.PlayArrow, contentDescription = null)
-                                },
-                                enabled = canRunActions && !operationInProgress,
+                            group {
+                                item(
+                                    text = { Text(stringResource(R.string.plugin_action)) },
+                                    leadingIcon = { YukiMenuIcon(Icons.Outlined.PlayArrow) },
+                                    enabled = canRunActions && !operationInProgress,
+                                    onClick = {
+                                        showMenu = false
+                                        onAction()
+                                    },
+                                )
+                            }
+                        }
+                        group {
+                            item(
+                                text = { Text(stringResource(R.string.plugin_log_view)) },
+                                leadingIcon = { YukiMenuIcon(Icons.Outlined.Description) },
                                 onClick = {
                                     showMenu = false
-                                    onAction()
+                                    onViewLog()
+                                },
+                            )
+                            item(
+                                text = { Text(stringResource(R.string.plugin_log_clear)) },
+                                leadingIcon = { YukiMenuIcon(Icons.Filled.DeleteSweep) },
+                                onClick = {
+                                    showMenu = false
+                                    onClearLog()
                                 },
                             )
                         }
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.plugin_log_view)) },
-                            leadingIcon = { YukiIcon(Icons.Outlined.Description, contentDescription = null) },
-                            onClick = {
-                                showMenu = false
-                                onViewLog()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.plugin_log_clear)) },
-                            leadingIcon = { YukiIcon(Icons.Filled.DeleteSweep, contentDescription = null) },
-                            onClick = {
-                                showMenu = false
-                                onClearLog()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.plugin_uninstall)) },
-                            leadingIcon = { YukiIcon(Icons.Outlined.Delete, contentDescription = null) },
-                            onClick = {
-                                showMenu = false
-                                onUninstall()
-                            },
-                        )
+                        group {
+                            item(
+                                text = { Text(stringResource(R.string.plugin_uninstall)) },
+                                leadingIcon = { YukiMenuIcon(Icons.Outlined.Delete) },
+                                destructive = true,
+                                onClick = {
+                                    showMenu = false
+                                    onUninstall()
+                                },
+                            )
+                        }
                     }
                 }
                 YukiSwitch(
@@ -916,12 +923,16 @@ internal fun PluginConfigDialog(
                                         YukiExpandArrow(expanded = expanded)
                                     },
                                 )
-                                DropdownMenu(
+                                val selectedOption = values[field.key] ?: field.default
+                                YukiExposedDropdownMenu(
                                     expanded = expanded,
                                     onDismissRequest = { expanded = false },
                                 ) {
-                                    field.options.forEach { option ->
-                                        DropdownMenuItem(
+                                    field.options.forEachIndexed { index, option ->
+                                        YukiExposedSelectableMenuItem(
+                                            selected = option == selectedOption,
+                                            index = index,
+                                            count = field.options.size,
                                             text = { Text(option) },
                                             onClick = {
                                                 resets.remove(field.key)

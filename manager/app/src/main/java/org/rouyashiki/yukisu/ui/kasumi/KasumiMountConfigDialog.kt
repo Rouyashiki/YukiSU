@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import org.rouyashiki.yukisu.R
+import org.rouyashiki.yukisu.ui.component.YukiDropdownMenu
 import org.rouyashiki.yukisu.ui.component.YukiIcon
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
 import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
@@ -224,18 +225,21 @@ internal fun KasumiMountConfigDialog(
                                     Text(modeLabels[newMode] ?: newMode)
                                     YukiExpandArrow(modeExpanded && rulesExpanded)
                                 }
-                                DropdownMenu(
+                                YukiDropdownMenu(
                                     expanded = modeExpanded && rulesExpanded,
-                                    onDismissRequest = { modeExpanded = false }
+                                    onDismissRequest = { modeExpanded = false },
                                 ) {
-                                    selectableModes.filter { it != "auto" || newMode == "auto" }.forEach { mode ->
-                                        DropdownMenuItem(
-                                            text = { Text(modeLabels[mode] ?: mode) },
-                                            onClick = {
-                                                newMode = mode
-                                                modeExpanded = false
-                                            }
-                                        )
+                                    group {
+                                        selectableModes.filter { it != "auto" || newMode == "auto" }.forEach { mode ->
+                                            selectableItem(
+                                                selected = mode == newMode,
+                                                text = { Text(modeLabels[mode] ?: mode) },
+                                                onClick = {
+                                                    newMode = mode
+                                                    modeExpanded = false
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }

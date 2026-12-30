@@ -4,6 +4,7 @@ import org.rouyashiki.yukisu.ui.motion.yukiExpansionSemantics
 import org.rouyashiki.yukisu.ui.motion.YukiExpandableContent
 import org.rouyashiki.yukisu.ui.motion.YukiExpandArrow
 import org.rouyashiki.yukisu.ui.component.rememberYukiTopAppBarScrollBehavior
+import org.rouyashiki.yukisu.ui.component.YukiDropdownMenu
 import org.rouyashiki.yukisu.ui.component.YukiLargeTopAppBar
 import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import androidx.compose.foundation.horizontalScroll
@@ -99,12 +100,18 @@ internal fun ScriptRunContent(state: ScriptRunUiState, actions: ScriptRunActions
                                             OutlinedButton(onClick = { expanded = true }) {
                                                 Text(param.options.firstOrNull { it.value == value }?.let { it.label ?: it.value } ?: value)
                                             }
-                                            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                                                param.options.forEach { option ->
-                                                    DropdownMenuItem(
-                                                        text = { Text(option.label ?: option.value) },
-                                                        onClick = { expanded = false; actions.onValueChange(param.key, option.value) },
-                                                    )
+                                            YukiDropdownMenu(
+                                                expanded = expanded,
+                                                onDismissRequest = { expanded = false },
+                                            ) {
+                                                group {
+                                                    param.options.forEach { option ->
+                                                        selectableItem(
+                                                            selected = option.value == value,
+                                                            text = { Text(option.label ?: option.value) },
+                                                            onClick = { expanded = false; actions.onValueChange(param.key, option.value) },
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }

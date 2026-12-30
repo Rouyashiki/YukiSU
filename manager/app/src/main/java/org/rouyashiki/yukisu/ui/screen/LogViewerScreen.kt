@@ -513,13 +513,15 @@ private fun LogControlPanel(
                                 YukiExpandArrow(expanded = fileSelectorVisible)
                             }
                         )
-                        ExposedDropdownMenu(
+                        YukiExposedDropdownMenu(
                             expanded = fileSelectorVisible,
                             onDismissRequest = { fileSelectorExpanded = false },
-                            modifier = Modifier.clickHapticFeedback(),
                         ) {
                             logSources.forEachIndexed { index, source ->
-                                DropdownMenuItem(
+                                YukiExposedSelectableMenuItem(
+                                    selected = source.path == selectedSource.path,
+                                    index = index,
+                                    count = logSources.size,
                                     text = {
                                         Text(
                                             if (index == 0) {
@@ -532,7 +534,7 @@ private fun LogControlPanel(
                                     onClick = {
                                         fileSelectorExpanded = false
                                         onLogSourceSelected(source.path)
-                                    }
+                                    },
                                 )
                             }
                         }

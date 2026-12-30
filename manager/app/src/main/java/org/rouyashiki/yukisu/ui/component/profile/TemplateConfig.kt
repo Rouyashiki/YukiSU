@@ -11,10 +11,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import org.rouyashiki.yukisu.Natives
 import org.rouyashiki.yukisu.R
+import org.rouyashiki.yukisu.ui.component.YukiExposedDropdownMenu
+import org.rouyashiki.yukisu.ui.component.YukiExposedSelectableMenuItem
 import org.rouyashiki.yukisu.ui.component.YukiIcon
 import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.motion.YukiExpandArrow
-import org.rouyashiki.yukisu.ui.component.clickHapticFeedback
 import org.rouyashiki.yukisu.ui.util.listAppProfileTemplates
 import org.rouyashiki.yukisu.ui.util.setSepolicy
 import org.rouyashiki.yukisu.ui.viewmodel.getTemplateInfoById
@@ -63,18 +64,21 @@ fun TemplateConfig(
                     }
                 },
             )
-            if (profileTemplates.isEmpty()) {
+            val resolvedTemplates = profileTemplates.mapNotNull { tid ->
+                getTemplateInfoById(tid)?.let { tid to it }
+            }
+            if (resolvedTemplates.isEmpty()) {
                 return@ExposedDropdownMenuBox
             }
-            ExposedDropdownMenu(
+            YukiExposedDropdownMenu(
                 expanded = expanded,
                 onDismissRequest = { expanded = false },
-                modifier = Modifier.clickHapticFeedback(),
             ) {
-                profileTemplates.forEach { tid ->
-                    val templateInfo =
-                        getTemplateInfoById(tid) ?: return@forEach
-                    DropdownMenuItem(
+                resolvedTemplates.forEachIndexed { index, (tid, templateInfo) ->
+                    YukiExposedSelectableMenuItem(
+                        selected = tid == template,
+                        index = index,
+                        count = resolvedTemplates.size,
                         text = { Text(tid) },
                         onClick = {
                             template = tid
@@ -95,13 +99,13 @@ fun TemplateConfig(
                             }
                             expanded = false
                         },
-                        trailingIcon = {
+                        trailingContent = {
                             IconButton(onClick = {
                                 onViewTemplate(tid)
                             }) {
                                 YukiIcon(Icons.AutoMirrored.Filled.NavigateNext, null)
                             }
-                        }
+                        },
                     )
                 }
             }

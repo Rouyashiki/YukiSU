@@ -54,7 +54,7 @@ import org.rouyashiki.yukisu.ui.component.ConfirmResult
 import org.rouyashiki.yukisu.ui.component.SwitchItem
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
 import org.rouyashiki.yukisu.ui.component.YukiIcon
-import org.rouyashiki.yukisu.ui.component.clickHapticFeedback
+import org.rouyashiki.yukisu.ui.component.YukiDropdownMenu
 import org.rouyashiki.yukisu.ui.component.rememberConfirmDialog
 import org.rouyashiki.yukisu.ui.component.profile.AppProfileConfig
 import org.rouyashiki.yukisu.ui.component.profile.RootProfileConfig
@@ -813,52 +813,39 @@ private fun AppMenuBox(
             (touchPoint.x.toDp()) to (-touchPoint.y.toDp())
         }
 
-        DropdownMenu(
+        YukiDropdownMenu(
             expanded = expanded,
-            modifier = Modifier.clickHapticFeedback(),
             offset = DpOffset(offsetX, offsetY),
-            onDismissRequest = {
-                expanded = false
-            }
+            onDismissRequest = { expanded = false },
         ) {
-            AppMenuOption(
-                text = stringResource(id = R.string.launch_app),
-                onClick = {
-                    expanded = false
-                    launchApp(packageName, userId)
-                }
-            )
-
-            AppMenuOption(
-                text = stringResource(id = R.string.force_stop_app),
-                onClick = {
-                    expanded = false
-                    forceStopApp(packageName, userId)
-                }
-            )
-
-            AppMenuOption(
-                text = stringResource(id = R.string.restart_app),
-                onClick = {
-                    expanded = false
-                    restartApp(packageName, userId)
-                }
-            )
+            group {
+                item(
+                    text = { Text(stringResource(id = R.string.launch_app)) },
+                    onClick = {
+                        expanded = false
+                        launchApp(packageName, userId)
+                    },
+                )
+            }
+            group {
+                item(
+                    text = { Text(stringResource(id = R.string.force_stop_app)) },
+                    destructive = true,
+                    onClick = {
+                        expanded = false
+                        forceStopApp(packageName, userId)
+                    },
+                )
+                item(
+                    text = { Text(stringResource(id = R.string.restart_app)) },
+                    onClick = {
+                        expanded = false
+                        restartApp(packageName, userId)
+                    },
+                )
+            }
         }
     }
-}
-
-@Composable
-private fun AppMenuOption(text: String, onClick: () -> Unit) {
-    DropdownMenuItem(
-        text = {
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodyMedium
-            )
-        },
-        onClick = onClick
-    )
 }
 
 @Preview

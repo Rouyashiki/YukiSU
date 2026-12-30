@@ -26,6 +26,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.rouyashiki.yukisu.ui.util.SnackbarController
 import org.rouyashiki.yukisu.R
+import org.rouyashiki.yukisu.ui.component.YukiExposedDropdownMenu
+import org.rouyashiki.yukisu.ui.component.YukiExposedSelectableMenuItem
 import org.rouyashiki.yukisu.ui.component.YukiIcon
 import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.motion.YukiExpandableContent
@@ -199,9 +201,16 @@ internal fun ConfigChoice(title: String, value: String, values: List<String>, en
             YukiOutlinedTextField(value = labels[value] ?: value, onValueChange = {}, readOnly = true, enabled = enabled,
                 modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
                 trailingIcon = { YukiExpandArrow(expanded && enabled) })
-            ExposedDropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
-                values.forEach { choice -> DropdownMenuItem(text = { Text(labels[choice] ?: choice) },
-                    onClick = { expanded = false; selected(choice) }) }
+            YukiExposedDropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
+                values.forEachIndexed { index, choice ->
+                    YukiExposedSelectableMenuItem(
+                        selected = choice == value,
+                        index = index,
+                        count = values.size,
+                        text = { Text(labels[choice] ?: choice) },
+                        onClick = { expanded = false; selected(choice) },
+                    )
+                }
             }
         }
     }

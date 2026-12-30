@@ -40,7 +40,7 @@ import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.Natives
 import org.rouyashiki.yukisu.ui.component.YukiIcon
 import org.rouyashiki.yukisu.ui.component.YukiPullToRefreshBox
-import org.rouyashiki.yukisu.ui.component.clickHapticFeedback
+import org.rouyashiki.yukisu.ui.component.YukiDropdownMenu
 import org.rouyashiki.yukisu.ui.theme.CardStyleProvider.getTopAppBarColors
 import org.rouyashiki.yukisu.ui.theme.CardConfig.cardAlpha
 import org.rouyashiki.yukisu.ui.theme.ExpressiveListGroupMinHeight
@@ -266,27 +266,34 @@ private fun TopBar(
         }
 
         var showDropdown by remember { mutableStateOf(false) }
-        IconButton(onClick = { showDropdown = true }) {
-            YukiIcon(
-                imageVector = Icons.Filled.Archive,
-                contentDescription = stringResource(id = R.string.app_profile_import_export)
-            )
+        Box {
+            IconButton(onClick = { showDropdown = true }) {
+                YukiIcon(
+                    imageVector = Icons.Filled.Archive,
+                    contentDescription = stringResource(id = R.string.app_profile_import_export)
+                )
+            }
 
-            DropdownMenu(expanded = showDropdown, onDismissRequest = {
-                showDropdown = false
-            }, modifier = Modifier.clickHapticFeedback()) {
-                DropdownMenuItem(text = {
-                    Text(stringResource(id = R.string.app_profile_import_from_clipboard))
-                }, onClick = {
-                    onImport()
-                    showDropdown = false
-                })
-                DropdownMenuItem(text = {
-                    Text(stringResource(id = R.string.app_profile_export_to_clipboard))
-                }, onClick = {
-                    onExport()
-                    showDropdown = false
-                })
+            YukiDropdownMenu(
+                expanded = showDropdown,
+                onDismissRequest = { showDropdown = false },
+            ) {
+                group {
+                    item(
+                        text = { Text(stringResource(id = R.string.app_profile_import_from_clipboard)) },
+                        onClick = {
+                            onImport()
+                            showDropdown = false
+                        },
+                    )
+                    item(
+                        text = { Text(stringResource(id = R.string.app_profile_export_to_clipboard)) },
+                        onClick = {
+                            onExport()
+                            showDropdown = false
+                        },
+                    )
+                }
             }
         }
     }

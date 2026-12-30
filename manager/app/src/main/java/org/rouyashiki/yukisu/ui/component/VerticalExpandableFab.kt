@@ -220,16 +220,29 @@ fun VerticalExpandableFab(
                     }
                 }
                 if (compactMenu) {
-                    DropdownMenu(expanded = isExpanded, onDismissRequest = closeMenu) {
-                        menuItems.forEach { menuItem ->
-                            DropdownMenuItem(
-                                text = { Text(stringResource(menuItem.labelRes)) },
-                                leadingIcon = { YukiIcon(menuItem.icon, null) },
-                                onClick = {
-                                    closeMenu()
-                                    menuItem.onClick()
-                                },
-                            )
+                    YukiDropdownMenu(expanded = isExpanded, onDismissRequest = closeMenu) {
+                        group {
+                            menuItems.forEach { menuItem ->
+                                val tint = menuItem.color.takeUnless {
+                                    it == Color.Unspecified || it == Color.Gray
+                                }
+                                item(
+                                    text = { Text(stringResource(menuItem.labelRes)) },
+                                    leadingIcon = { YukiMenuIcon(menuItem.icon) },
+                                    colors = tint?.let {
+                                        {
+                                            MenuDefaults.itemColors(
+                                                textColor = it,
+                                                leadingIconColor = it,
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        closeMenu()
+                                        menuItem.onClick()
+                                    },
+                                )
+                            }
                         }
                     }
                 }

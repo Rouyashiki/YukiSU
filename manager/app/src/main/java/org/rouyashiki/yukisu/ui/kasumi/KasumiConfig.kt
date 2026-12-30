@@ -51,7 +51,9 @@ import org.rouyashiki.yukisu.ui.util.SnackbarController
 import org.rouyashiki.yukisu.ui.util.refreshSoftRebootStatus
 import org.rouyashiki.yukisu.ui.util.rememberSnackbarController
 import org.rouyashiki.yukisu.R
+import org.rouyashiki.yukisu.ui.component.YukiDropdownMenu
 import org.rouyashiki.yukisu.ui.component.YukiIcon
+import org.rouyashiki.yukisu.ui.component.YukiMenuIcon
 import org.rouyashiki.yukisu.ui.component.YukiAlertDialog
 import org.rouyashiki.yukisu.ui.component.YukiOutlinedTextField
 import org.rouyashiki.yukisu.ui.motion.LocalYukiMotion
@@ -1270,18 +1272,21 @@ internal fun LogsTab(
                                 )
                                 YukiExpandArrow(sourceExpanded && !searchExpanded, Modifier.size(18.dp))
                             }
-                            DropdownMenu(expanded = sourceExpanded && !searchExpanded, onDismissRequest = { sourceExpanded = false }) {
-                                listOf(false, true).forEach { kernel ->
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(if (kernel) R.string.kasumi_logs_kernel else R.string.kasumi_logs_daemon)) },
-                                        trailingIcon = {
-                                            if (showKernelLog == kernel) YukiIcon(Icons.Filled.Check, null)
-                                        },
-                                        onClick = {
-                                            sourceExpanded = false
-                                            if (showKernelLog != kernel) onToggleLogType()
-                                        },
-                                    )
+                            YukiDropdownMenu(
+                                expanded = sourceExpanded && !searchExpanded,
+                                onDismissRequest = { sourceExpanded = false },
+                            ) {
+                                group {
+                                    listOf(false, true).forEach { kernel ->
+                                        selectableItem(
+                                            selected = showKernelLog == kernel,
+                                            text = { Text(stringResource(if (kernel) R.string.kasumi_logs_kernel else R.string.kasumi_logs_daemon)) },
+                                            onClick = {
+                                                sourceExpanded = false
+                                                if (showKernelLog != kernel) onToggleLogType()
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1303,75 +1308,74 @@ internal fun LogsTab(
                         tint = if (selectedLogLevels.isEmpty()) LocalContentColor.current else MaterialTheme.colorScheme.primary,
                     )
                 }
-                DropdownMenu(
+                YukiDropdownMenu(
                     expanded = filterExpanded,
                     onDismissRequest = { filterExpanded = false },
                     modifier = Modifier.widthIn(min = 180.dp)
                 ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.kasumi_logs_copy)) },
-                        leadingIcon = { YukiIcon(Icons.Filled.ContentCopy, null) },
-                        onClick = {
-                            filterExpanded = false
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                            val clip = android.content.ClipData.newPlainText("Kasumi Log", filteredLogContent)
-                            clipboard.setPrimaryClip(clip)
-                            coroutineScope.launchUi(snackbarHostState) {
-                                snackbarHostState.showSnackbar(resources.getString(R.string.kasumi_logs_copy_success))
-                            }
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.kasumi_logs_clear)) },
-                        leadingIcon = { YukiIcon(Icons.Filled.Delete, null) },
-                        enabled = !showKernelLog,
-                        onClick = { filterExpanded = false; clearConfirm = true },
-                    )
-                    HorizontalDivider()
-                    Column(
-                        modifier = Modifier.padding(vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            stringResource(R.string.kasumi_logs_filter),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                        )
-                        FilterChip(
-                            selected = selectedLogLevels.isEmpty(),
+                    group {
+                        item(
+                            text = { Text(stringResource(R.string.kasumi_logs_copy)) },
+                            leadingIcon = { YukiMenuIcon(Icons.Filled.ContentCopy) },
                             onClick = {
-                                selectedLogLevels = emptySet()
                                 filterExpanded = false
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                val clip = android.content.ClipData.newPlainText("Kasumi Log", filteredLogContent)
+                                clipboard.setPrimaryClip(clip)
+                                coroutineScope.launchUi(snackbarHostState) {
+                                    snackbarHostState.showSnackbar(resources.getString(R.string.kasumi_logs_copy_success))
+                                }
                             },
-                            label = { Text(stringResource(R.string.kasumi_logs_filter_all)) },
-                            modifier = Modifier.padding(horizontal = 12.dp)
                         )
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                        FlowRow(
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        item(
+                            text = { Text(stringResource(R.string.kasumi_logs_clear)) },
+                            leadingIcon = { YukiMenuIcon(Icons.Filled.Delete) },
+                            enabled = !showKernelLog,
+                            destructive = true,
+                            onClick = { filterExpanded = false; clearConfirm = true },
+                        )
+                    }
+                    customGroup {
+                        MenuDefaults.DropdownMenuGroupLabel {
+                            Text(stringResource(R.string.kasumi_logs_filter))
+                        }
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            LogLevel.entries.forEach { level ->
-                                FilterChip(
-                                    selected = level in selectedLogLevels,
-                                    onClick = {
-                                        selectedLogLevels = if (level in selectedLogLevels) {
-                                            selectedLogLevels - level
-                                        } else {
-                                            selectedLogLevels + level
+                            FilterChip(
+                                selected = selectedLogLevels.isEmpty(),
+                                onClick = {
+                                    selectedLogLevels = emptySet()
+                                    filterExpanded = false
+                                },
+                                label = { Text(stringResource(R.string.kasumi_logs_filter_all)) },
+                            )
+                            HorizontalDivider()
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                LogLevel.entries.forEach { level ->
+                                    FilterChip(
+                                        selected = level in selectedLogLevels,
+                                        onClick = {
+                                            selectedLogLevels = if (level in selectedLogLevels) {
+                                                selectedLogLevels - level
+                                            } else {
+                                                selectedLogLevels + level
+                                            }
+                                        },
+                                        label = { Text(stringResource(level.displayNameRes)) },
+                                        leadingIcon = {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .background(level.color, shape = RoundedCornerShape(4.dp))
+                                            )
                                         }
-                                    },
-                                    label = { Text(stringResource(level.displayNameRes)) },
-                                    leadingIcon = {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .background(level.color, shape = RoundedCornerShape(4.dp))
-                                        )
-                                    }
-                                )
+                                    )
+                                }
                             }
                         }
                     }
