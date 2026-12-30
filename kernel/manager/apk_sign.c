@@ -33,7 +33,6 @@ struct sdesc {
 
 static apk_sign_key_t apk_sign_keys[] = {
     {EXPECTED_SIZE, EXPECTED_HASH, APK_SIGN_FLAG_TRUSTED, "YukiSU"},
-    {LEGACY_SIZE, LEGACY_HASH, APK_SIGN_FLAG_TRUSTED, "YukiSU (legacy)"},
     {PRESET_SIZE_OFFICIAL, PRESET_HASH_OFFICIAL, 0, "KernelSU"},
     {PRESET_SIZE_MKSU, PRESET_HASH_MKSU, 0, "MKSU"},
     {PRESET_SIZE_RKSU, PRESET_HASH_RKSU, 0, "RKSU"},
@@ -43,6 +42,8 @@ static apk_sign_key_t apk_sign_keys[] = {
     {PRESET_SIZE_KSUN, PRESET_HASH_KSUN, 0, "KernelSU-Next"},
     {PRESET_SIZE_XXKSU, PRESET_HASH_XXKSU, 0, "xxKSU"},
     {PRESET_SIZE_FINASU, PRESET_HASH_FINASU, 0, "FinaSU"},
+    {PRESET_SIZE_YUKISU_LEGACY, PRESET_HASH_YUKISU_LEGACY, 0,
+     "YukiSU (legacy)"},
 };
 
 static struct sdesc *init_sdesc(struct crypto_shash *alg)

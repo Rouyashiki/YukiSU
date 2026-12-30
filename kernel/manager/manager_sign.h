@@ -1,14 +1,10 @@
 #ifndef MANAGER_SIGN_H
 #define MANAGER_SIGN_H
 
-// Release manager signing certificates.
+// Release Manager of YukiSU
 #define EXPECTED_SIZE 0x2c6
 #define EXPECTED_HASH                                                          \
 	"45bd30fe301b6a6ff798e0ae930606d5f443c16f078a95ec9d82d326498ed1c3"
-
-#define LEGACY_SIZE 0x29c
-#define LEGACY_HASH                                                            \
-	"39559b380d4c0191eed81b7eba61533b6a2f247bc55bceba4259e983673f58b7"
 
 #define APK_SIGN_FLAG_TRUSTED 0x1
 
@@ -54,5 +50,9 @@ typedef struct {
 #define PRESET_SIZE_FINASU 0x2cc
 #define PRESET_HASH_FINASU                                                     \
 	"2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458"
+
+#define PRESET_SIZE_YUKISU_LEGACY 0x29c
+#define PRESET_HASH_YUKISU_LEGACY                                              \
+	"39559b380d4c0191eed81b7eba61533b6a2f247bc55bceba4259e983673f58b7"
 
 #endif /* MANAGER_SIGN_H */
