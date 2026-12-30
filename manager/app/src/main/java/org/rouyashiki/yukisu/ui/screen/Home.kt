@@ -20,7 +20,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -73,6 +72,7 @@ import org.rouyashiki.yukisu.integrity.KsudIntegrityStatus
 import org.rouyashiki.yukisu.magica.MagicaHelper
 import org.rouyashiki.yukisu.superkey.SuperKeyHelper
 import org.rouyashiki.yukisu.ui.MainActivity
+import org.rouyashiki.yukisu.ui.component.BoundedAutoScrollText
 import org.rouyashiki.yukisu.ui.component.KsuIsValid
 import org.rouyashiki.yukisu.ui.component.rememberConfirmDialog
 import org.rouyashiki.yukisu.ui.component.rememberLoadingDialog
@@ -1068,12 +1068,6 @@ private fun HomeInfoItem(
         repeatDelayMillis = 2_000,
         velocity = 18.dp,
     )
-    val contentScrollState = rememberScrollState()
-    LaunchedEffect(content, contentScrollable) {
-        if (contentScrollable) {
-            contentScrollState.scrollTo(0)
-        }
-    }
     val cardCorners = cardShape as? CornerBasedShape
     val compactCorners = compactShape as? CornerBasedShape
     val expressiveShape = when {
@@ -1141,23 +1135,28 @@ private fun HomeInfoItem(
                 softWrap = false,
                 overflow = TextOverflow.Clip,
             )
-            Text(
-                text = content,
-                modifier = if (contentScrollable) {
-                    Modifier.horizontalScroll(contentScrollState)
-                } else {
-                    marqueeModifier
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (contentColor == Color.Unspecified) {
-                    LocalContentColor.current
-                } else {
-                    contentColor
-                },
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Clip,
-            )
+            val resolvedContentColor = if (contentColor == Color.Unspecified) {
+                LocalContentColor.current
+            } else {
+                contentColor
+            }
+            if (contentScrollable) {
+                BoundedAutoScrollText(
+                    text = content,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = resolvedContentColor,
+                )
+            } else {
+                Text(
+                    text = content,
+                    modifier = marqueeModifier,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = resolvedContentColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Clip,
+                )
+            }
         }
         trailing?.invoke()
     }
