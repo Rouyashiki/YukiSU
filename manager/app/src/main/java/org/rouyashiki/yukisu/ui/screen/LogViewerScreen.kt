@@ -33,6 +33,7 @@ import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import org.rouyashiki.yukisu.R
 import org.rouyashiki.yukisu.ui.component.*
+import org.rouyashiki.yukisu.ui.theme.CardStyleProvider
 import org.rouyashiki.yukisu.ui.theme.CardStyleProvider.getTopAppBarColors
 import org.rouyashiki.yukisu.ui.theme.CardConfig
 import org.rouyashiki.yukisu.ui.theme.getCardColors
@@ -979,12 +980,11 @@ private fun LogViewerTopBar(
                 }
             },
             actions = {
-                IconButton(onClick = onSearchToggle) {
-                    Icon(
-                        imageVector = if (showSearchBar) Icons.Filled.SearchOff else Icons.Filled.Search,
-                        contentDescription = stringResource(R.string.log_viewer_search)
-                    )
-                }
+                YukiSearchToggleButton(
+                    checked = showSearchBar,
+                    onCheckedChange = { onSearchToggle() },
+                    searchContentDescription = stringResource(R.string.log_viewer_search),
+                )
                 IconButton(onClick = onRefresh) {
                     Icon(
                         imageVector = Icons.Filled.Refresh,
@@ -1006,35 +1006,15 @@ private fun LogViewerTopBar(
             scrollBehavior = scrollBehavior
         )
 
-        YukiExpandableContent(
+        YukiExpandableSearchBar(
             visible = showSearchBar,
-        ) {
-            YukiOutlinedTextField(
-                value = searchQuery,
-                onValueChange = onSearchQueryChange,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = SPACING_LARGE, vertical = SPACING_MEDIUM),
-                placeholder = { Text(stringResource(R.string.log_viewer_search_placeholder)) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = null
-                    )
-                },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { onSearchQueryChange("") }) {
-                            Icon(
-                                imageVector = Icons.Filled.Clear,
-                                contentDescription = stringResource(R.string.log_viewer_clear_search)
-                            )
-                        }
-                    }
-                },
-                singleLine = true
-            )
-        }
+            value = searchQuery,
+            onValueChange = onSearchQueryChange,
+            onClearClick = { onSearchQueryChange("") },
+            placeholder = { Text(stringResource(R.string.log_viewer_search_placeholder)) },
+            containerColor = CardStyleProvider.getBarColor(cardColor),
+            clearContentDescription = stringResource(R.string.log_viewer_clear_search),
+        )
     }
 }
 
