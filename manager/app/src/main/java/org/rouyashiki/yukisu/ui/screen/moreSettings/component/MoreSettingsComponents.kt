@@ -72,6 +72,7 @@ fun SettingItem(
     icon: ImageVector,
     title: String,
     subtitle: String? = null,
+    enabled: Boolean = true,
     groupPosition: MoreSettingsItemPosition = MoreSettingsItemPosition.Middle,
     onClick: () -> Unit,
     iconTint: Color = MaterialTheme.colorScheme.primary,
@@ -91,6 +92,7 @@ fun SettingItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.6f)
             .then(
                 Modifier
                     .padding(
@@ -104,7 +106,7 @@ fun SettingItem(
                             alpha = CardConfig.cardAlpha
                         )
                     )
-                    .clickable(onClick = onClick)
+                    .clickable(enabled = enabled, onClick = onClick)
             )
             .padding(horizontal = ManagerUi.CardPadding, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically

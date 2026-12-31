@@ -21,6 +21,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.rounded.DesignServices
+import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.getValue
@@ -286,6 +288,8 @@ internal fun AppearanceSettings(
             ThemeColorSelection(state = state)
         }
 
+        ColorStyleAndSpecSettings(state = state)
+
         SettingsDivider()
 
 
@@ -538,25 +542,83 @@ private fun ThemeColorSelection(state: MoreSettingsState) {
                 modifier = Modifier.padding(start = 8.dp)
             ) {
                 val theme = ThemeConfig.currentTheme
-                val isDark = isSystemInDarkTheme()
+                val isDark = ThemeConfig.forceDarkMode ?: isSystemInDarkTheme()
+                val seed = theme.seedColor?.toArgb()
+                val preview = remember(seed, isDark, ThemeConfig.paletteStyle, ThemeConfig.colorSpec) {
+                    seed?.let {
+                        dynamicPaletteColorScheme(
+                            seed = it,
+                            dark = isDark,
+                            style = ThemeConfig.paletteStyle,
+                            spec = ThemeConfig.colorSpec,
+                        )
+                    }
+                }
 
                 ColorCircle(
-                    color = if (isDark) theme.primaryDark else theme.primaryLight,
+                    color = preview?.primary ?: if (isDark) theme.primaryDark else theme.primaryLight,
                     isSelected = false,
                     modifier = Modifier.padding(horizontal = 2.dp)
                 )
                 ColorCircle(
-                    color = if (isDark) theme.secondaryDark else theme.secondaryLight,
+                    color = preview?.secondary ?: if (isDark) theme.secondaryDark else theme.secondaryLight,
                     isSelected = false,
                     modifier = Modifier.padding(horizontal = 2.dp)
                 )
                 ColorCircle(
-                    color = if (isDark) theme.tertiaryDark else theme.tertiaryLight,
+                    color = preview?.tertiary ?: if (isDark) theme.tertiaryDark else theme.tertiaryLight,
                     isSelected = false,
                     modifier = Modifier.padding(horizontal = 2.dp)
                 )
             }
         }
+    )
+}
+
+@Composable
+private fun ColorStyleAndSpecSettings(state: MoreSettingsState) {
+    val context = LocalContext.current
+    val supportsPaletteCustomization = resolveActiveColorSeed(context) != null
+    val currentStyle = ThemeConfig.paletteStyle
+    val availableSpecs = availableColorSpecsFor(currentStyle)
+    val effectiveSpec = ThemeConfig.colorSpec.effectiveFor(currentStyle)
+
+    SettingItem(
+        icon = Icons.Rounded.Style,
+        title = stringResource(R.string.settings_color_style),
+        subtitle = currentStyle.name,
+        enabled = supportsPaletteCustomization,
+        onClick = { state.showColorStyleDialog = true },
+        trailingContent = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 8.dp)
+            ) {
+                ColorCircle(
+                    color = MaterialTheme.colorScheme.primary,
+                    isSelected = false,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
+                ColorCircle(
+                    color = MaterialTheme.colorScheme.secondary,
+                    isSelected = false,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
+                ColorCircle(
+                    color = MaterialTheme.colorScheme.tertiary,
+                    isSelected = false,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
+            }
+        }
+    )
+
+    SettingItem(
+        icon = Icons.Rounded.DesignServices,
+        title = stringResource(R.string.settings_color_spec),
+        subtitle = effectiveSpec.name,
+        enabled = supportsPaletteCustomization && availableSpecs.size > 1,
+        onClick = { state.showColorSpecDialog = true },
     )
 }
 

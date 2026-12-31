@@ -31,6 +31,7 @@ import org.rouyashiki.yukisu.ui.util.DynamicManagerSettings
 import org.rouyashiki.yukisu.ui.util.*
 import org.rouyashiki.yukisu.ui.util.getRootShell
 import org.rouyashiki.yukisu.ui.util.isSELinuxEnforcing
+import com.materialkolor.dynamiccolor.ColorSpec
 import com.topjohnwu.superuser.ShellUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -145,6 +146,14 @@ class MoreSettingsHandlers(
 
     fun handleDynamicColorChange(enabled: Boolean) {
         context.saveDynamicColorState(enabled)
+    }
+
+    fun handleColorStyleChange(style: PaletteStyle) {
+        context.saveColorStyle(style)
+    }
+
+    fun handleColorSpecChange(spec: ColorSpec.SpecVersion) {
+        context.saveColorSpec(spec)
     }
 
     fun handleWallpaperColorsChange(enabled: Boolean) {

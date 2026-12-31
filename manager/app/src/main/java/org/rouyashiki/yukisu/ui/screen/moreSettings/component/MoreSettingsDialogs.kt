@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
@@ -18,6 +19,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
+import com.materialkolor.dynamiccolor.ColorSpec
 import com.maxkeppeker.sheets.core.models.base.Header
 import com.maxkeppeker.sheets.core.models.base.rememberUseCaseState
 import com.maxkeppeler.sheets.list.ListDialog
@@ -92,6 +94,26 @@ fun MoreSettingsDialogs(
                 state.showThemeColorDialog = false
             },
             onDismiss = { state.showThemeColorDialog = false }
+        )
+    }
+
+    if (state.showColorStyleDialog) {
+        ColorStyleDialog(
+            onStyleSelected = { style ->
+                handlers.handleColorStyleChange(style)
+                state.showColorStyleDialog = false
+            },
+            onDismiss = { state.showColorStyleDialog = false }
+        )
+    }
+
+    if (state.showColorSpecDialog) {
+        ColorSpecDialog(
+            onSpecSelected = { spec ->
+                handlers.handleColorSpecChange(spec)
+                state.showColorSpecDialog = false
+            },
+            onDismiss = { state.showColorSpecDialog = false }
         )
     }
 }
@@ -344,23 +366,34 @@ fun ThemeColorDialog(
                             .padding(vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val isDark = isSystemInDarkTheme()
+                        val isDark = ThemeConfig.forceDarkMode ?: isSystemInDarkTheme()
+                        val seed = theme.seedColor?.toArgb()
+                        val preview = remember(seed, isDark, ThemeConfig.paletteStyle, ThemeConfig.colorSpec) {
+                            seed?.let {
+                                dynamicPaletteColorScheme(
+                                    seed = it,
+                                    dark = isDark,
+                                    style = ThemeConfig.paletteStyle,
+                                    spec = ThemeConfig.colorSpec,
+                                )
+                            }
+                        }
                         Box(
                             modifier = Modifier.padding(end = 12.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 ColorCircle(
-                                    color = if (isDark) theme.primaryDark else theme.primaryLight,
+                                    color = preview?.primary ?: if (isDark) theme.primaryDark else theme.primaryLight,
                                     isSelected = false,
                                     modifier = Modifier.padding(horizontal = 2.dp)
                                 )
                                 ColorCircle(
-                                    color = if (isDark) theme.secondaryDark else theme.secondaryLight,
+                                    color = preview?.secondary ?: if (isDark) theme.secondaryDark else theme.secondaryLight,
                                     isSelected = false,
                                     modifier = Modifier.padding(horizontal = 2.dp)
                                 )
                                 ColorCircle(
-                                    color = if (isDark) theme.tertiaryDark else theme.tertiaryLight,
+                                    color = preview?.tertiary ?: if (isDark) theme.tertiaryDark else theme.tertiaryLight,
                                     isSelected = false,
                                     modifier = Modifier.padding(horizontal = 2.dp)
                                 )
@@ -386,5 +419,157 @@ fun ThemeColorDialog(
                 Text(stringResource(R.string.cancel))
             }
         }
+    )
+}
+
+@Composable
+private fun ColorStyleDialog(
+    onStyleSelected: (PaletteStyle) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val activeSeed = resolveActiveColorSeed(context) ?: ThemeColors.Default.primaryLight.toArgb()
+    val isDark = ThemeConfig.forceDarkMode ?: isSystemInDarkTheme()
+    val currentSpec = ThemeConfig.colorSpec
+    val previews = remember(activeSeed, isDark, currentSpec) {
+        PaletteStyle.entries.associateWith { style ->
+            dynamicPaletteColorScheme(
+                seed = activeSeed,
+                dark = isDark,
+                style = style,
+                spec = currentSpec,
+            )
+        }
+    }
+
+    YukiAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.settings_color_style)) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                PaletteStyle.entries.forEach { style ->
+                    val scheme = previews.getValue(style)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onStyleSelected(style) }
+                            .padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(end = 12.dp),
+                        ) {
+                            ColorCircle(
+                                color = scheme.primary,
+                                isSelected = false,
+                                modifier = Modifier.padding(horizontal = 2.dp),
+                            )
+                            ColorCircle(
+                                color = scheme.secondary,
+                                isSelected = false,
+                                modifier = Modifier.padding(horizontal = 2.dp),
+                            )
+                            ColorCircle(
+                                color = scheme.tertiary,
+                                isSelected = false,
+                                modifier = Modifier.padding(horizontal = 2.dp),
+                            )
+                        }
+                        Text(style.name)
+                        Spacer(modifier = Modifier.weight(1f))
+                        if (ThemeConfig.paletteStyle == style) {
+                            YukiIcon(
+                                Icons.Default.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun ColorSpecDialog(
+    onSpecSelected: (ColorSpec.SpecVersion) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val activeSeed = resolveActiveColorSeed(context) ?: ThemeColors.Default.primaryLight.toArgb()
+    val isDark = ThemeConfig.forceDarkMode ?: isSystemInDarkTheme()
+    val currentStyle = ThemeConfig.paletteStyle
+    val specs = availableColorSpecsFor(currentStyle)
+    val effectiveSpec = ThemeConfig.colorSpec.effectiveFor(currentStyle)
+    val previews = remember(activeSeed, isDark, currentStyle, specs) {
+        specs.associateWith { spec ->
+            dynamicPaletteColorScheme(
+                seed = activeSeed,
+                dark = isDark,
+                style = currentStyle,
+                spec = spec,
+            )
+        }
+    }
+
+    YukiAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.settings_color_spec)) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                specs.forEach { spec ->
+                    val scheme = previews.getValue(spec)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSpecSelected(spec) }
+                            .padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(end = 12.dp),
+                        ) {
+                            ColorCircle(
+                                color = scheme.primary,
+                                isSelected = false,
+                                modifier = Modifier.padding(horizontal = 2.dp),
+                            )
+                            ColorCircle(
+                                color = scheme.primaryContainer,
+                                isSelected = false,
+                                modifier = Modifier.padding(horizontal = 2.dp),
+                            )
+                            ColorCircle(
+                                color = scheme.tertiaryContainer,
+                                isSelected = false,
+                                modifier = Modifier.padding(horizontal = 2.dp),
+                            )
+                        }
+                        Text(spec.name)
+                        Spacer(modifier = Modifier.weight(1f))
+                        if (effectiveSpec == spec) {
+                            YukiIcon(
+                                Icons.Default.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel))
+            }
+        },
     )
 }

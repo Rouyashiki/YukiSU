@@ -22,12 +22,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.zIndex
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
+import com.materialkolor.dynamiccolor.ColorSpec
 import org.rouyashiki.yukisu.ui.component.clickHapticFeedback
 import org.rouyashiki.yukisu.ui.motion.LocalYukiMotion
 import org.rouyashiki.yukisu.ui.motion.rememberYukiMotion
@@ -56,6 +58,8 @@ object ThemeConfig {
     var useWallpaperColors by mutableStateOf(false)
         internal set
     internal val wallpaperColorSeed: Int? get() = if (useWallpaperColors) customBackground?.seed else null
+    var paletteStyle by mutableStateOf(PaletteStyle.TonalSpot)
+    var colorSpec by mutableStateOf(ColorSpec.SpecVersion.SPEC_2025)
     var motionPreset by mutableStateOf(MotionPreset.QBouncy)
     var pageTransitionStyle by mutableStateOf(PageTransitionStyle.Reveal)
 
@@ -97,6 +101,8 @@ object ThemeConfig {
         currentTheme = ThemeColors.Default
         useDynamicColor = false
         useWallpaperColors = false
+        paletteStyle = PaletteStyle.TonalSpot
+        colorSpec = ColorSpec.SpecVersion.SPEC_2025
         motionPreset = MotionPreset.QBouncy
         pageTransitionStyle = PageTransitionStyle.Reveal
         backgroundImageLoaded = false
@@ -113,6 +119,8 @@ object ThemeManager {
         loadThemeMode(context)
         loadThemeColors(context)
         loadDynamicColorState(context)
+        loadColorStyle(context)
+        loadColorSpec(context)
         if (!ThemeConfig.backgroundImageLoaded &&
             (!ThemeConfig.preventBackgroundRefresh || ThemeConfig.customBackground == null)
         ) {
@@ -167,6 +175,32 @@ object ThemeManager {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         ThemeConfig.useDynamicColor = prefs.getBoolean("use_dynamic_color", true)
         ThemeConfig.useWallpaperColors = prefs.getBoolean(USE_WALLPAPER_COLORS, false)
+    }
+
+    fun saveColorStyle(context: Context, style: PaletteStyle) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            putString("color_style", style.name)
+        }
+        ThemeConfig.paletteStyle = style
+    }
+
+    fun loadColorStyle(context: Context) {
+        val savedValue = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString("color_style", PaletteStyle.TonalSpot.name)
+        ThemeConfig.paletteStyle = PaletteStyle.fromName(savedValue)
+    }
+
+    fun saveColorSpec(context: Context, spec: ColorSpec.SpecVersion) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            putString("color_spec", spec.name)
+        }
+        ThemeConfig.colorSpec = spec
+    }
+
+    fun loadColorSpec(context: Context) {
+        val savedValue = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString("color_spec", ColorSpec.SpecVersion.SPEC_2025.name)
+        ThemeConfig.colorSpec = parseColorSpec(savedValue)
     }
 
     fun saveMotionPreset(context: Context, preset: MotionPreset) {
@@ -478,23 +512,42 @@ private fun BackgroundOverlay(darkTheme: Boolean) {
 }
 
 @Composable
+internal fun resolveActiveColorSeed(
+    context: Context,
+    dynamicColor: Boolean = ThemeConfig.useDynamicColor,
+): Int? {
+    if (dynamicColor) {
+        val wallpaperSeed = ThemeConfig.wallpaperColorSeed
+        if (wallpaperSeed != null) return wallpaperSeed
+        val configuration = LocalConfiguration.current
+        return remember(context, configuration) { resolveSystemDynamicSeed(context) }
+    }
+    return ThemeConfig.currentTheme.seedColor?.toArgb()
+}
+
+@Composable
 private fun createColorScheme(
     context: Context,
     darkTheme: Boolean,
     dynamicColor: Boolean
 ): ColorScheme {
-    if (!dynamicColor) {
-        return if (darkTheme) createDarkColorScheme() else createLightColorScheme()
-    }
-    val seed = ThemeConfig.wallpaperColorSeed
-    val scheme = when {
-        seed != null -> rememberWallpaperColorScheme(context, seed, darkTheme)
-        darkTheme -> dynamicDarkColorScheme(context)
-        else -> dynamicLightColorScheme(context)
+    val seed = resolveActiveColorSeed(context, dynamicColor)
+    val scheme = if (seed != null) {
+        rememberDynamicPaletteColorScheme(
+            context = context,
+            seed = seed,
+            dark = darkTheme,
+            style = ThemeConfig.paletteStyle,
+            spec = ThemeConfig.colorSpec,
+        )
+    } else {
+        if (darkTheme) createDarkColorScheme() else createLightColorScheme()
     }
     return if (CardConfig.isCustomBackgroundEnabled) {
         scheme.copy(background = Color.Transparent, surface = Color.Transparent)
-    } else scheme
+    } else {
+        scheme
+    }
 }
 
 @Composable
@@ -610,6 +663,14 @@ fun Context.saveThemeColors(themeName: String) {
 
 fun Context.saveDynamicColorState(enabled: Boolean) {
     ThemeManager.saveDynamicColorState(this, enabled)
+}
+
+fun Context.saveColorStyle(style: PaletteStyle) {
+    ThemeManager.saveColorStyle(this, style)
+}
+
+fun Context.saveColorSpec(spec: ColorSpec.SpecVersion) {
+    ThemeManager.saveColorSpec(this, spec)
 }
 
 fun Context.saveMotionPreset(preset: MotionPreset) {

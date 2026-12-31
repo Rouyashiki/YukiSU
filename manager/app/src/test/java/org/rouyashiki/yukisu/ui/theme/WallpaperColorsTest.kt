@@ -11,7 +11,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -138,13 +137,25 @@ class WallpaperColorsTest {
             ThemeManager.saveDynamicColorState(context, false)
         }
         compose.runOnIdle {
-            assertEquals(ThemeConfig.currentTheme.primaryDark, observed.last().primary)
+            assertEquals(
+                dynamicPaletteColorScheme(
+                    seed = ThemeConfig.currentTheme.seedColor!!.toArgb(),
+                    dark = true,
+                ).primary,
+                observed.last().primary,
+            )
             ThemeManager.saveDynamicColorState(context, true)
             runBlocking { BackgroundManager.setWallpaperColorsEnabled(context, false) }
             dark.value = false
         }
         compose.runOnIdle {
-            assertEquals(dynamicLightColorScheme(context).primary, observed.last().primary)
+            assertEquals(
+                dynamicPaletteColorScheme(
+                    seed = resolveSystemDynamicSeed(context),
+                    dark = false,
+                ).primary,
+                observed.last().primary,
+            )
         }
     }
 

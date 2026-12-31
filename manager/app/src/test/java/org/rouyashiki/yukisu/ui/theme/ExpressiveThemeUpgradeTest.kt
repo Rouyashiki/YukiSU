@@ -7,6 +7,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Update
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -100,7 +101,12 @@ class ExpressiveThemeUpgradeTest {
                     assertEquals(ExpressiveTypography, typography)
                     assertEquals(ExpressiveShapes, shapes)
                     assertEquals(
-                        if (dark) ThemeConfig.currentTheme.primaryDark else ThemeConfig.currentTheme.primaryLight,
+                        dynamicPaletteColorScheme(
+                            seed = ThemeConfig.currentTheme.seedColor!!.toArgb(),
+                            dark = dark,
+                            style = ThemeConfig.paletteStyle,
+                            spec = ThemeConfig.colorSpec,
+                        ).primary,
                         colorScheme.primary,
                     )
                     assertFalse(motion.enabled)

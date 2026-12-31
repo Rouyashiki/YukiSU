@@ -3,6 +3,8 @@ package org.rouyashiki.yukisu.ui.theme
 import androidx.compose.ui.graphics.Color
 
 sealed class ThemeColors {
+    open val seedColor: Color? get() = primaryLight
+
     // Light theme
     abstract val primaryLight: Color
     abstract val onPrimaryLight: Color
@@ -608,6 +610,8 @@ sealed class ThemeColors {
     }
 
     object TransPride : ThemeColors() {
+        override val seedColor: Color? = null
+
         private val c1 = Color(0xFF5BCFFA)
         private val c2 = Color(0xFFF5ABB9)
         private val c3 = Color(0xFFFFFFFF)
