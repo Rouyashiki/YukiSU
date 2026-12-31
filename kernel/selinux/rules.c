@@ -59,11 +59,16 @@ struct selinux_policy *ksu_detach_backup_sepolicy(void)
 
 static void reset_avc_cache(u32 seqno, bool notify_userspace);
 
-static void publish_policy_common(struct selinux_policy *pol,
-				  struct selinux_policy *old_pol,
-				  bool types_changed, bool notify_userspace)
+static int publish_policy_common(struct selinux_policy *pol,
+				 struct selinux_policy *old_pol,
+				 bool types_changed, bool notify_userspace)
 {
+	int ret;
+
 	lockdep_assert_held(&selinux_state.policy_mutex);
+	ret = ksu_update_sepolicy_len(&pol->policydb, &old_pol->policydb);
+	if (ret)
+		return ret;
 	pol->latest_granting = old_pol->latest_granting + 1;
 	ksu_advance_original_types(&pol->policydb, &old_pol->policydb,
 				   old_pol->latest_granting,
@@ -73,18 +78,19 @@ static void publish_policy_common(struct selinux_policy *pol,
 	synchronize_rcu();
 	ksu_destroy_sepolicy(old_pol);
 	reset_avc_cache(pol->latest_granting, notify_userspace);
+	return 0;
 }
 
-static void publish_policy(struct selinux_policy *pol,
-			   struct selinux_policy *old_pol, bool types_changed)
+static int publish_policy(struct selinux_policy *pol,
+			  struct selinux_policy *old_pol, bool types_changed)
 {
-	publish_policy_common(pol, old_pol, types_changed, true);
+	return publish_policy_common(pol, old_pol, types_changed, true);
 }
 
-static void publish_temp_policy(struct selinux_policy *pol,
-				struct selinux_policy *old_pol)
+static int publish_temp_policy(struct selinux_policy *pol,
+			       struct selinux_policy *old_pol)
 {
-	publish_policy_common(pol, old_pol, false, false);
+	return publish_policy_common(pol, old_pol, false, false);
 }
 
 static void backup_original_sepolicy(struct selinux_policy *pol,
@@ -839,7 +845,11 @@ static int ksu_file_load_policy_allow_sid(struct file *file, u32 ssid,
 		goto out_unlock;
 	}
 
-	publish_temp_policy(pol, old_pol);
+	ret = publish_temp_policy(pol, old_pol);
+	if (ret) {
+		ksu_destroy_sepolicy(pol);
+		goto out_unlock;
+	}
 
 add_leases:
 	ksu_temp_av_add_locked(&file_key, add_av, 1);
@@ -910,6 +920,8 @@ ksu_file_load_policy_allow_execmem_sid(u32 ssid,
 	struct context *scontext;
 	struct class_datum *cls;
 	const char *src_name;
+	u32 src_type;
+	u16 process_class;
 	u32 required_av;
 	u32 direct_av;
 	u32 add_av;
@@ -932,10 +944,12 @@ ksu_file_load_policy_allow_execmem_sid(u32 ssid,
 		ret = -ENOENT;
 		goto out_unlock;
 	}
-	if ((state->src_type && state->src_type != scontext->type) ||
+	src_type = scontext->type;
+	process_class = cls->value;
+	if ((state->src_type && state->src_type != src_type) ||
 	    (state->process_lease_refs &&
-	     (state->process_type != scontext->type ||
-	      state->process_class != cls->value))) {
+	     (state->process_type != src_type ||
+	      state->process_class != process_class))) {
 		ret = -EINVAL;
 		goto out_unlock;
 	}
@@ -947,7 +961,7 @@ ksu_file_load_policy_allow_execmem_sid(u32 ssid,
 		ksu_policy_decision("process", "skip", "already_held");
 		goto out_unlock;
 	}
-	src_name = ksu_type_name_by_value(db, scontext->type);
+	src_name = ksu_type_name_by_value(db, src_type);
 	if (!src_name) {
 		ret = -ENOENT;
 		goto out_unlock;
@@ -955,7 +969,7 @@ ksu_file_load_policy_allow_execmem_sid(u32 ssid,
 
 	required_av = ksu_required_av(cls, ksu_process_execmem_perms,
 				      ARRAY_SIZE(ksu_process_execmem_perms));
-	lease = ksu_find_process_policy_lease(scontext->type, cls->value);
+	lease = ksu_find_process_policy_lease(src_type, process_class);
 	if (lease) {
 		if (lease->added_av != required_av || lease->users == U32_MAX) {
 			ret = -EOVERFLOW;
@@ -970,8 +984,8 @@ ksu_file_load_policy_allow_execmem_sid(u32 ssid,
 		goto out_unlock;
 	}
 
-	direct_av = ksu_permanent_allowed_av(db, scontext->type, scontext->type,
-					     cls->value);
+	direct_av =
+	    ksu_permanent_allowed_av(db, src_type, src_type, process_class);
 	add_av = required_av & ~direct_av;
 	if (!add_av) {
 		ksu_policy_decision("process", "skip",
@@ -999,22 +1013,27 @@ ksu_file_load_policy_allow_execmem_sid(u32 ssid,
 		goto out_unlock;
 	}
 
-	state->process_type = scontext->type;
-	state->process_class = cls->value;
+	ret = publish_temp_policy(pol, old_pol);
+	if (ret) {
+		ksu_destroy_sepolicy(pol);
+		goto out_unlock;
+	}
+
+	state->process_type = src_type;
+	state->process_class = process_class;
 	state->process_added_av = add_av;
 	state->process_lease_refs = 1;
 
 	INIT_LIST_HEAD(&new_lease->list);
-	new_lease->process_type = scontext->type;
-	new_lease->process_class = cls->value;
+	new_lease->process_type = src_type;
+	new_lease->process_class = process_class;
 	new_lease->added_av = add_av;
 	new_lease->users = 1;
 	list_add_tail(&new_lease->list, &ksu_process_policy_leases);
 	new_lease = NULL;
 
-	pr_info("file_load_policy: allow src=%s process added=0x%x\n", src_name,
-		add_av);
-	publish_temp_policy(pol, old_pol);
+	pr_info("file_load_policy: allow src=%s process added=0x%x\n",
+		ksu_type_name_by_value(db, src_type) ?: "?", add_av);
 
 out_unlock:
 	kfree(new_lease);
@@ -1205,13 +1224,26 @@ int ksu_file_load_policy_restore(const struct ksu_file_load_policy *state)
 		goto out_unlock;
 	}
 
+	ret = publish_temp_policy(pol, old_pol);
+	if (ret) {
+		ksu_destroy_sepolicy(pol);
+		goto out_unlock;
+	}
+	src_name = restore_non_process
+		       ? ksu_type_name_by_value(db, state->src_type)
+		       : NULL;
+	tgt_name = (file_clear_av || dir_clear_av)
+		       ? ksu_type_name_by_value(db, state->tgt_type)
+		       : NULL;
+	process_name = release_process
+			   ? ksu_type_name_by_value(db, state->process_type)
+			   : NULL;
 	pr_info("file_load_policy: restore src=%s tgt=%s file cleared=0x%x "
 		"dir=0x%x tmpfs=0x%x process=0x%x refs=%u\n",
-		src_name ? src_name : process_name, tgt_name ? tgt_name : "-",
-		file_clear_av, dir_clear_av, tmpfs_clear_av,
-		release_process ? state->process_added_av : 0,
+		src_name ? src_name : (process_name ?: "-"),
+		tgt_name ? tgt_name : "-", file_clear_av, dir_clear_av,
+		tmpfs_clear_av, release_process ? state->process_added_av : 0,
 		state->process_lease_refs);
-	publish_temp_policy(pol, old_pol);
 	ksu_temp_av_release_locked(&file_key, state->added_av,
 				   state->file_lease_refs);
 	ksu_temp_av_release_locked(&tmpfs_key, state->tmpfs_added_av,
@@ -1786,7 +1818,12 @@ int ksu_selinux_set_avc_spoof(bool enabled)
 			goto out_unlock;
 		}
 
-		publish_policy(pol, old_pol, false);
+		ret = publish_policy(pol, old_pol, false);
+		if (ret) {
+			avc_spoof_journal_free(&delta);
+			ksu_destroy_sepolicy(pol);
+			goto out_unlock;
+		}
 		avc_spoof_journal_free(&avc_spoof_journal);
 		avc_spoof_journal = delta;
 		WRITE_ONCE(avc_spoof_applied, true);
@@ -1812,7 +1849,11 @@ int ksu_selinux_set_avc_spoof(bool enabled)
 			goto out_unlock;
 		}
 
-		publish_policy(pol, old_pol, false);
+		ret = publish_policy(pol, old_pol, false);
+		if (ret) {
+			ksu_destroy_sepolicy(pol);
+			goto out_unlock;
+		}
 		avc_spoof_journal_free(&avc_spoof_journal);
 		WRITE_ONCE(avc_spoof_applied, false);
 		pr_info("avc_spoof: restored policydb auditdeny state\n");
@@ -1838,7 +1879,11 @@ static int avc_spoof_reapply_and_publish_locked(struct selinux_policy *pol,
 		return ret;
 	}
 
-	publish_policy(pol, old_pol, types_changed);
+	ret = publish_policy(pol, old_pol, types_changed);
+	if (ret) {
+		avc_spoof_journal_free(&new_journal);
+		return ret;
+	}
 	avc_spoof_journal_free(&avc_spoof_journal);
 	avc_spoof_journal = new_journal;
 	return 0;
@@ -1895,7 +1940,10 @@ void apply_kernelsu_rules(void)
 
 	// YukiZygisk system_server trampolines.
 	ksu_allow(db, "system_server", "system_server", "process", "execmem");
-	publish_policy(pol, old_pol, true);
+	if (publish_policy(pol, old_pol, true)) {
+		ksu_destroy_sepolicy(pol);
+		goto out_unlock;
+	}
 out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
 }
@@ -2315,7 +2363,9 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 		if (ret)
 			goto out_drop_new_policy;
 	} else {
-		publish_policy(pol, old_pol, true);
+		ret = publish_policy(pol, old_pol, true);
+		if (ret)
+			goto out_drop_new_policy;
 	}
 	ret = success_cmd_count;
 	mutex_unlock(&selinux_state.policy_mutex);
@@ -2485,7 +2535,11 @@ int yz_fixed_policy_apply(const struct yz_fixed_policy_config *config,
 			goto unlock;
 		}
 	} else {
-		publish_policy(policy, old, true);
+		ret = publish_policy(policy, old, true);
+		if (ret) {
+			ksu_destroy_sepolicy(policy);
+			goto unlock;
+		}
 	}
 	published = true;
 applied:

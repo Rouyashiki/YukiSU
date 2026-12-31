@@ -26,6 +26,7 @@ struct selinux_policy *
 ksu_read_sepolicy_snapshot(struct selinux_policy *old_pol,
 			   const struct policy_file *snapshot);
 struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol);
+int ksu_update_sepolicy_len(struct policydb *db, const struct policydb *old_db);
 void ksu_destroy_sepolicy(struct selinux_policy *pol);
 /* The caller excludes backup retention and owns the detached policy. */
 struct selinux_policy *ksu_detach_backup_sepolicy(void);

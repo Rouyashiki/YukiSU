@@ -62,7 +62,7 @@ policy_dir = policy_root / ('kernel/host' if standalone else 'kernel/selinux')
 shutil.copyfile(policy_dir / 'policydb_cleanup.h', out / 'policydb_cleanup.h')
 source = (policy_dir / ('policy.c' if standalone else 'sepolicy.c')).read_text()
 def definition(name, unit=source):
-    match = re.search(r'^(?:static\s+)?(?:struct selinux_policy\s*\*\s*|(?:int|void|bool)\s+)' +
+    match = re.search(r'^(?:static\s+)?(?:struct selinux_policy\s*\*\s*|void\s*\*\s*|(?:int|void|bool)\s+)' +
                       name + r'\([^;{}]+\)\s*\{', unit, re.M)
     if not match:
         raise ValueError(f'cannot locate production definition of {name}')
@@ -72,7 +72,11 @@ def definition(name, unit=source):
 
 name = 'yz_policy_dup' if standalone else 'ksu_dup_sepolicy'
 snapshot = 'ksu_write_sepolicy_snapshot(' in source
-functions = ['ksu_write_sepolicy_snapshot', 'ksu_read_sepolicy_snapshot'] if snapshot else []
+functions = ['yz_policy_serialize'] if standalone and 'yz_policy_serialize(' in source else []
+if snapshot:
+    functions = ['serialize_policydb', 'ksu_write_sepolicy_snapshot', 'ksu_read_sepolicy_snapshot']
+elif not standalone and 'serialize_policydb(' in source:
+    functions = ['serialize_policydb']
 clone = '\n\n'.join(definition(f) for f in [*functions, name])
 clone = clone.replace(name, 'test_dup').replace('yz_call_policydb_', 'policydb_')
 wrapped = ['kmalloc', 'kzalloc', 'kmalloc_array', 'kcalloc', 'kvcalloc', 'vmalloc',

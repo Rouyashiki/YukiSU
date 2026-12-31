@@ -565,18 +565,6 @@ static struct avtab_node *get_avtab_node(struct policydb *db,
 		/* this is used to get the node - insertion is actually unique
 		 */
 		node = avtab_insert_nonunique(&db->te_avtab, key, &avdatum);
-		if (!node)
-			return NULL;
-
-		// add_type() can grow policy without updating db->len.
-		int grow_size = sizeof(struct avtab_key);
-		grow_size += sizeof(struct avtab_datum);
-		if (key->specified & AVTAB_XPERMS) {
-			grow_size += sizeof(avdatum.u.xperms->specified) +
-				     sizeof(avdatum.u.xperms->driver) +
-				     sizeof(avdatum.u.xperms->perms.p);
-		}
-		db->len += grow_size;
 	}
 
 	return node;
@@ -598,10 +586,6 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
 	struct avtab removed = {};
 	struct avtab_node *n;
 	struct avtab_node *prev;
-	// Match the serialized entry size in avtab_write_item().
-	int shrink_size =
-	    sizeof(node->key.source_type) + sizeof(node->key.target_type) +
-	    sizeof(node->key.target_class) + sizeof(node->key.specified);
 	int ret;
 	int i;
 
@@ -623,19 +607,10 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
 			if (db->te_avtab.nel > 0)
 				db->te_avtab.nel--;
 
-			if (n->key.specified & AVTAB_XPERMS)
-				shrink_size +=
-				    sizeof(n->datum.u.xperms->specified) +
-				    sizeof(n->datum.u.xperms->driver) +
-				    sizeof(n->datum.u.xperms->perms.p);
-			else
-				shrink_size += sizeof(n->datum.u.data);
 			n->next = NULL;
 			removed.htable[0] = n;
 			removed.nel = 1;
 			avtab_destroy(&removed);
-			if (db->len >= shrink_size)
-				db->len -= shrink_size;
 			return true;
 		}
 	}
@@ -1456,8 +1431,6 @@ void ksu_prune_redundant_auditdeny(struct policydb *db)
 	for (i = 0; i < db->te_avtab.nslot; i++) {
 		prev = NULL;
 		for (n = db->te_avtab.htable[i]; n; n = next) {
-			size_t shrink_size;
-
 			next = n->next;
 			if (n->key.specified != AVTAB_AUDITDENY ||
 			    n->datum.u.data != ~0U) {
@@ -1472,14 +1445,6 @@ void ksu_prune_redundant_auditdeny(struct policydb *db)
 
 			if (db->te_avtab.nel > 0)
 				db->te_avtab.nel--;
-
-			shrink_size = sizeof(n->key.source_type) +
-				      sizeof(n->key.target_type) +
-				      sizeof(n->key.target_class) +
-				      sizeof(n->key.specified) +
-				      sizeof(n->datum.u.data);
-			if (db->len >= shrink_size)
-				db->len -= shrink_size;
 
 			n->next = removed.htable[0];
 			removed.htable[0] = n;
@@ -1529,42 +1494,92 @@ void ksu_destroy_sepolicy(struct selinux_policy *pol)
 	kfree(pol);
 }
 
-int ksu_write_sepolicy_snapshot(struct selinux_policy *old_pol,
-				struct policy_file *snapshot)
+static void *serialize_policydb(struct policydb *db, size_t *len)
 {
-	int ret;
 	size_t ebitmap_extra;
-	size_t len;
-	void *data;
-	struct policy_file fp;
+	size_t capacity;
+	size_t prev_len = 0;
 
 	/*
 	 * policydb_read() adds every type to its own attribute map, so the
 	 * serialized copy can grow by one ebitmap node per type.
 	 */
-	if (check_mul_overflow((size_t)old_pol->policydb.p_types.nprim,
+	if (check_mul_overflow((size_t)db->p_types.nprim,
 			       sizeof(u32) + sizeof(u64), &ebitmap_extra) ||
-	    check_add_overflow(old_pol->policydb.len, ebitmap_extra, &len)) {
+	    check_add_overflow(*len, ebitmap_extra, &capacity)) {
 		pr_err("sepolicy: policy buffer length overflow\n");
-		return -EOVERFLOW;
+		return ERR_PTR(-EOVERFLOW);
 	}
 
-	data = vmalloc(len);
-	if (!data) {
-		pr_err("sepolicy: alloc policy len %zu\n", len);
-		return -ENOMEM;
-	}
+	for (;;) {
+		void *data = vmalloc(capacity);
+		struct policy_file fp = {.data = data, .len = capacity};
+		size_t written;
+		int ret;
 
-	fp.data = data;
-	fp.len = len;
+		if (!data) {
+			pr_err("sepolicy: alloc policy len %zu\n", capacity);
+			return ERR_PTR(-ENOMEM);
+		}
 
-	ret = policydb_write(&old_pol->policydb, &fp);
-	if (ret) {
-		pr_err("sepolicy: policydb_write: %d\n", ret);
+		ret = policydb_write(db, &fp);
+		written = capacity - fp.len;
+		if (!ret) {
+			*len = written;
+			return data;
+		}
 		kvfree(data);
-		return ret;
+
+		/*
+		 * put_entry() returns -EINVAL on a short buffer. Stop if a
+		 * larger buffer made no progress.
+		 */
+		if (ret != -EINVAL || written <= prev_len ||
+		    capacity > SIZE_MAX / 2) {
+			pr_err("sepolicy: policydb_write: %d\n", ret);
+			return ERR_PTR(ret);
+		}
+		prev_len = written;
+		capacity *= 2;
 	}
-	len -= fp.len;
+}
+
+int ksu_update_sepolicy_len(struct policydb *db, const struct policydb *old_db)
+{
+	size_t len = db->len;
+	size_t av_extra;
+	void *data;
+
+	/* Estimate space for new rules so large batches usually fit on the
+	 * first write. */
+	if (db->te_avtab.nel > old_db->te_avtab.nel) {
+		if (check_mul_overflow(
+			(size_t)(db->te_avtab.nel - old_db->te_avtab.nel),
+			sizeof(struct avtab_key) + sizeof(struct avtab_datum),
+			&av_extra) ||
+		    check_add_overflow(len, av_extra, &len)) {
+			pr_err("sepolicy: policy buffer length overflow\n");
+			return -EOVERFLOW;
+		}
+	}
+
+	data = serialize_policydb(db, &len);
+	if (IS_ERR(data))
+		return PTR_ERR(data);
+	db->len = len;
+	kvfree(data);
+	return 0;
+}
+
+int ksu_write_sepolicy_snapshot(struct selinux_policy *old_pol,
+				struct policy_file *snapshot)
+{
+	size_t len = old_pol->policydb.len;
+	void *data;
+
+	data = serialize_policydb(&old_pol->policydb, &len);
+	if (IS_ERR(data))
+		return PTR_ERR(data);
 
 	// https://android.googlesource.com/kernel/common/+/35a7845718734ae638b85b420534cb859498dab6%5E%21
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
