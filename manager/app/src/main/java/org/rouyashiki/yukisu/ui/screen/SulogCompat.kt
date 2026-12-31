@@ -1,6 +1,5 @@
 package org.rouyashiki.yukisu.ui.screen
 
-import android.os.SystemClock
 import org.rouyashiki.yukisu.BuildConfig
 import org.rouyashiki.yukisu.ui.util.shellArg
 import org.rouyashiki.yukisu.ui.util.runCmd
@@ -17,7 +16,6 @@ private const val SULOG_STATE_PATH = "/data/adb/ksu/sulogd.state"
 private const val SULOG_FILE_PREFIX = "sulog-"
 private const val SULOG_FILE_SUFFIX = ".log"
 private const val NS_PER_MILLISECOND = 1_000_000L
-private const val MIN_VALID_WALL_TIME_MILLIS = 946_684_800_000L
 private val sulogFileNameRegex = Regex("""$SULOG_FILE_PREFIX(\d{4}-\d{2}-\d{2})(?:-(\d+))?$SULOG_FILE_SUFFIX""")
 
 private val upstreamSulogTimestampFormatter: DateTimeFormatter =
@@ -35,17 +33,6 @@ enum class SulogLogSourceCleanAction {
     Clear,
     Delete,
 }
-
-private data class SulogSessionAnchor(
-    val bootId: String?,
-    val wallTimeMillis: Long?,
-    val elapsedRealtimeMillis: Long?,
-)
-
-private data class ParsedSulogLine(
-    val rawLine: String,
-    val fields: Map<String, String>,
-)
 
 private fun parseSulogFileNames(fileNames: List<String>): List<String> {
     return fileNames
@@ -160,61 +147,30 @@ fun buildVisibleSulogSourceSignature(
     return "${source.path}|$activePath|$fileListSignature|$marker"
 }
 
-fun parseSulogEntries(logContent: String, useCurrentClockFallback: Boolean): List<LogEntry> {
+fun parseSulogEntries(
+    logContent: String,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): List<LogEntry> {
     if (logContent.isBlank()) return emptyList()
 
-    val currentTimeMillis = System.currentTimeMillis()
-    val elapsedRealtimeMillis = SystemClock.elapsedRealtime()
-    val zoneId = ZoneId.systemDefault()
-    val parsedLines = logContent.lineSequence()
+    return logContent.lineSequence()
         .mapNotNull { line ->
             if (line.isBlank()) return@mapNotNull null
             val fields = parseKeyValueLine(line)
             if (fields.isEmpty()) return@mapNotNull null
-            ParsedSulogLine(rawLine = line, fields = fields)
+            parseUpstreamSulogLine(
+                line = line,
+                fields = fields,
+                zoneId = zoneId,
+            )
         }
         .toList()
-    if (parsedLines.isEmpty()) return emptyList()
-
-    val preferredAnchor = parsedLines
-        .asSequence()
-        .mapNotNull { parseSessionAnchor(it.fields) }
-        .lastOrNull { it.hasValidWallClock() }
-    val entries = mutableListOf<LogEntry>()
-    var sessionAnchor: SulogSessionAnchor? = null
-
-    for ((line, fields) in parsedLines) {
-        parseSessionAnchor(fields)?.let { sessionAnchor = it }
-        val effectiveAnchor = when {
-            sessionAnchor.hasValidWallClock() -> sessionAnchor
-            preferredAnchor != null &&
-                (sessionAnchor?.bootId == null ||
-                    preferredAnchor.bootId == null ||
-                    sessionAnchor.bootId == preferredAnchor.bootId) -> preferredAnchor
-            else -> sessionAnchor
-        }
-        parseUpstreamSulogLine(
-            line = line,
-            fields = fields,
-            sessionAnchor = effectiveAnchor,
-            currentTimeMillis = currentTimeMillis,
-            elapsedRealtimeMillis = elapsedRealtimeMillis,
-            zoneId = zoneId,
-            useCurrentClockFallback = useCurrentClockFallback,
-        )?.let(entries::add)
-    }
-
-    return entries
 }
 
 private fun parseUpstreamSulogLine(
     line: String,
     fields: Map<String, String>,
-    sessionAnchor: SulogSessionAnchor?,
-    currentTimeMillis: Long,
-    elapsedRealtimeMillis: Long,
     zoneId: ZoneId,
-    useCurrentClockFallback: Boolean,
 ): LogEntry? {
     val rawType = fields["type"].orEmpty()
     val type = when (rawType) {
@@ -228,11 +184,7 @@ private fun parseUpstreamSulogLine(
 
     val timestamp = parseUpstreamSulogTimestamp(
         timestampNs = fields["ts_ns"],
-        sessionAnchor = sessionAnchor,
-        currentTimeMillis = currentTimeMillis,
-        elapsedRealtimeMillis = elapsedRealtimeMillis,
         zoneId = zoneId,
-        useCurrentClockFallback = useCurrentClockFallback,
     ).orEmpty()
 
     val uid = fields["uid"] ?: fields["euid"] ?: ""
@@ -290,26 +242,6 @@ private fun parseUpstreamSulogLine(
         isViewerSelfNoise = isSulogViewerSelfNoise(fields),
         isCurrentManagerCommand = isCurrentManagerSulogCommand(fields),
     )
-}
-
-private fun parseSessionAnchor(fields: Map<String, String>): SulogSessionAnchor? {
-    val type = fields["type"]
-    if (type != "daemon_start" && type != "daemon_restart" && type != "daemon_time_sync") {
-        return null
-    }
-
-    return SulogSessionAnchor(
-        bootId = fields["boot_id"],
-        wallTimeMillis = fields["wall_time_ms"]?.toLongOrNull(),
-        elapsedRealtimeMillis = fields["elapsed_ms"]?.toLongOrNull(),
-    )
-}
-
-private fun SulogSessionAnchor?.hasValidWallClock(): Boolean {
-    val anchor = this ?: return false
-    val wallTimeMillis = anchor.wallTimeMillis ?: return false
-    val elapsedRealtimeMillis = anchor.elapsedRealtimeMillis ?: return false
-    return wallTimeMillis >= MIN_VALID_WALL_TIME_MILLIS && wallTimeMillis >= elapsedRealtimeMillis
 }
 
 private fun formatRetval(value: String): String {
@@ -479,32 +411,14 @@ private fun appendHexEscapedSulogChar(line: String, xIndex: Int, value: StringBu
     return xIndex + 1
 }
 
-private fun parseUpstreamSulogTimestamp(
+internal fun parseUpstreamSulogTimestamp(
     timestampNs: String?,
-    sessionAnchor: SulogSessionAnchor?,
-    currentTimeMillis: Long,
-    elapsedRealtimeMillis: Long,
-    zoneId: ZoneId,
-    useCurrentClockFallback: Boolean,
+    zoneId: ZoneId = ZoneId.systemDefault(),
 ): String? {
     val timestampNanos = timestampNs?.toLongOrNull() ?: return null
     if (timestampNanos < 0) return null
 
-    val bootTimeMillis = when {
-        sessionAnchor?.wallTimeMillis != null && sessionAnchor.elapsedRealtimeMillis != null -> {
-            sessionAnchor.wallTimeMillis - sessionAnchor.elapsedRealtimeMillis
-        }
-        useCurrentClockFallback && elapsedRealtimeMillis >= 0 -> {
-            currentTimeMillis - elapsedRealtimeMillis
-        }
-        else -> return null
-    }
-    if (bootTimeMillis < 0) return null
-
-    val eventTimeMillis = bootTimeMillis + (timestampNanos / NS_PER_MILLISECOND)
-    if (eventTimeMillis < 0) return null
-
-    return Instant.ofEpochMilli(eventTimeMillis)
+    return Instant.ofEpochMilli(timestampNanos / NS_PER_MILLISECOND)
         .atZone(zoneId)
         .format(upstreamSulogTimestampFormatter)
 }

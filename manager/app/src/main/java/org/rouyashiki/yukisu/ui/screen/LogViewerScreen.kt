@@ -1125,10 +1125,7 @@ private suspend fun loadLogsWithPagination(
             }
 
             val result = runCmd(shell, "sed -n '${startLine},${endLine}p' $quotedPath 2>/dev/null || echo ''")
-            val entries = parseLogEntries(
-                logContent = result,
-                useCurrentClockFallback = source.path == activePath
-            )
+            val entries = parseLogEntries(logContent = result)
 
             val hasMore = page < totalPages - 1
             val pageInfo = LogPageInfo(
@@ -1172,6 +1169,6 @@ private suspend fun deleteLogs(path: String) {
     }
 }
 
-private fun parseLogEntries(logContent: String, useCurrentClockFallback: Boolean): List<LogEntry> {
-    return parseSulogEntries(logContent, useCurrentClockFallback).reversed()
+private fun parseLogEntries(logContent: String): List<LogEntry> {
+    return parseSulogEntries(logContent).reversed()
 }
